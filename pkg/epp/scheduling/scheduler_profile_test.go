@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -35,6 +36,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -42,6 +44,9 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -1085,4 +1090,100 @@ func TestRunPickerPluginLogsCandidateNames(t *testing.T) {
 	// Map keys are rendered sorted, so the whole map is deterministic.
 	assert.Contains(t, buf.String(), `{"/pod1":0,"/pod2":1}`,
 		"candidate log must name each endpoint with its weighted score")
+}
+
+// TestSchedulerProfileRunReportsSaturationDrain checks the error Run returns
+// when the filter chain empties the candidate set: a fail-closed concurrency
+// filter that drops every over-limit endpoint is saturation (429
+// rejected-saturated), and every other drain stays 503 rejected-no-endpoints.
+func TestSchedulerProfileRunReportsSaturationDrain(t *testing.T) {
+	concurrencyFilter := func(t *testing.T, config string) fwksched.Filter {
+		t.Helper()
+		p, err := concurrency.ConcurrencyDetectorFactory("concurrency", fwkplugin.StrictDecoder([]byte(config)), testutils.NewTestHandle(t.Context()))
+		require.NoError(t, err)
+		filter, ok := p.(fwksched.Filter)
+		require.True(t, ok, "concurrency detector must implement Filter")
+		return filter
+	}
+	// atLimit returns an endpoint already serving maxConcurrency requests.
+	atLimit := func(name string) fwksched.Endpoint {
+		attrs := fwkdl.NewAttributes()
+		attrs.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 2})
+		return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, fwkdl.NewMetrics(), attrs)
+	}
+	const (
+		failClosed = `{"maxConcurrency":2,"headroom":0,"failOpen":false}`
+		failOpen   = `{"maxConcurrency":2,"headroom":0}`
+	)
+	filterAll := func() fwksched.Filter {
+		return &testPlugin{TypeRes: "filter all", FilterRes: []k8stypes.NamespacedName{}}
+	}
+
+	tests := []struct {
+		name       string
+		filters    func(t *testing.T) []fwksched.Filter
+		input      []fwksched.Endpoint
+		wantCode   string
+		wantReason errcommon.RequestDroppedReason
+		wantPlaced k8stypes.NamespacedName
+	}{
+		{
+			name:       "fail-closed concurrency filter drops every over-limit endpoint",
+			filters:    func(t *testing.T) []fwksched.Filter { return []fwksched.Filter{concurrencyFilter(t, failClosed)} },
+			input:      []fwksched.Endpoint{atLimit("pod1"), atLimit("pod2")},
+			wantCode:   errcommon.ResourceExhausted,
+			wantReason: errcommon.RequestDroppedReasonSaturated,
+		},
+		{
+			name:       "other filter empties the set",
+			filters:    func(t *testing.T) []fwksched.Filter { return []fwksched.Filter{filterAll()} },
+			input:      []fwksched.Endpoint{atLimit("pod1")},
+			wantCode:   errcommon.ServiceUnavailable,
+			wantReason: errcommon.RequestDroppedReasonNoEndpoints,
+		},
+		{
+			name: "filter before the fail-closed concurrency filter empties the set",
+			filters: func(t *testing.T) []fwksched.Filter {
+				return []fwksched.Filter{filterAll(), concurrencyFilter(t, failClosed)}
+			},
+			input:      []fwksched.Endpoint{atLimit("pod1")},
+			wantCode:   errcommon.ServiceUnavailable,
+			wantReason: errcommon.RequestDroppedReasonNoEndpoints,
+		},
+		{
+			name:       "fail-closed concurrency filter receives no candidates",
+			filters:    func(t *testing.T) []fwksched.Filter { return []fwksched.Filter{concurrencyFilter(t, failClosed)} },
+			input:      []fwksched.Endpoint{},
+			wantCode:   errcommon.ServiceUnavailable,
+			wantReason: errcommon.RequestDroppedReasonNoEndpoints,
+		},
+		{
+			name:       "default fail-open concurrency filter places the request",
+			filters:    func(t *testing.T) []fwksched.Filter { return []fwksched.Filter{concurrencyFilter(t, failOpen)} },
+			input:      []fwksched.Endpoint{atLimit("pod1")},
+			wantPlaced: k8stypes.NamespacedName{Name: "pod1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := NewSchedulerProfile().
+				WithFilters(tt.filters(t)...).
+				WithPicker(&testPlugin{TypeRes: "picker", PickRes: k8stypes.NamespacedName{Name: "pod1"}})
+			request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+			got, err := profile.Run(t.Context(), request, tt.input)
+
+			if tt.wantCode == "" {
+				require.NoError(t, err)
+				require.Len(t, got.TargetEndpoints, 1)
+				require.Equal(t, tt.wantPlaced, got.TargetEndpoints[0].GetMetadata().ID)
+				return
+			}
+			var gotErr errcommon.Error
+			require.ErrorAs(t, err, &gotErr)
+			require.Equal(t, tt.wantCode, gotErr.Code)
+			require.Equal(t, string(tt.wantReason), gotErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+		})
+	}
 }
