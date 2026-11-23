@@ -70,6 +70,7 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"SnapshotLoadDuration", SnapshotLoadDuration},
 		{"PoolQueueDepth", PoolQueueDepth},
 		{"PoolCapacity", PoolCapacity},
+		{"DedupTrackedBlocks", DedupTrackedBlocks},
 	}
 
 	for _, e := range expected {
@@ -87,6 +88,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived,
 		ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration, PoolQueueDepth, PoolCapacity,
+		DedupTrackedBlocks,
 	}
 	for _, c := range kvevents {
 		reg.MustRegister(c)
@@ -127,6 +129,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 		"llm_d_epp_kv_cache_events_unknown_tags_skipped_total",
 		"llm_d_epp_kv_cache_events_pool_queue_depth",
 		"llm_d_epp_kv_cache_events_pool_capacity",
+		"llm_d_epp_kv_cache_events_dedup_tracked_blocks",
 	} {
 		if !got[name] {
 			t.Errorf("expected metric %q to be registered, got names: %v", name, got)
