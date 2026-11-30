@@ -1,0 +1,52 @@
+name: probe-caller
+on:
+  push:
+    branches: ['probe/env-empty']
+permissions: {}
+jobs:
+  empty:
+    uses: ./.github/workflows/probe-reusable.yaml
+    with:
+      environment: ''
+  omitted:
+    uses: ./.github/workflows/probe-reusable.yaml
+  gated:
+    uses: ./.github/workflows/probe-reusable.yaml
+    with:
+      environment: probe-gated
+  guard-none:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/environments/probe-gated" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length'
+          if gh api "repos/${GITHUB_REPOSITORY}/environments/probe-missing" >/dev/null 2>&1; then
+            echo "probe-missing unexpectedly exists"; exit 1
+          fi
+  guard-actions-read:
+    runs-on: ubuntu-latest
+    permissions: {actions: read}
+    steps:
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/environments/probe-gated" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length'
+          if gh api "repos/${GITHUB_REPOSITORY}/environments/probe-missing" >/dev/null 2>&1; then
+            echo "probe-missing unexpectedly exists"; exit 1
+          fi
+  guard-contents-read:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/environments/probe-gated" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length'
+          if gh api "repos/${GITHUB_REPOSITORY}/environments/probe-missing" >/dev/null 2>&1; then
+            echo "probe-missing unexpectedly exists"; exit 1
+          fi
