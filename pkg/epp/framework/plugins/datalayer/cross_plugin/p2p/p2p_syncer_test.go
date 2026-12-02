@@ -940,13 +940,53 @@ func TestRestartedPeerOnSameAddressGetsStateBeforeRefresh(t *testing.T) {
 	assert.Less(t, time.Since(start), 2*redialMaxDelay+dialTimeout, "a's link redials the restarted peer and resends")
 }
 
+// goroutinesByCreator returns one stack per live goroutine other than the
+// caller, keyed by the function that started it.
+func goroutinesByCreator() map[string][]string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	stacks := map[string][]string{}
+	// runtime.Stack lists the calling goroutine first.
+	for _, stack := range strings.Split(string(buf), "\n\n")[1:] {
+		creator := "(no creator)"
+		if _, after, ok := strings.Cut(stack, "\ncreated by "); ok {
+			creator = strings.Fields(after)[0]
+		}
+		stacks[creator] = append(stacks[creator], stack)
+	}
+	return stacks
+}
+
+// goroutinesAbove describes the goroutines whose creator has more live
+// goroutines than in baseline, with one stack for each such creator.
+func goroutinesAbove(baseline map[string][]string) []string {
+	var extra []string
+	for creator, stacks := range goroutinesByCreator() {
+		if n := len(stacks) - len(baseline[creator]); n > 0 {
+			extra = append(extra, fmt.Sprintf("%d more created by %s, e.g.\n%s", n, creator, stacks[len(stacks)-1]))
+		}
+	}
+	return extra
+}
+
 func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
 	mesh(a, b)
+	// A value crossing each link means both streams and the handlers serving
+	// them are running, so the baseline holds the goroutines of one open link
+	// in each direction.
+	a.loads.set(testEndpointID, 2)
 	b.loads.set(testEndpointID, 1)
-	publishUntil(t, func() bool { return a.requests(testEndpointID) == 1 }, a, b)
-	baseline := runtime.NumGoroutine()
+	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
+	baseline := goroutinesByCreator()
 
 	for range 20 {
 		a.peers.set()
@@ -954,8 +994,14 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 		a.peers.set(peerOf("b", b.address()))
 		require.Eventually(t, func() bool { l := a.link("b"); return l != nil && l.downSince.Load() == 0 }, eventually, tick)
 	}
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+2 }, eventually, 10*time.Millisecond,
-		"goroutines after 20 link closes: %d, baseline %d", runtime.NumGoroutine(), baseline)
+	// Polled on the test goroutine: Eventually would count its own goroutines.
+	extra := goroutinesAbove(baseline)
+	for deadline := time.Now().Add(eventually); len(extra) > 0 && time.Now().Before(deadline); extra = goroutinesAbove(baseline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(extra) > 0 {
+		t.Fatalf("goroutines above baseline after 20 link closes:\n%s", strings.Join(extra, "\n\n"))
+	}
 }
 
 func TestDownSinceRecordedWhenStreamEnds(t *testing.T) {
