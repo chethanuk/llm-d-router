@@ -522,8 +522,9 @@ dataLayer:
 	require.NoError(t, err)
 	defer healthListener.Close()
 
-	// The metrics server binds its port by number on the wildcard address, so
-	// a listener already holding that address makes it fail to start.
+	// With no --metrics-bind-address the metrics server binds its port on the
+	// wildcard address, so a listener already holding that address makes it
+	// fail to start.
 	heldListener, err := net.Listen("tcp", ":0") //#nosec -- wildcard address, the one serveMetrics binds
 	require.NoError(t, err)
 	defer heldListener.Close()

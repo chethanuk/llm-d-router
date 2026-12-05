@@ -521,11 +521,13 @@ func TestMetricsBindAddressFlag(t *testing.T) {
 		{name: "ipv4_loopback", args: []string{"--metrics-bind-address", "127.0.0.1"}, expectedAddr: "127.0.0.1:9090"},
 		{name: "ipv6_loopback", args: []string{"--metrics-bind-address", "::1"}, expectedAddr: "[::1]:9090"},
 		{name: "unspecified_ipv4", args: []string{"--metrics-bind-address", "0.0.0.0"}, expectedAddr: "0.0.0.0:9090"},
+		{name: "ipv6_link_local_with_zone", args: []string{"--metrics-bind-address", "fe80::1%eth0"}, expectedAddr: "[fe80::1%eth0]:9090"},
 		{name: "ephemeral_metrics_port", args: []string{"--metrics-bind-address", "127.0.0.1", "--metrics-port", "0"}, expectedAddr: "127.0.0.1:0"},
 		{name: "explicit_empty", args: []string{"--metrics-bind-address", ""}, expectedAddr: ":9090"},
 		{name: "hostname_rejected", args: []string{"--metrics-bind-address", "localhost"}, expectErr: true},
 		{name: "bracketed_ipv6_rejected", args: []string{"--metrics-bind-address", "[::1]"}, expectErr: true},
 		{name: "host_port_rejected", args: []string{"--metrics-bind-address", "127.0.0.1:9090"}, expectErr: true},
+		{name: "cidr_rejected", args: []string{"--metrics-bind-address", "127.0.0.0/8"}, expectErr: true},
 	}
 
 	for _, tt := range tests {

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -542,8 +543,10 @@ func (opts *Options) MetricsAddr() string {
 }
 
 func (opts *Options) Validate() error {
-	if opts.MetricsBindAddress != "" && net.ParseIP(opts.MetricsBindAddress) == nil {
-		return fmt.Errorf("invalid metrics-bind-address %q: must be an IP address", opts.MetricsBindAddress)
+	if opts.MetricsBindAddress != "" {
+		if _, err := netip.ParseAddr(opts.MetricsBindAddress); err != nil {
+			return fmt.Errorf("invalid metrics-bind-address %q: must be an IP address without a port; set the port with --metrics-port", opts.MetricsBindAddress)
+		}
 	}
 	// pool-name and endpoint-selector are checked on the Kubernetes discovery
 	// path only; file discovery reads neither.

@@ -39,7 +39,8 @@ for the legacy EPP names that remain available.
 
 The EPP serves its controller-runtime registry at `/metrics` on the metrics port (default `9090`,
 configurable with `--metrics-port`). It listens on all interfaces unless `--metrics-bind-address`
-names an IP address such as `127.0.0.1`. This endpoint contains the EPP metrics and all collectors
+names an IP address such as `127.0.0.1`. Prometheus and the metrics Service reach the pod IP, so a
+loopback address hides the endpoint from them. This endpoint contains the EPP metrics and all collectors
 registered by EPP plugins, including the embedded KV-cache collectors. Metric authentication is
 configurable via `--metrics-endpoint-auth` (default `true`). TLS is a separate setting, configurable
 via `--metrics-cert-dir`; mutual TLS additionally requires `--metrics-client-ca-file`.
