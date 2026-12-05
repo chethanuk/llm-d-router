@@ -87,6 +87,41 @@ type Config struct {
 	// blocks in disaggregated serving, the computing engine otherwise. The
 	// first response byte remains the fallback release.
 	KVEventsSourceRef string `json:"kvEventsSourceRef,omitempty" pluginRef:""`
+	// ImageEstimate sets the diffusion-work estimate for image requests to
+	// match the model this pool serves.
+	ImageEstimate ImageEstimateConfig `json:"imageEstimate,omitzero"`
+}
+
+// ImageEstimateConfig holds the per-pool image-work parameters. A zero field
+// keeps the built-in default.
+type ImageEstimateConfig struct {
+	// DefaultInferenceSteps applies when a request omits num_inference_steps.
+	DefaultInferenceSteps int64 `json:"defaultInferenceSteps,omitempty"`
+	// DefaultSize ("WxH") applies when a request omits size.
+	DefaultSize string `json:"defaultSize,omitempty"`
+	// MaxImages caps the image count n of a request.
+	MaxImages int64 `json:"maxImages,omitempty"`
+	// WorkScale is the number of pixel-steps per token-equivalent work unit.
+	WorkScale float64 `json:"workScale,omitempty"`
+}
+
+func (c ImageEstimateConfig) validate() error {
+	if c.DefaultInferenceSteps < 0 || c.DefaultInferenceSteps > imageMaxInferenceSteps {
+		return fmt.Errorf("imageEstimate.defaultInferenceSteps must be between 0 and %d, got %d", imageMaxInferenceSteps, c.DefaultInferenceSteps)
+	}
+	if c.DefaultSize != "" {
+		w, h := fwkrequest.ParseResolution(c.DefaultSize)
+		if w <= 0 || h <= 0 || w > imageMaxPixels/h {
+			return fmt.Errorf("imageEstimate.defaultSize must be WxH with at most %d pixels, got %q", imageMaxPixels, c.DefaultSize)
+		}
+	}
+	if c.MaxImages < 0 {
+		return fmt.Errorf("imageEstimate.maxImages must be non-negative, got %d", c.MaxImages)
+	}
+	if c.WorkScale < 0 {
+		return fmt.Errorf("imageEstimate.workScale must be non-negative, got %v", c.WorkScale)
+	}
+	return nil
 }
 
 func defaultConfig() Config {
@@ -131,6 +166,9 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
 		return nil, fmt.Errorf("maxEstimatedOutputTokens must be non-negative, got %v", *cfg.MaxEstimatedOutputTokens)
 	}
+	if err := cfg.ImageEstimate.validate(); err != nil {
+		return nil, err
+	}
 
 	syncCrossReplicaState := true
 	if cfg.SyncCrossReplicaState != nil {
@@ -147,7 +185,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
 		completionTracker:         newCompletionTracker(),
-		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
+		tokenEstimator:            &SimpleTokenEstimator{MaxEstimatedOutputTokens: cfg.MaxEstimatedOutputTokens, ImageEstimate: cfg.ImageEstimate},
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
