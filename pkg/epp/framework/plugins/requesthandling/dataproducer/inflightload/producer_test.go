@@ -1692,12 +1692,14 @@ func TestInFlightLoadProducerFactory_ImageEstimate(t *testing.T) {
 		size   string
 		steps  *int64
 		n      *int64
+		layers *int64
 		want   int64
 	}{
 		{name: "no_image_estimate_keeps_defaults", params: `{}`, size: "", want: 5243},
 		{name: "default_steps_apply_when_steps_omitted", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", want: 420},
 		{name: "request_steps_override_default_steps", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", steps: ptr.To(int64(50)), want: 5243},
 		{name: "default_size_applies_when_size_omitted", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "", want: 1311},
+		{name: "layered_request_ignores_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "", layers: ptr.To(int64(4)), want: 10240},
 		{name: "request_size_overrides_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "1024x1024", want: 5243},
 		{name: "max_images_clamps_n", params: `{"imageEstimate":{"maxImages":2}}`, size: "1024x1024", n: ptr.To(int64(5)), want: 10486},
 		{name: "work_scale_divides_pixel_steps", params: `{"imageEstimate":{"workScale":20000}}`, size: "1024x1024", want: 2622},
@@ -1711,6 +1713,7 @@ func TestInFlightLoadProducerFactory_ImageEstimate(t *testing.T) {
 				json.NewDecoder(strings.NewReader(tc.params)), testutils.NewTestHandle(t.Context()))
 			require.NoError(t, err)
 			req := imagesRequest(tc.size, tc.steps, tc.n)
+			req.Body.Images.Layers = tc.layers
 			require.Equal(t, tc.want, p.(*InFlightLoadProducer).tokenEstimator.EstimateOutputFromRequest(req))
 		})
 	}
