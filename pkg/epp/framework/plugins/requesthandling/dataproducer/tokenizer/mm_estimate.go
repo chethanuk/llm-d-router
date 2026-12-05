@@ -65,6 +65,11 @@ const (
 	defaultVideoSourceFPS = 24 // strided frames: duration*sourceFPS/frameStride
 	// videoTokenFactor maps a frame's pixels to placeholder tokens (width*height/factor).
 	videoTokenFactor = 1024
+	// defaultMaxVideoTokens caps a video when maxVideoTokens is unset. The
+	// x-llm-d-video- headers are client-declared and not forwarded to the model
+	// server, so without a cap one header books up to maxEstimatedPromptTokens of
+	// in-flight load. 12288 matches the Qwen3-VL live-test configuration.
+	defaultMaxVideoTokens = 12288
 )
 
 // imageEstimator estimates an image's placeholder-token count from configured or
@@ -294,6 +299,9 @@ func (e videoEstimator) placeholderCount(meta videoMetadata) int {
 	tokens := e.frameCount(meta) * e.tokensPerFrame(meta)
 	if e.maxVideoTokens > 0 && tokens > e.maxVideoTokens {
 		tokens = e.maxVideoTokens
+	}
+	if e.maxVideoTokens <= 0 {
+		tokens = min(tokens, defaultMaxVideoTokens)
 	}
 	if tokens < 1 {
 		tokens = 1

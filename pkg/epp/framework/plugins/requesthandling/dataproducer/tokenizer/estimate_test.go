@@ -763,6 +763,32 @@ func TestVideoEstimator_MaxVideoTokens(t *testing.T) {
 	assert.Equal(t, 500, tp.Prompts[0].MultiModalFeatures[0].Length, "max-video-tokens cap")
 }
 
+// TestVideoEstimator_HeaderDurationBounded asserts client video headers cannot
+// push the placeholder count past a built-in cap when MaxVideoTokens is unset,
+// and that a configured MaxVideoTokens replaces that cap.
+func TestVideoEstimator_HeaderDurationBounded(t *testing.T) {
+	capped := estimateBackend{vid: newVideoEstimator(&estimateConfig{Video: &videoEstimateConfig{MaxVideoTokens: 40000}})}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		b    estimateBackend
+		want int
+	}{
+		{name: "huge_duration_header_without_cap", ctx: videoCtx(videoMetadata{duration: 100000}), b: estimateBackend{}, want: 12288},
+		// 20 frames * (7680*4320/1024 = 32400) = 648000 raw tokens.
+		{name: "huge_resolution_header_without_cap", ctx: videoCtx(videoMetadata{width: 7680, height: 4320}), b: estimateBackend{}, want: 12288},
+		{name: "huge_duration_header_with_configured_cap", ctx: videoCtx(videoMetadata{duration: 100000}), b: capped, want: 40000},
+		// 20 frames * (640*360/1024 = 225) = 4500, under the cap.
+		{name: "short_video_without_cap_is_unchanged", ctx: context.Background(), b: estimateBackend{}, want: 20 * 225},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp, err := tc.b.produce(tc.ctx, chatVideoBody("https://example.com/clip.mp4"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, tp.Prompts[0].MultiModalFeatures[0].Length)
+		})
+	}
+}
+
 // TestVideoEstimator_Qwen3AndGemma4 asserts the two documented model shapes
 // compute the expected placeholder counts.
 func TestVideoEstimator_Qwen3AndGemma4(t *testing.T) {

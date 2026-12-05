@@ -197,7 +197,7 @@ type videoEstimateConfig struct {
 	TokensPerFrame *tokensPerFrameConfig `json:"tokensPerFrame,omitempty"`
 	// Frames configures how many frames are sampled from the video.
 	Frames *framesConfig `json:"frames,omitempty"`
-	// MaxVideoTokens caps the total placeholder count. Zero means uncapped.
+	// MaxVideoTokens caps the total placeholder count. Zero means the default cap, 12288.
 	MaxVideoTokens int `json:"maxVideoTokens,omitempty"`
 }
 

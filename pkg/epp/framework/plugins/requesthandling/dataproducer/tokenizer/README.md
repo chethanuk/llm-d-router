@@ -248,7 +248,7 @@ apply to every video in the request.
 | `estimate.video.frames.strided.frameStride`   | `1`       | Strided-mode divisor: keep every Nth source frame.                                                                                                          |
 | `estimate.video.defaultResolution`    | 640×360   | Per-frame resolution for dynamic tokens-per-frame; fallback for the `x-llm-d-video-resolution` header.                                                      |
 | `estimate.video.defaultDuration`      | `10`      | Video length in seconds for frame counting; fallback for the `x-llm-d-video-duration-seconds` header.                                                       |
-| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = uncapped).                                                                                                         |
+| `estimate.video.maxVideoTokens`       | `12288`   | Overall placeholder cap for a video (0 = default). Set a larger value for longer videos.                                                                    |
 
 Audio estimation is `min(duration × tokensPerSecond, maxAudioTokens) +
 overheadTokens`. Audio towers turn a clip into encoder frames at a fixed rate and
