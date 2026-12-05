@@ -101,6 +101,8 @@ type FlowRegistry struct {
 	flowStates sync.Map // FlowKey -> *flowState
 
 	// priorityBandStates tracks dynamically provisioned bands, keyed by priority (int)
+	// sync.Map: one entry per priority, loaded by every new flow's band pin and stored again only after
+	// GC or ApplyDesiredPriorities deletes it (godoc case 1). The pin itself never takes fr.mu.
 	priorityBandStates sync.Map // stores `int` -> *priorityBandState
 
 	// totals aggregates occupancy across all priority bands, updated lock-free by every managedQueue.
