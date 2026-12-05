@@ -97,7 +97,7 @@ type Config struct {
 type ImageEstimateConfig struct {
 	// DefaultInferenceSteps applies when a request omits num_inference_steps.
 	DefaultInferenceSteps int64 `json:"defaultInferenceSteps,omitempty"`
-	// DefaultSize ("WxH") applies when a request omits size.
+	// DefaultSize ("WxH") applies when a non-layered request omits size.
 	DefaultSize string `json:"defaultSize,omitempty"`
 	// MaxImages caps the image count n of a request.
 	MaxImages int64 `json:"maxImages,omitempty"`
@@ -115,11 +115,12 @@ func (c ImageEstimateConfig) validate() error {
 			return fmt.Errorf("imageEstimate.defaultSize must be WxH with at most %d pixels, got %q", imageMaxPixels, c.DefaultSize)
 		}
 	}
-	if c.MaxImages < 0 {
-		return fmt.Errorf("imageEstimate.maxImages must be non-negative, got %d", c.MaxImages)
+	// The bounds keep steps x n x layers x pixels / workScale inside int64.
+	if c.MaxImages < 0 || c.MaxImages > imageMaxConfiguredImages {
+		return fmt.Errorf("imageEstimate.maxImages must be between 0 and %d, got %d", imageMaxConfiguredImages, c.MaxImages)
 	}
-	if c.WorkScale < 0 {
-		return fmt.Errorf("imageEstimate.workScale must be non-negative, got %v", c.WorkScale)
+	if c.WorkScale != 0 && c.WorkScale < 1 {
+		return fmt.Errorf("imageEstimate.workScale must be 0 or at least 1, got %v", c.WorkScale)
 	}
 	return nil
 }

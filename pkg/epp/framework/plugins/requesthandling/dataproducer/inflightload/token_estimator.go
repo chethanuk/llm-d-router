@@ -71,6 +71,8 @@ const (
 	imageDefaultPixels         int64 = 1024 * 1024
 	imageMaxInferenceSteps     int64 = 200
 	imageMaxImages             int64 = 10
+	// imageMaxConfiguredImages bounds the imageEstimate.maxImages parameter.
+	imageMaxConfiguredImages int64 = 1000
 	// Layered image models denoise a sequence of layers plus the origin frame.
 	imageDefaultLayers        int64 = 4
 	imageDefaultLayeredPixels int64 = 640 * 640
