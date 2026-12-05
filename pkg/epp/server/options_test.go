@@ -510,6 +510,44 @@ func TestPortFlags(t *testing.T) {
 	}
 }
 
+func TestMetricsBindAddressFlag(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		expectedAddr string
+		expectErr    bool
+	}{
+		{name: "default", args: []string{}, expectedAddr: ":9090"},
+		{name: "ipv4_loopback", args: []string{"--metrics-bind-address", "127.0.0.1"}, expectedAddr: "127.0.0.1:9090"},
+		{name: "ipv6_loopback", args: []string{"--metrics-bind-address", "::1"}, expectedAddr: "[::1]:9090"},
+		{name: "unspecified_ipv4", args: []string{"--metrics-bind-address", "0.0.0.0"}, expectedAddr: "0.0.0.0:9090"},
+		{name: "ephemeral_metrics_port", args: []string{"--metrics-bind-address", "127.0.0.1", "--metrics-port", "0"}, expectedAddr: "127.0.0.1:0"},
+		{name: "explicit_empty", args: []string{"--metrics-bind-address", ""}, expectedAddr: ":9090"},
+		{name: "hostname_rejected", args: []string{"--metrics-bind-address", "localhost"}, expectErr: true},
+		{name: "bracketed_ipv6_rejected", args: []string{"--metrics-bind-address", "[::1]"}, expectErr: true},
+		{name: "host_port_rejected", args: []string{"--metrics-bind-address", "127.0.0.1:9090"}, expectErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := pflag.NewFlagSet(tt.name, pflag.ContinueOnError)
+			opts := NewOptions()
+			opts.AddFlags(fs)
+
+			argv := append([]string{"--pool-name", testPoolName, "--config-file", testConfigFile}, tt.args...)
+			require.NoError(t, fs.Parse(argv), "flag parsing failed unexpectedly")
+
+			err := opts.Validate()
+			if tt.expectErr {
+				require.ErrorContains(t, err, "metrics-bind-address")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedAddr, opts.MetricsAddr())
+		})
+	}
+}
+
 func TestValidateDirectValues(t *testing.T) {
 	opts := NewOptions()
 	opts.PoolName = testPoolName // bypass other validations
