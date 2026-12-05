@@ -1687,13 +1687,12 @@ func TestInFlightLoadProducerFactory_ImageEstimate(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		params  string
-		size    string
-		steps   *int64
-		n       *int64
-		want    int64
-		wantErr bool
+		name   string
+		params string
+		size   string
+		steps  *int64
+		n      *int64
+		want   int64
 	}{
 		{name: "no_image_estimate_keeps_defaults", params: `{}`, size: "", want: 5243},
 		{name: "default_steps_apply_when_steps_omitted", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", want: 420},
@@ -1703,29 +1702,44 @@ func TestInFlightLoadProducerFactory_ImageEstimate(t *testing.T) {
 		{name: "max_images_clamps_n", params: `{"imageEstimate":{"maxImages":2}}`, size: "1024x1024", n: ptr.To(int64(5)), want: 10486},
 		{name: "work_scale_divides_pixel_steps", params: `{"imageEstimate":{"workScale":20000}}`, size: "1024x1024", want: 2622},
 		{name: "zero_values_keep_defaults", params: `{"imageEstimate":{"defaultInferenceSteps":0,"maxImages":0,"workScale":0}}`, size: "", want: 5243},
-		{name: "negative_default_steps_rejected", params: `{"imageEstimate":{"defaultInferenceSteps":-1}}`, wantErr: true},
-		{name: "default_steps_above_max_rejected", params: `{"imageEstimate":{"defaultInferenceSteps":201}}`, wantErr: true},
-		{name: "negative_max_images_rejected", params: `{"imageEstimate":{"maxImages":-1}}`, wantErr: true},
-		{name: "negative_work_scale_rejected", params: `{"imageEstimate":{"workScale":-1}}`, wantErr: true},
-		{name: "malformed_default_size_rejected", params: `{"imageEstimate":{"defaultSize":"abc"}}`, wantErr: true},
-		{name: "zero_dimension_default_size_rejected", params: `{"imageEstimate":{"defaultSize":"0x512"}}`, wantErr: true},
-		{name: "oversized_default_size_rejected", params: `{"imageEstimate":{"defaultSize":"8192x8192"}}`, wantErr: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
 			p, err := InFlightLoadProducerFactory("inflight-load-producer",
-				json.NewDecoder(strings.NewReader(tc.params)), testutils.NewTestHandle(ctx))
-			if tc.wantErr {
-				require.Error(t, err)
-				return
-			}
+				json.NewDecoder(strings.NewReader(tc.params)), testutils.NewTestHandle(t.Context()))
 			require.NoError(t, err)
 			req := imagesRequest(tc.size, tc.steps, tc.n)
 			require.Equal(t, tc.want, p.(*InFlightLoadProducer).tokenEstimator.EstimateOutputFromRequest(req))
+		})
+	}
+}
+
+func TestInFlightLoadProducerFactory_ImageEstimateRejectsInvalid(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		params string
+	}{
+		{name: "negative_default_steps", params: `{"imageEstimate":{"defaultInferenceSteps":-1}}`},
+		{name: "default_steps_above_max", params: `{"imageEstimate":{"defaultInferenceSteps":201}}`},
+		{name: "negative_max_images", params: `{"imageEstimate":{"maxImages":-1}}`},
+		{name: "max_images_above_limit", params: `{"imageEstimate":{"maxImages":1001}}`},
+		{name: "negative_work_scale", params: `{"imageEstimate":{"workScale":-1}}`},
+		{name: "work_scale_below_one", params: `{"imageEstimate":{"workScale":0.5}}`},
+		{name: "malformed_default_size", params: `{"imageEstimate":{"defaultSize":"abc"}}`},
+		{name: "zero_dimension_default_size", params: `{"imageEstimate":{"defaultSize":"0x512"}}`},
+		{name: "oversized_default_size", params: `{"imageEstimate":{"defaultSize":"8192x8192"}}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := InFlightLoadProducerFactory("inflight-load-producer",
+				json.NewDecoder(strings.NewReader(tc.params)), testutils.NewTestHandle(t.Context()))
+			require.ErrorContains(t, err, "imageEstimate.")
 		})
 	}
 }
