@@ -1652,6 +1652,53 @@ func TestInFlightLoadProducerFactory_MaxEstimatedOutputTokens(t *testing.T) {
 	})
 }
 
+func TestInFlightLoadProducerFactory_ImageEstimate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		params  string
+		size    string
+		steps   *int64
+		n       *int64
+		want    int64
+		wantErr bool
+	}{
+		{name: "no_image_estimate_keeps_defaults", params: `{}`, size: "", want: 5243},
+		{name: "default_steps_apply_when_steps_omitted", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", want: 420},
+		{name: "request_steps_override_default_steps", params: `{"imageEstimate":{"defaultInferenceSteps":4}}`, size: "1024x1024", steps: ptr.To(int64(50)), want: 5243},
+		{name: "default_size_applies_when_size_omitted", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "", want: 1311},
+		{name: "request_size_overrides_default_size", params: `{"imageEstimate":{"defaultSize":"512x512"}}`, size: "1024x1024", want: 5243},
+		{name: "max_images_clamps_n", params: `{"imageEstimate":{"maxImages":2}}`, size: "1024x1024", n: ptr.To(int64(5)), want: 10486},
+		{name: "work_scale_divides_pixel_steps", params: `{"imageEstimate":{"workScale":20000}}`, size: "1024x1024", want: 2622},
+		{name: "zero_values_keep_defaults", params: `{"imageEstimate":{"defaultInferenceSteps":0,"maxImages":0,"workScale":0}}`, size: "", want: 5243},
+		{name: "negative_default_steps_rejected", params: `{"imageEstimate":{"defaultInferenceSteps":-1}}`, wantErr: true},
+		{name: "default_steps_above_max_rejected", params: `{"imageEstimate":{"defaultInferenceSteps":201}}`, wantErr: true},
+		{name: "negative_max_images_rejected", params: `{"imageEstimate":{"maxImages":-1}}`, wantErr: true},
+		{name: "negative_work_scale_rejected", params: `{"imageEstimate":{"workScale":-1}}`, wantErr: true},
+		{name: "malformed_default_size_rejected", params: `{"imageEstimate":{"defaultSize":"abc"}}`, wantErr: true},
+		{name: "zero_dimension_default_size_rejected", params: `{"imageEstimate":{"defaultSize":"0x512"}}`, wantErr: true},
+		{name: "oversized_default_size_rejected", params: `{"imageEstimate":{"defaultSize":"8192x8192"}}`, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			p, err := InFlightLoadProducerFactory("inflight-load-producer",
+				json.NewDecoder(strings.NewReader(tc.params)), testutils.NewTestHandle(ctx))
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			req := imagesRequest(tc.size, tc.steps, tc.n)
+			require.Equal(t, tc.want, p.(*InFlightLoadProducer).tokenEstimator.EstimateOutputFromRequest(req))
+		})
+	}
+}
+
 // newStubSchedulingEndpointWithRole creates a stub endpoint carrying the given
 // pod-role label (values: "prefill", "decode", "encode-prefill", etc.).
 func newStubSchedulingEndpointWithRole(name, role string) *stubSchedulingEndpoint {
