@@ -115,10 +115,11 @@ func (c ImageEstimateConfig) validate() error {
 			return fmt.Errorf("imageEstimate.defaultSize must be WxH with at most %d pixels, got %q", imageMaxPixels, c.DefaultSize)
 		}
 	}
-	// The bounds keep steps x n x layers x pixels / workScale inside int64.
+	// Bounded so steps x n x layers x pixels stays inside int64.
 	if c.MaxImages < 0 || c.MaxImages > imageMaxConfiguredImages {
 		return fmt.Errorf("imageEstimate.maxImages must be between 0 and %d, got %d", imageMaxConfiguredImages, c.MaxImages)
 	}
+	// With the other bounds, a scale of at least 1 keeps the work inside int64.
 	if c.WorkScale != 0 && c.WorkScale < 1 {
 		return fmt.Errorf("imageEstimate.workScale must be 0 or at least 1, got %v", c.WorkScale)
 	}
