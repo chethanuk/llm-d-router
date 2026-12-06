@@ -519,7 +519,8 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 				rks = requestKeys[ri : ri+1]
 			}
 		}
-		m.engineToRequestKeys.Add(engineKeys[pe], rks)
+		old, _ := m.engineToRequestKeys.Peek(engineKeys[pe])
+		m.engineToRequestKeys.Add(engineKeys[pe], mergeRequestKeys(old, rks))
 		prev = next
 	}
 }

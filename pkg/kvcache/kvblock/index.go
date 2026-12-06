@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -270,6 +271,23 @@ func trimInteriorMark(rks []BlockHash) []BlockHash {
 		return rks[:n-1]
 	}
 	return rks
+}
+
+// mergeRequestKeys returns rks plus the request keys of old it lacks, like
+// RedisIndex's ZAdd. Another pod storing the same engine hash with other
+// tokens must not unmap this pod's request keys, or its removal misses them.
+// rks keeps its tail, so GetRequestKey still resolves to the latest store.
+func mergeRequestKeys(old, rks []BlockHash) []BlockHash {
+	var kept []BlockHash
+	for _, rk := range old {
+		if rk != EmptyBlockHash && !slices.Contains(rks, rk) {
+			kept = append(kept, rk)
+		}
+	}
+	if kept == nil {
+		return rks
+	}
+	return append(kept, rks...)
 }
 
 // valid reports whether the sizes place a canonical block boundary.

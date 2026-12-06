@@ -254,7 +254,8 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	if engineKeys != nil {
 		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
 		for ek, rks := range mappings {
-			m.requestKeys.Add(ek, rks)
+			old, _ := m.requestKeys.Peek(ek)
+			m.requestKeys.Add(ek, mergeRequestKeys(old, rks))
 		}
 	}
 
