@@ -642,14 +642,17 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		// emptied request key.
 		var released []*engineMapping
 		for _, key := range keys {
-			mapping := m.engineMappings.resolve(key).mapping
-			if mapping == nil {
+			ref := m.engineMappings.resolve(key)
+			if ref.mapping == nil {
 				if traceLogger.Enabled() {
 					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
 				}
 				continue
 			}
-			for _, rk := range mapping.requestKeys {
+			for _, rk := range ref.evictionKeys() {
+				if rk == EmptyBlockHash {
+					continue
+				}
 				m.evictPodsFromRequestKey(rk, key, entries, &released, traceLogger)
 			}
 		}
@@ -661,8 +664,8 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 			m.engineMappings.release(mapping)
 		}
 		for _, key := range keys {
-			mapping := m.engineMappings.resolve(key).mapping
-			if mapping != nil && mapping.entries == 0 && !m.anyResidentLocked(mapping.requestKeys) {
+			ref := m.engineMappings.resolve(key)
+			if ref.mapping != nil && ref.mapping.entries == 0 && !m.anyResidentLocked(ref.evictionKeys()) {
 				m.engineMappings.delete(key)
 			}
 		}

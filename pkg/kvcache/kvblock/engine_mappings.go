@@ -37,9 +37,19 @@ type engineMapping struct {
 // engineKeyRef is the table entry of an engine key.
 type engineKeyRef struct {
 	mapping *engineMapping
+	// history is the bounded merged key list for eviction after a collision.
+	// Readers resolve the latest store through mapping and never see history.
+	history []BlockHash
 	// interior is set when the engine block ends inside a canonical block, so that no
 	// child can be chained on it.
 	interior bool
+}
+
+func (ref engineKeyRef) evictionKeys() []BlockHash {
+	if ref.history != nil {
+		return ref.history
+	}
+	return ref.mapping.requestKeys
 }
 
 // engineMappings resolves the engine keys that KV events name.
@@ -90,7 +100,19 @@ func (t *engineMappings) resolve(engineKey BlockHash) engineKeyRef {
 // block got in this write, or nil. The caller also holds mu, and calls settle after
 // it has stored the pod entries.
 func (t *engineMappings) storeLocked(engineKey, requestKeys []BlockHash, interior bool, shared *engineMapping) *engineMapping {
-	old, m := t.byEngineKey[engineKey[0]].mapping, shared
+	ref := t.byEngineKey[engineKey[0]]
+	old, m := ref.mapping, shared
+	var history []BlockHash
+	if old != nil {
+		if slices.Equal(old.requestKeys, requestKeys) {
+			history = ref.history
+		} else {
+			merged := mergeRequestKeys(ref.evictionKeys(), requestKeys)
+			if len(merged) > len(requestKeys) {
+				history = merged
+			}
+		}
+	}
 	if m == nil && old != nil && slices.Equal(old.requestKeys, requestKeys) {
 		m = old
 	}
@@ -103,7 +125,7 @@ func (t *engineMappings) storeLocked(engineKey, requestKeys []BlockHash, interio
 	} else if m != old {
 		m.engineKeys = append(m.engineKeys, engineKey[0])
 	}
-	t.byEngineKey[engineKey[0]] = engineKeyRef{mapping: m, interior: interior}
+	t.byEngineKey[engineKey[0]] = engineKeyRef{mapping: m, history: history, interior: interior}
 	return m
 }
 

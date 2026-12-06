@@ -254,7 +254,8 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	if engineKeys != nil {
 		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
 		for ek, rks := range mappings {
-			m.requestKeys.Add(ek, rks)
+			old, _ := m.requestKeys.Peek(ek)
+			m.requestKeys.Add(ek, mergeRequestKeys(old, rks))
 		}
 	}
 
@@ -368,6 +369,9 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys 
 				continue
 			}
 			for _, rk := range rks {
+				if rk == EmptyBlockHash {
+					continue
+				}
 				m.evictPodsFromRequestKey(rk, key, entries, traceLogger)
 			}
 			allEmpty := true
@@ -522,7 +526,7 @@ func (m *CostAwareMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []
 	groups := make([][]BlockHash, len(engineKeys))
 	for i, engineKey := range engineKeys {
 		rks, _ := m.requestKeys.Get(engineKey)
-		groups[i] = trimInteriorMark(rks)
+		groups[i] = latestStoreKeys(rks)
 	}
 	return groups, nil
 }
