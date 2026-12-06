@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -270,6 +271,30 @@ func trimInteriorMark(rks []BlockHash) []BlockHash {
 		return rks[:n-1]
 	}
 	return rks
+}
+
+// maxMergedRequestKeys caps the request keys an engine key mapping keeps from
+// earlier stores. Each pod that stores a colliding engine hash adds about one,
+// and a request key holds at most defaultPodsPerKey pods.
+const maxMergedRequestKeys = defaultPodsPerKey
+
+// mergeRequestKeys returns rks plus the request keys of old that rks lacks, up
+// to the newest maxMergedRequestKeys of them, like RedisIndex's ZAdd. Another
+// pod storing the same engine hash with other tokens must not unmap this pod's
+// request keys, or its removal misses them. rks keeps the tail, so
+// GetRequestKey still resolves to the latest store.
+func mergeRequestKeys(old, rks []BlockHash) []BlockHash {
+	var kept []BlockHash
+	for _, rk := range old {
+		if rk != EmptyBlockHash && !slices.Contains(rks, rk) {
+			kept = append(kept, rk)
+		}
+	}
+	if kept == nil {
+		return rks
+	}
+	kept = kept[max(0, len(kept)-maxMergedRequestKeys):]
+	return append(kept, rks...)
 }
 
 // valid reports whether the sizes place a canonical block boundary.
