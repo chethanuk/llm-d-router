@@ -42,6 +42,8 @@ type evictionEntry struct {
 //
 // All methods are goroutine-safe.
 type EvictionRegistry struct {
+	// sync.Map: a request's goroutines register and deregister only its own ID, so concurrent
+	// requests write disjoint keys (godoc case 2).
 	entries sync.Map // requestID (string) → *evictionEntry
 }
 

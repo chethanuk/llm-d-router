@@ -58,6 +58,8 @@ var _ EvictorWithRegistry = (*ImmediateResponseEvictor)(nil)
 // to Envoy when it is closed, causing Envoy to reset the upstream connection to the model server.
 type ImmediateResponseEvictor struct {
 	// closeOnce tracks which channels have been closed to prevent double-close panics.
+	// sync.Map, though neither godoc case applies: the reclamation loop stores a request's entry on
+	// Evict and that request's cleanup deletes it, so contention stays per request ID.
 	closeOnce sync.Map // requestID → *sync.Once
 	registry  *EvictionRegistry
 }
