@@ -63,7 +63,9 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
-	reqCtx.responseSize += len(responseBytes)
+	if reqCtx.modelServerStreaming || !reqCtx.opaqueResponse { // the opaque branch counts each forwarded chunk itself
+		reqCtx.responseSize += len(responseBytes)
+	}
 
 	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		reqCtx.firstTokenTimestamp = time.Now()

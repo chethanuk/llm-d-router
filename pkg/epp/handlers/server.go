@@ -312,6 +312,9 @@ type RequestContext struct {
 	modelServerStreaming bool
 	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
 	opaqueResponse bool
+	// opaqueJSON is a capped copy of an opaque application/json body, handed to the parser at end of stream.
+	opaqueJSON     []byte
+	opaqueJSONOver bool
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -1153,10 +1156,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					reqCtx.firstTokenTimestamp = respBodyStart
 				}
 				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
+				reqCtx.captureOpaqueJSON(chunk)
 				if endOfStream {
 					reqCtx.responseComplete = true
 					reqCtx.responseCompleteTimestamp = respBodyStart
-					s.HandleResponseBody(ctx, reqCtx, nil, true)
+					s.HandleResponseBody(ctx, reqCtx, reqCtx.opaqueJSON, true)
 				}
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
@@ -1569,4 +1573,21 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		logger.V(logutil.DEBUG).Info("EPP sent trailer back to proxy")
 	}
 	return nil
+}
+
+// maxOpaqueJSONBytes caps the side copy of an opaque JSON body kept for usage parsing.
+const maxOpaqueJSONBytes = 1 << 20
+
+// captureOpaqueJSON copies an opaque application/json chunk for usage parsing; the chunk is
+// still forwarded unchanged. A body over the cap is dropped and parsed as empty.
+func (r *RequestContext) captureOpaqueJSON(chunk []byte) {
+	mediaType, _, _ := strings.Cut(r.Response.Headers[reqcommon.HeaderContentType], ";")
+	if r.opaqueJSONOver || !strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
+		return
+	}
+	if len(r.opaqueJSON)+len(chunk) > maxOpaqueJSONBytes {
+		r.opaqueJSON, r.opaqueJSONOver = nil, true
+		return
+	}
+	r.opaqueJSON = append(r.opaqueJSON, chunk...)
 }

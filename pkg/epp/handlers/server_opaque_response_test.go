@@ -457,7 +457,11 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 				// An event stream stays on the streaming path, which records inter-token latency per chunk.
 				require.Equal(t, uint64(len(tc.chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
 			} else {
-				require.Equal(t, []string{""}, parser.bodies, "one final ParseResponse call with an empty body")
+				wantBody := ""
+				if tc.contentType == "application/json" {
+					wantBody = string(bytes.Join(tc.chunks, nil)) // capped copy for usage parsing
+				}
+				require.Equal(t, []string{wantBody}, parser.bodies, "one final ParseResponse call")
 				require.Equal(t, []bool{true}, parser.ends)
 			}
 			require.Zero(t, runningRequests(t))

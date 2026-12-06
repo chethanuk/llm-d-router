@@ -20,12 +20,14 @@ package passthrough
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 )
 
 const (
@@ -82,7 +84,23 @@ func (p *PassthroughParser) ParseRequest(ctx context.Context, body []byte, heade
 	}, nil
 }
 
-// ParseResponse does nothing and returns nil.
+// ParseResponse reads OpenAI-style usage and stream events from a JSON or SSE body so
+// usage-based policies charge unclaimed generation paths. Other bodies return nil.
 func (p *PassthroughParser) ParseResponse(ctx context.Context, body []byte, headers map[string]string, isEnd bool) (*fwkrh.ParsedResponse, error) {
+	for k, v := range headers {
+		if !strings.EqualFold(k, "content-type") {
+			continue
+		}
+		mt, _, _ := strings.Cut(v, ";")
+		if mt = strings.ToLower(strings.TrimSpace(mt)); mt == "application/json" || mt == "text/event-stream" {
+			resp, err := usageParser.ParseResponse(ctx, body, headers, isEnd)
+			if err != nil || resp == nil {
+				return nil, nil //nolint:nilnil // an unparseable opaque body is not an error
+			}
+			return &fwkrh.ParsedResponse{Usage: resp.Usage, StreamedEvents: resp.StreamedEvents}, nil
+		}
+	}
 	return nil, nil //nolint:nilnil
 }
+
+var usageParser = openai.NewOpenAIParser()
