@@ -356,8 +356,8 @@ A scorer kept outside this repository is registered from your own `main`
  package instead, which then builds a custom EPP binary. See
  [Registering out-of-tree plugins](plugins-vs-builtins.md#registering-out-of-tree-plugins).
 
-To run your scorer in a cluster, build an EPP image from your tree, for
- example with `make image-build-epp IMAGE_REGISTRY=<your-registry> EPP_TAG=<tag>`,
+To run an in-tree scorer in a cluster, build an EPP image from this
+ repository, for example with `make image-build-epp IMAGE_REGISTRY=<your-registry> EPP_TAG=<tag>`,
  push it with `make image-push-epp` and the same variables, and point your
  deployment at it.
 
