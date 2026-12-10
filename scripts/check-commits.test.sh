@@ -89,11 +89,21 @@ assert_pass "trailer email case differs" "$r"
 # 4. Trailer naming a different email than the author fails and names the commit.
 r=$(new_repo wrong-email)
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Other <other@example.com>"
-assert_fail_contains "trailer email mismatch" "$r" "$(git -C "$r" rev-parse --short HEAD)"
+assert_fail_contains "trailer email mismatch" "$r" "Missing Signed-off-by matching the commit author email: $(git -C "$r" rev-parse --short HEAD)"
 
 # 5. Commit with no Signed-off-by trailer fails and names the commit.
 r=$(new_repo no-trailer)
 git -C "$r" commit -q --allow-empty -m "feature work"
-assert_fail_contains "missing trailer" "$r" "$(git -C "$r" rev-parse --short HEAD)"
+assert_fail_contains "missing trailer" "$r" "Missing Signed-off-by matching the commit author email: $(git -C "$r" rev-parse --short HEAD)"
+
+# 6. An unsigned commit brought in by merging a side branch still fails.
+r=$(new_repo side-branch)
+git -C "$r" commit -q -s --allow-empty -m "feature work"
+git -C "$r" checkout -q -b side main
+git -C "$r" commit -q --allow-empty -m "side work, no sign-off"
+side=$(git -C "$r" rev-parse --short HEAD)
+git -C "$r" checkout -q feature
+git -C "$r" merge -q --no-ff --no-edit side
+assert_fail_contains "unsigned commit from merged side branch" "$r" "Missing Signed-off-by matching the commit author email: ${side}"
 
 exit "${FAILED}"

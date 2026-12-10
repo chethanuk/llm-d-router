@@ -33,9 +33,10 @@ ERR_DCO=""
 
 for commit in $COMMITS; do
     HASH=$(git rev-parse --short "$commit")
-    # tr instead of ${var,,}: macOS ships bash 3.2.
-    author_email=$(git show -s --format='%ae' "$commit" | tr '[:upper:]' '[:lower:]')
-    trailers=$(git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | tr '[:upper:]' '[:lower:]')
+    # tr instead of ${var,,}: macOS ships bash 3.2. --no-show-signature keeps
+    # log.showSignature=true from mixing signature text into the output.
+    author_email=$(git show -s --no-show-signature --format='%ae' "$commit" | tr '[:upper:]' '[:lower:]')
+    trailers=$(git show -s --no-show-signature --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | tr '[:upper:]' '[:lower:]')
 
     # A Signed-off-by trailer must carry the author email, compared without
     # regard to case.
