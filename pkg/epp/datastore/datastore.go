@@ -630,7 +630,11 @@ func (ds *datastore) podRanks(pod *corev1.Pod, pool *datalayer.EndpointPool) (ra
 			n, len(pool.TargetPorts))
 	}
 	if n == 1 {
-		return 1, 0, nil
+		// A one-rank pod without the label keeps rank 0 and its endpoint. With several target
+		// ports, the start rank plus the port index is not a global rank.
+		if _, labeled := pod.GetLabels()[ds.startRankLabel]; !labeled || len(pool.TargetPorts) != 1 {
+			return 1, 0, nil
+		}
 	}
 	startRank, err = ds.dataParallelStartRank(pod, n)
 	return n, startRank, err

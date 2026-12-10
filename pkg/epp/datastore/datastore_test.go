@@ -984,6 +984,18 @@ func TestDataParallelSizeLocalAnnotation(t *testing.T) {
 		assert.Equal(t, map[string]rank{"w1-rank-0": {2, true}, "w1-rank-1": {3, true}}, endpoints(ds))
 	})
 
+	// One rank per pod, for example DP=2 with TP=8 and one pod per node: pod k serves global rank k,
+	// which offsets its KV-event and P2P ports.
+	t.Run("one_rank_pod_takes_global_rank_from_label", func(t *testing.T) {
+		const indexLabel = "leaderworkerset.sigs.k8s.io/worker-index"
+		ds := newDatastore(t, indexLabel, 8000)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx,
+			pod("w3", map[string]string{dataParallelSizeLocalAnnotation: "1"}, map[string]string{indexLabel: "3"})))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx,
+			pod("unlabeled", map[string]string{dataParallelSizeLocalAnnotation: "1"}, nil)))
+		assert.Equal(t, map[string]rank{"w3-rank-0": {3, false}, "unlabeled-rank-0": {0, false}}, endpoints(ds))
+	})
+
 	aboveMax := strconv.Itoa(maxDataParallelSizeLocal + 1)
 	for _, value := range []string{"0", "-1", "two", aboveMax, "4000000000000000000"} {
 		t.Run("malformed annotation "+value+" gets no endpoints", func(t *testing.T) {
