@@ -55,6 +55,8 @@ func TestScreen(t *testing.T) {
 		{name: "pin matches a bracketed IPv6 address", request: pinned("[fd00::7]:8000"), endpoints: all, want: []fwksched.Endpoint{v6}},
 		{name: "pin matches an upper-case IPv6 address", request: pinned("[FD00::7]:8000"), endpoints: all, want: []fwksched.Endpoint{v6}},
 		{name: "pin matches an expanded IPv6 address", request: pinned("[fd00:0:0:0:0:0:0:7]:8000"), endpoints: all, want: []fwksched.Endpoint{v6}},
+		{name: "pin matches an IPv4-mapped IPv6 address", request: pinned("[::ffff:10.0.3.7]:8000"), endpoints: all, want: []fwksched.Endpoint{p1}},
+		{name: "pin matches a hex IPv4-mapped IPv6 address", request: pinned("[::FFFF:a00:307]:8000"), endpoints: all, want: []fwksched.Endpoint{p1}},
 		{name: "endpoint without metadata is skipped", request: pinned("10.0.3.8:8000"), endpoints: []fwksched.Endpoint{noMetadata, p2}, want: []fwksched.Endpoint{p2}},
 		{name: "pin to a missing endpoint keeps nothing", request: pinned("10.0.9.9:8000"), endpoints: all, want: nil},
 		{name: "pin with no candidates keeps nothing", request: pinned("10.0.3.7:8000"), endpoints: nil, want: nil},
