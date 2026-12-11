@@ -1193,6 +1193,10 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 			if err != nil {
 				return nil, 0, 0, errors.New("features.mm_placeholders.length must be a non-negative integer")
 			}
+			isEmbed, err := reqcommon.PlaceholderIsEmbed(pMap["is_embed"], length)
+			if err != nil {
+				return nil, 0, 0, errors.New("features.mm_placeholders.is_embed must be null or an array of length booleans")
+			}
 			if tokenCount >= 0 && (offset >= tokenCount || length > tokenCount-offset) {
 				return nil, 0, 0, errors.New("features.mm_placeholders span exceeds token_ids length")
 			}
@@ -1226,6 +1230,7 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 						Offset:     uint64(offset), //#nosec G115 -- NonNegativeInt verified >= 0
 						Length:     uint64(length), //#nosec G115 -- NonNegativeInt verified >= 0
 						MmHash:     proto.String(hash),
+						IsEmbed:    isEmbed,
 					},
 				},
 			})

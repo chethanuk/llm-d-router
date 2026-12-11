@@ -281,7 +281,7 @@ func (s *EncodeStep) buildEncodeBody(reqCtx *pipeline.RequestContext, entry pipe
 			"token_ids": tokenIDs,
 			"features": map[string]any{
 				"mm_hashes":       map[reqcommon.Modality][]string{mod: {entry.Hash}},
-				"mm_placeholders": map[reqcommon.Modality][]any{mod: {map[string]any{"offset": 1, "length": entry.Placeholder.Length}}},
+				"mm_placeholders": map[reqcommon.Modality][]any{mod: {placeholderWire(1, entry.Placeholder)}},
 				"kwargs_data":     singleEntryKwargs(mod, entry.KwargsData),
 			},
 		}
@@ -314,6 +314,8 @@ func (s *EncodeStep) buildEncodeContentPartsBody(reqCtx *pipeline.RequestContext
 	}
 	collapsed := entry
 	collapsed.Placeholder.Length = 1
+	// Render's mask covers the full span, not the one collapsed token.
+	collapsed.Placeholder.IsEmbed = nil
 	tokenIDs, err := s.buildEncodeTokenIDs(reqCtx.TokenIDs, collapsed)
 	if err != nil {
 		return nil, err
