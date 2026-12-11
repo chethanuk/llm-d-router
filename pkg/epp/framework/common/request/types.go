@@ -289,6 +289,9 @@ type MultiModalFeature struct {
 	Offset int
 	// Length is the number of placeholder tokens this item occupies.
 	Length int
+	// DurationSeconds is the clip length, in seconds, that the token producer
+	// resolved for an uploaded audio item. Zero when it was not resolved.
+	DurationSeconds float64
 }
 
 // Prompt represents the prompt field in a /v1/completions request.

@@ -1754,6 +1754,36 @@ func TestTranscriptionsEstimator_NoFilePart(t *testing.T) {
 	assert.Equal(t, audioTokens(defaultAudioDuration), tp.Prompts[0].MultiModalFeatures[0].Length)
 }
 
+// TestAudioDurationSeconds_MatchesConfiguredInputDuration asserts the output
+// side reads back the duration the input estimate resolved with the configured
+// estimate.audio defaults, and falls back to built-in defaults without one.
+func TestAudioDurationSeconds_MatchesConfiguredInputDuration(t *testing.T) {
+	configured := estimateBackend{aud: newAudioEstimator(&estimateConfig{
+		Audio: &audioEstimateConfig{DefaultBytesPerSecond: 4000, DefaultDuration: 7},
+	})}
+	tests := []struct {
+		name    string
+		backend estimateBackend
+		media   fwkrequest.UploadedMedia
+		want    float64
+	}{
+		{"non-wav payload uses configured byte rate", configured, fwkrequest.UploadedMedia{SizeBytes: 40000, Head: []byte("not-a-wav-header")}, 10},
+		{"empty payload uses configured default duration", configured, fwkrequest.UploadedMedia{}, 7},
+		{"unconfigured backend uses built-in byte rate", estimateBackend{}, fwkrequest.UploadedMedia{SizeBytes: 40000, Head: []byte("not-a-wav-header")}, 2.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tp, err := tt.backend.produce(context.Background(), transcriptionsBody("", tt.media))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, AudioDurationSeconds(tp, tt.media.Head, tt.media.SizeBytes, nil))
+		})
+	}
+
+	t.Run("no tokenized request falls back to built-in defaults", func(t *testing.T) {
+		assert.Equal(t, float64(defaultAudioDuration), AudioDurationSeconds(nil, nil, 0, nil))
+	})
+}
+
 // TestEstimateBackend_ChatAudioWeightingDistinct asserts two clips of different
 // length produce different token streams, so audio weighting reaches the
 // locality keys instead of collapsing to one placeholder.
