@@ -51,6 +51,12 @@ Parameters:
   carried it. Defaults to `2s`.
 - `refreshInterval`: Longest time between two sends of an unchanged value.
   Defaults to `100ms` and must be shorter than `stateTTL`.
+- `acceptAnyAddress`: Accept connections from addresses outside the peer set.
+  Defaults to `false`. Set it on every replica when the listener sees another
+  address than the peer's pod IP: behind a sidecar proxy that replaces the
+  source address, such as Istio in REDIRECT mode (`127.0.0.6`), or when the
+  network masquerades pod traffic. Istio TPROXY mode keeps the pod IP and
+  does not need it.
 
 ### Publisher timing
 
@@ -110,6 +116,14 @@ a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
 messages at once.
 
+The listener accepts a connection only when its source IP is the address of a
+peer in the peer set, unless `acceptAnyAddress` is set. Other connections are
+closed before they count toward the 64. After the first peer-set read, at most
+one refusal every 30 s is logged. Kubernetes peer discovery lists only Ready pods, so a replica is
+refused until it is Ready and discovered; its redial backoff of about 1 s then
+connects it. A connection already accepted stays open, and its values are
+applied, when its peer leaves the peer set.
+
 The peer set comes from peer discovery and is read every 50 ms:
 
 - A new peer gets a link, and each time a link's stream opens every value is
@@ -151,10 +165,14 @@ The plugin needs no server. Every EPP replica must be able to reach every other
 replica's `port` over TCP, and the replicas must be in the peer set of the
 discovery plugin. Connections use unencrypted TCP with no authentication, so
 `port` should be reachable only from EPP pods, for example through a
-NetworkPolicy. The connection, stream and replica caps do not protect against a
-pod that can reach `port`: it can hold every connection, take the place of peer
-replicas, and send values for this EPP's endpoints. Network isolation is the
-only control.
+NetworkPolicy. The source address check stops a pod outside the peer set from
+opening a connection. A replica inside the peer set, a former peer on a
+connection it opened while in the set, or a pod that can send from a peer's
+address can still hold every connection, take the place of peer replicas, and
+send values for this EPP's endpoints. With `acceptAnyAddress` set, any pod that
+can reach `port` can, and network isolation is the only control. Only peer
+replicas can complete a connection, so do not point probes or debugging clients
+at `port`.
 
 The plugin binds `port` when it is created, so a port in use fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect

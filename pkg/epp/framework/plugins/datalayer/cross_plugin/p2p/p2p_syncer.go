@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -104,6 +105,10 @@ type p2pConfig struct {
 	Port            string `json:"port"`
 	StateTTL        string `json:"stateTTL"`
 	RefreshInterval string `json:"refreshInterval"`
+	// AcceptAnyAddress accepts connections from addresses outside the
+	// discovered peer set, for networks where the listener sees a proxy's
+	// address instead of the peer's.
+	AcceptAnyAddress bool `json:"acceptAnyAddress"`
 }
 
 // P2PSyncer is a CrossReplicaSyncer that exchanges endpoint state directly
@@ -118,6 +123,8 @@ type P2PSyncer struct {
 	port            string
 	stateTTL        time.Duration
 	refreshInterval time.Duration
+	// acceptAnyAddress turns off the peer address check on the listener.
+	acceptAnyAddress bool
 
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -126,6 +133,9 @@ type P2PSyncer struct {
 	listener  net.Listener
 	server    *grpc.Server
 	source    atomic.Pointer[fwkdl.PeerSource]
+	// peerAddrs is the set of peer IPs from the last reconcileLinks, nil
+	// before the first. The listener accepts only connections from these.
+	peerAddrs atomic.Pointer[map[netip.Addr]struct{}]
 
 	linksMu sync.Mutex
 	links   map[types.NamespacedName]*peerLink
@@ -156,6 +166,7 @@ type P2PSyncer struct {
 	newPeerLog   rate.Sometimes
 	lostPeerLog  rate.Sometimes
 	peerLimitLog rate.Sometimes
+	refusedLog   rate.Sometimes
 }
 
 type keySpec struct {
@@ -276,7 +287,9 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if podName == "" {
 		podName = "unknown"
 	}
-	return newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval), nil
+	s := newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
+	s.acceptAnyAddress = cfg.AcceptAnyAddress
+	return s, nil
 }
 
 // newP2PSyncer returns a syncer that listens on listenAddress once Start is
@@ -306,6 +319,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		newPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
 		lostPeerLog:     rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
 		peerLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
+		refusedLog:      rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
 	s.server = grpc.NewServer(
@@ -345,10 +359,51 @@ func (s *P2PSyncer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("p2p-syncer: listen on %s: %w", s.listenAddress, err)
 	}
+	if !s.acceptAnyAddress {
+		listener = peerListener{Listener: listener, syncer: s}
+	}
 	s.listener = netutil.LimitListener(listener, maxPeers)
 	go func() { _ = s.server.Serve(s.listener) }()
 	go s.maintain()
 	return nil
+}
+
+// peerListener closes each accepted connection whose remote IP is not a
+// discovered peer's. It sits inside the LimitListener, so a refused connection
+// is never returned to it and takes no connection slot.
+type peerListener struct {
+	net.Listener
+	syncer *P2PSyncer
+}
+
+func (l peerListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		addr, _ := conn.RemoteAddr().(*net.TCPAddr)
+		if addr != nil && l.syncer.isPeerAddress(addr.AddrPort().Addr().Unmap()) {
+			return conn, nil
+		}
+		// Before the first reconcile every peer is refused; that is not worth an error.
+		if l.syncer.peerAddrs.Load() != nil {
+			l.syncer.refusedLog.Do(func() {
+				ctrl.LoggerFrom(l.syncer.ctx).Info("p2p-syncer: closed an incoming connection from an address outside the peer set; "+
+					"expected while a replica starts or is not Ready; if it persists for Ready EPP replicas, see the acceptAnyAddress parameter", "remote", conn.RemoteAddr().String())
+			})
+		}
+		_ = conn.Close()
+	}
+}
+
+func (s *P2PSyncer) isPeerAddress(addr netip.Addr) bool {
+	peers := s.peerAddrs.Load()
+	if peers == nil {
+		return false
+	}
+	_, ok := (*peers)[addr]
+	return ok
 }
 
 func (s *P2PSyncer) TypedName() fwkplugin.TypedName {
@@ -729,13 +784,18 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 		return
 	}
 	desired := make(map[types.NamespacedName]string)
+	peerAddrs := make(map[netip.Addr]struct{})
 	for _, peer := range (*source).Peers() {
 		port := peer.Port
 		if port == "" {
 			port = s.port
 		}
 		desired[peer.ID] = net.JoinHostPort(peer.Address, port)
+		if addr, err := netip.ParseAddr(peer.Address); err == nil {
+			peerAddrs[addr.Unmap()] = struct{}{}
+		}
 	}
+	s.peerAddrs.Store(&peerAddrs)
 
 	s.linksMu.Lock()
 	defer s.linksMu.Unlock()
