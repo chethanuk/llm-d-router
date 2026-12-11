@@ -19,10 +19,6 @@ package dcgm
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-
-	"github.com/prometheus/common/expfmt"
-	"github.com/prometheus/common/model"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
@@ -55,7 +51,7 @@ type dcgmDatasourceParams struct {
 func NewHTTPDCGMDataSource(scheme, path string, port int, name string, opts ...http.Option) (*http.HTTPDataSource[metrics.PrometheusMetricMap], error) {
 	opts = append([]http.Option{http.WithPortOverride(port)}, opts...)
 	return http.NewHTTPDataSource(scheme, path, http.TLSOptions{SkipVerify: defaultDCGMInsecureSkipVerify},
-		DCGMDataSourceType, name, parsePrometheus, opts...)
+		DCGMDataSourceType, name, metrics.ParseMetrics, opts...)
 }
 
 // DCGMDataSourceFactory instantiates a dcgm-data-source plugin from configuration.
@@ -81,7 +77,7 @@ func DCGMDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Handl
 	opts = append(opts, intervalOpt)
 
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path, http.TLSOptions{SkipVerify: cfg.InsecureSkipVerify},
-		DCGMDataSourceType, name, parsePrometheus, opts...)
+		DCGMDataSourceType, name, metrics.ParseMetrics, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create DCGM data source: %w", err)
 	}
@@ -95,9 +91,4 @@ func defaultDCGMConfigParams() *dcgmDatasourceParams {
 		Port:               defaultDCGMPort,
 		InsecureSkipVerify: defaultDCGMInsecureSkipVerify,
 	}
-}
-
-func parsePrometheus(data io.Reader) (metrics.PrometheusMetricMap, error) {
-	parser := expfmt.NewTextParser(model.LegacyValidation)
-	return parser.TextToMetricFamilies(data)
 }

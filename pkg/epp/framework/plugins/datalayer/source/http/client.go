@@ -18,12 +18,17 @@ limitations under the License.
 package http
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -83,6 +88,9 @@ func (cl *client) Get(ctx context.Context, target *url.URL, ep Addressable,
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
 	}
+	// Asking for gzip ourselves turns off the transport's transparent decoding, so the
+	// body is decoded below with pooled readers instead of fresh ones on every scrape.
+	req.Header.Set("Accept-Encoding", "gzip")
 	resp, err := cl.Do(req) //#nosec -- target URL is constructed from operator endpoint metadata
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch data from %s: %w", ep.GetID(), err)
@@ -95,5 +103,42 @@ func (cl *client) Get(ctx context.Context, target *url.URL, ep Addressable,
 		return nil, fmt.Errorf("unexpected status code from %s: %v", ep.GetID(), resp.StatusCode)
 	}
 
-	return parser(resp.Body)
+	if !strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		return parser(resp.Body)
+	}
+	// As the transport does when it decodes: the compressed length no longer describes the
+	// body, and a known length over 256 KiB would stop an early close from draining it.
+	resp.ContentLength = -1
+	gz := gzipReaderPool.Get().(*gzipReader)
+	defer gz.release()
+	err = gz.reset(resp.Body)
+	if errors.Is(err, io.EOF) {
+		return parser(http.NoBody) // an empty body, as the transport's decoder reports it
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode gzip response from %s: %w", ep.GetID(), err)
+	}
+	// The reader goes back to the pool when Get returns, so parser must not keep it.
+	return parser(&gz.zr)
+}
+
+// gzipReader pairs a gzip reader with a buffered reader, because gzip.Reader.Reset
+// allocates a buffer when its source is not an io.ByteReader. An idle pooled reader keeps
+// the last response's gzip header fields until it is reused.
+type gzipReader struct {
+	br *bufio.Reader
+	zr gzip.Reader
+}
+
+var gzipReaderPool = sync.Pool{New: func() any { return &gzipReader{br: bufio.NewReader(nil)} }}
+
+func (g *gzipReader) reset(body io.Reader) error {
+	g.br.Reset(body)
+	return g.zr.Reset(g.br)
+}
+
+// release drops the reference to the response body and returns g to the pool.
+func (g *gzipReader) release() {
+	g.br.Reset(nil)
+	gzipReaderPool.Put(g)
 }

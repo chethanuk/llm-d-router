@@ -226,11 +226,13 @@ func TestMetricsParserConcurrentParses(t *testing.T) {
 	}
 }
 
+// wideVLLMPage is the vLLM page with its cache_config_info sample widened to the 40 labels vLLM exports.
+var wideVLLMPage = strings.Replace(familyFilterPage,
+	`vllm:cache_config_info{block_size="64",engine="0",num_gpu_blocks="5330"} 1.0`,
+	strings.Split(cacheConfigLines("5330"), "\n")[2], 1) + "\n"
+
 func BenchmarkMetricsParser(b *testing.B) {
-	// The vLLM page with its cache_config_info sample widened to the 40 labels vLLM exports.
-	page := strings.Replace(familyFilterPage,
-		`vllm:cache_config_info{block_size="64",engine="0",num_gpu_blocks="5330"} 1.0`,
-		strings.Split(cacheConfigLines("5330"), "\n")[2], 1) + "\n"
+	page := wideVLLMPage
 	whole, _ := newMetricsParser(nil)
 	b.Run("plain", func(b *testing.B) {
 		b.ReportAllocs()

@@ -143,8 +143,24 @@ func defaultDataSourceConfigParams() *metricsDatasourceParams {
 	}
 }
 
+// textParserPool reuses parsers across scrapes: a new parser allocates a 4 KiB read buffer
+// on first use, and every endpoint is parsed every refresh interval. An idle pooled parser
+// keeps its last input and result reachable until it is reused or the pool is collected.
+var textParserPool = sync.Pool{New: func() any {
+	p := expfmt.NewTextParser(model.LegacyValidation)
+	return &p
+}}
+
+// ParseMetrics parses a Prometheus text page with a pooled parser, for other
+// sources that scrape Prometheus endpoints. It reads the whole page, so callers
+// that need a size bound must wrap the reader.
+func ParseMetrics(data io.Reader) (PrometheusMetricMap, error) {
+	return parseMetrics(data)
+}
+
 func parseMetrics(data io.Reader) (PrometheusMetricMap, error) {
-	parser := expfmt.NewTextParser(model.LegacyValidation)
+	parser := textParserPool.Get().(*expfmt.TextParser)
+	defer textParserPool.Put(parser)
 	return parser.TextToMetricFamilies(data)
 }
 
