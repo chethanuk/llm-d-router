@@ -81,6 +81,14 @@ func (p *declaringPlugin) ResponseBody(_ context.Context, request *fwksched.Infe
 	p.visit(request, nil)
 }
 
+// abandoningPlugin adds RequestAbandoned to declaringPlugin. It is kept
+// separate so declaringPlugin's error-path tests see no extra visits.
+type abandoningPlugin struct{ *declaringPlugin }
+
+func (p abandoningPlugin) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	p.visit(request, nil)
+}
+
 // scopeReads records what a declaringPlugin found on each call.
 type scopeReads struct {
 	mu                 sync.Mutex
@@ -200,6 +208,16 @@ func TestDirector_ScopesPluginsToTheirDeclarations(t *testing.T) {
 			},
 			run: func(ctx context.Context, d *Director, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) {
 				d.HandleResponseBody(ctx, newResponseContext(request), true)
+			},
+			wantCalls: 1,
+		},
+		{
+			name: fwkrh.RequestAbandonedExtensionPoint,
+			configure: func(c *Config, p *declaringPlugin) *Config {
+				return c.WithRequestHeaderPlugins(abandoningPlugin{p})
+			},
+			run: func(ctx context.Context, d *Director, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) {
+				d.releaseProducerState(ctx, request)
 			},
 			wantCalls: 1,
 		},
