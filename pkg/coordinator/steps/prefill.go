@@ -201,6 +201,13 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
+		// Decode forwards the client body, so prefill needs the same prompt input
+		// and tokenization fields or the two legs disagree on the token sequence.
+		for _, field := range []string{"prompt_embeds", "add_special_tokens", reqcommon.FieldTruncatePromptTokens, "truncation_side"} {
+			if v, ok := reqCtx.Body[field]; ok {
+				body[field] = v
+			}
+		}
 		reqcommon.CapSingleToken(body, format)
 		// Completions never carries multimodal entries (see render.executeCompletions).
 		if len(ecParams) > 0 {
