@@ -386,6 +386,10 @@ func TestProduce_ClientPromptTokenIDsFallsBackToBackend(t *testing.T) {
 			reqcommon.FieldEcho:             true,
 			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
 		}),
+		"return prompt text set": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: true,
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
 		"raw payload": chatBodyWithPayload(fwkrequest.RawPayload(`{}`)),
 		"completions text prompt": {
 			Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: "hi"}},
