@@ -62,6 +62,7 @@ var (
 	reqMedia     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
 	reqLoraName  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
 	reqResponse  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
+	reqSession   = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "session_id")
 
 	// respPerTokenFields are the ResponseOptions fields that add per-token or
 	// per-prompt-token data to the reply.
@@ -184,6 +185,7 @@ type Request struct {
 	requestID      []byte
 	model          []byte
 	loraName       []byte
+	sessionID      []byte
 	text           []byte
 
 	tokenIDsFirst  []byte // first TokenIds message body
@@ -227,6 +229,9 @@ type Request struct {
 	kvBody   []byte // client kv body without kv_transfer_params and ec_transfer_params
 	kvCopied bool
 }
+
+// SessionID returns GenerateRequest.session_id (empty when omitted).
+func (r *Request) SessionID() string { return string(r.sessionID) }
 
 // RequestID returns GenerateRequest.request_id (empty when omitted).
 func (r *Request) RequestID() string { return string(r.requestID) }
@@ -471,6 +476,11 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 			return ErrMalformed
 		}
 		r.loraName = value
+	case reqSession:
+		if wt != protowire.BytesType {
+			return ErrMalformed
+		}
+		r.sessionID = value
 	case reqText:
 		if wt != protowire.BytesType {
 			return ErrMalformed
