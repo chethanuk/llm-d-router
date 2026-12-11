@@ -16,7 +16,7 @@ Whether the plugin framework recovers plugin panics at the invocation boundary a
 
 # Context
 
-No extension point in the EPP plugin framework wraps plugin execution in `recover()`. A nil dereference or slice bounds fault in any filter, scorer, data producer, or flow-control policy terminates the EPP process and resets all in-flight requests. (Conflict audit ID: `UNR-06`.)
+Recovery is partial. Data-layer extractors recover panics: the HTTP polling source and endpoint-notification dispatch log the stack and treat the panic as an extract error, and the KV-events source turns a consumer panic into an error. ResponseStreaming plugins are recovered per call in the director, and each plugin's first panic in a request is logged. Flow-control goroutines defer `utilruntime.HandleCrashWithLogger`, which logs and then re-panics. Filters, scorers, data producers, flow-control policies, and the other extension points run without `recover()`, so a nil dereference or slice bounds fault in one of them terminates the EPP process and resets all in-flight requests. (Conflict audit ID: `UNR-06`.)
 
 Attached review rule: [Unjoined timed-out DataProducer goroutines and buffer lifetimes](../rules/unencoded_runtime_hazards.md#unjoined-timed-out-dataproducer-goroutines-and-buffer-lifetimes).
 
