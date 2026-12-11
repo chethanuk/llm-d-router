@@ -445,7 +445,11 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	if len(paths) > 1 {
 		names := make([]string, len(paths))
 		for i, p := range paths {
+			// Keep the query: entries that differ only in it are scraped as separate pools.
 			names[i] = p.Path
+			if p.RawQuery != "" {
+				names[i] += "?" + p.RawQuery
+			}
 		}
 		raw = s.merge(results, names)
 	}
