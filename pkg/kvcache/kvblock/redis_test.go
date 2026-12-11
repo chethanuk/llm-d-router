@@ -106,6 +106,34 @@ func TestRedisClear_ConnectionFailureReturnsError(t *testing.T) {
 	require.ErrorContains(t, index.Clear(t.Context(), "target"), "clear scan failed")
 }
 
+// Once the cleared pod was the only holder of a block, no engine-key Evict will
+// ever arrive for it, so Clear has to drop the block's engine mapping itself.
+func TestRedisClear_PrunesEngineMappingsOfEmptiedRequestKeys(t *testing.T) {
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	defer server.Close()
+
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001, 1002}, []BlockHash{2001, 2002}, []PodEntry{target}))
+	require.NoError(t, index.Add(ctx, []BlockHash{1003}, []BlockHash{2003}, []PodEntry{target, keeper}))
+	require.NoError(t, index.Add(ctx, []BlockHash{1004}, []BlockHash{2004, 2005}, []PodEntry{target}))
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{2005}, []PodEntry{keeper}))
+
+	require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+
+	require.False(t, server.Exists("engine:1001"), "engine:1001 maps only to a request key no pod holds")
+	require.False(t, server.Exists("engine:1002"), "engine:1002 maps only to a request key no pod holds")
+	requestKey, err := index.GetRequestKey(ctx, 1003)
+	require.NoError(t, err)
+	require.Equal(t, BlockHash(2003), requestKey, "engine:1003 still maps to a request key keeper holds")
+	require.True(t, server.Exists("engine:1004"), "engine:1004 still maps to 2005, which keeper holds")
+}
+
 // TestRedisIndexEvictLookupFailure verifies that a lookup failure (e.g. lost
 // connectivity) is propagated instead of being reported as a successful no-op,
 // so callers and metrics do not treat a failed eviction as completed.

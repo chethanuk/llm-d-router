@@ -450,6 +450,59 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 		}
 	}
 
+	// Not gated on removed: a retry after a failed prune finds no fields left.
+	if err := r.pruneEmptyEngineKeys(ctx, scanBatch); err != nil {
+		return err
+	}
+
 	logger.Info("cleared pod from index", "pod", podIdentifier, "removed", removed)
 	return nil
+}
+
+// pruneEmptyEngineKeys pages the engine:* mappings and drops each one whose
+// request keys are all empty. No engine-key Evict arrives for a block whose
+// last holder was cleared, so without this its mapping would never be removed.
+func (r *RedisIndex) pruneEmptyEngineKeys(ctx context.Context, scanBatch int64) error {
+	var cursor uint64
+	for {
+		keys, next, err := r.RedisClient.ScanType(ctx, cursor, "engine:*", scanBatch, "zset").Result()
+		if err != nil {
+			return fmt.Errorf("clear engine key scan failed: %w", err)
+		}
+
+		// Keys this index did not write (a shared Redis) are skipped.
+		engineKeys := make([]BlockHash, 0, len(keys))
+		for _, key := range keys {
+			hash, err := strconv.ParseUint(strings.TrimPrefix(key, "engine:"), 10, 64)
+			if err == nil && redisEngineKey(BlockHash(hash)) == key {
+				engineKeys = append(engineKeys, BlockHash(hash))
+			}
+		}
+		groups, err := r.GetRequestKeys(ctx, engineKeys)
+		if err != nil {
+			return err
+		}
+
+		var scriptKeys []string
+		var groupSizes []interface{}
+		for i, rks := range groups {
+			if len(rks) == 0 {
+				continue
+			}
+			scriptKeys = append(scriptKeys, redisEngineKey(engineKeys[i]))
+			groupSizes = append(groupSizes, len(rks))
+			for _, rk := range rks {
+				scriptKeys = append(scriptKeys, rk.String())
+			}
+		}
+		if len(groupSizes) > 0 {
+			if err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, groupSizes...).Err(); err != nil && !errors.Is(err, redis.Nil) {
+				return fmt.Errorf("failed to prune engine key mappings: %w", err)
+			}
+		}
+
+		if cursor = next; cursor == 0 {
+			return nil
+		}
+	}
 }
