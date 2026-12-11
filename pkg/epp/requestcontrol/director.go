@@ -26,6 +26,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,6 +124,9 @@ type responseBodyWork struct {
 type scopedResponseStreamingPlugin struct {
 	request         *fwksched.InferenceRequest
 	latencyObserver prometheus.Observer
+	// panicked is set after the plugin's first recovered panic for this
+	// request, so a plugin that panics on every chunk logs once, not per chunk.
+	panicked bool
 }
 
 // responseBodyQueue is a per-request async queue for processing response body plugin calls.
@@ -1656,12 +1660,24 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedRe
 			name = plugin.TypedName()
 			loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
 		}
-		before := time.Now()
-		plugin.ResponseBody(ctx, scoped[i].request, response, targetEndpoint)
-		scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
-		if traceEnabled {
-			loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
-		}
+		func() {
+			// An unrecovered panic here would end the process and every
+			// in-flight stream with it. A plugin that panics while holding its
+			// own lock still blocks its later calls; recovery cannot release it.
+			defer func() {
+				if r := recover(); r != nil && !scoped[i].panicked {
+					scoped[i].panicked = true
+					log.FromContext(ctx).Error(fmt.Errorf("%v", r), "ResponseStreaming plugin panicked",
+						"plugin", plugin.TypedName(), "stack", string(debug.Stack()))
+				}
+			}()
+			before := time.Now()
+			plugin.ResponseBody(ctx, scoped[i].request, response, targetEndpoint)
+			scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
+			if traceEnabled {
+				loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
+			}
+		}()
 	}
 }
 
