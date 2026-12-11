@@ -170,7 +170,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
-			if isOpenAIPassthroughPath(resp.Request.URL.Path) {
+			if _, ok := passthroughErrorAPI(resp.Request.URL.Path); ok {
 				return gateway.CheckServerErrorBody(resp)
 			}
 			return nil
@@ -180,14 +180,15 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			isGRPC := isGRPCRequest(req)
+			apiType, hasEnvelope := passthroughErrorAPI(req.URL.Path)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
 				switch {
 				case isGRPC:
 					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
-				case isOpenAIPassthroughPath(req.URL.Path):
-					rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusRequestEntityTooLarge, "request body too large")
+				case hasEnvelope:
+					rejectInference(logger, w, apiType, http.StatusRequestEntityTooLarge, "request body too large")
 				default:
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 				}
@@ -208,8 +209,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			switch {
 			case isGRPC:
 				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
-			case isOpenAIPassthroughPath(req.URL.Path):
-				rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+			case hasEnvelope:
+				rejectInference(logger, w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
 			default:
 				w.WriteHeader(http.StatusBadGateway)
 			}
@@ -232,17 +233,26 @@ func isGRPCRequest(r *http.Request) bool {
 		slices.ContainsFunc(r.Header.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
 }
 
-// Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.
-func isOpenAIPassthroughPath(path string) bool {
-	switch path {
-	case reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses,
-		reqcommon.PathConversations, reqcommon.PathModels, reqcommon.PathEmbeddings, reqcommon.PathAudioSpeech,
-		reqcommon.PathAudioGenerate, reqcommon.PathImagesGenerations, reqcommon.PathImagesEdits,
-		reqcommon.PathVideos, reqcommon.PathVideosSync:
-		return true
-	default:
-		return false
+// passthroughErrorAPIs lists the API paths whose passthrough errors carry an
+// error envelope. Paths below one of them, such as /v1/messages/count_tokens,
+// use the same envelope.
+var passthroughErrorAPIs = []string{
+	reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses,
+	reqcommon.PathConversations, reqcommon.PathModels, reqcommon.PathEmbeddings, reqcommon.PathAudioSpeech,
+	reqcommon.PathAudioGenerate, reqcommon.PathImagesGenerations, reqcommon.PathImagesEdits,
+	reqcommon.PathVideos, reqcommon.PathMessages,
+}
+
+// passthroughErrorAPI reports the API whose error envelope answers a
+// passthrough error on path. It matches whole path segments so that a path
+// such as /v1/messagesX does not take the /v1/messages envelope.
+func passthroughErrorAPI(path string) (reqcommon.APIType, bool) {
+	for _, p := range passthroughErrorAPIs {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return reqcommon.DetectAPIType(p), true
+		}
 	}
+	return 0, false
 }
 
 // passthroughErrorLogWriter adapts httputil.ReverseProxy's *log.Logger sink to

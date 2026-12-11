@@ -329,8 +329,9 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 	gwURL, err := url.Parse("http://gw:80")
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		path   string
-		openAI bool
+		path      string
+		openAI    bool
+		anthropic bool
 	}{
 		{path: reqcommon.PathChatCompletions, openAI: true},
 		{path: reqcommon.PathCompletions, openAI: true},
@@ -344,7 +345,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 		{path: reqcommon.PathAudioGenerate, openAI: true},
 		{path: reqcommon.PathVideos, openAI: true},
 		{path: reqcommon.PathVideosSync, openAI: true},
-		{path: reqcommon.PathMessages},
+		{path: reqcommon.PathMessages, anthropic: true},
 		{path: reqcommon.PathVLLMGenerate},
 		{path: reqcommon.PathSGLangGenerate},
 		{path: "/tokenize"},
@@ -353,32 +354,36 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 		{path: "/unknown"},
 		{path: "/v1/unknown"},
 		{path: "/v1/models-extra"},
-		{path: reqcommon.PathChatCompletions + "/render"},
+		{path: reqcommon.PathChatCompletions + "/render", openAI: true},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			for _, failure := range []struct {
-				name       string
-				err        error
-				wantStatus int
-				wantBody   string
+				name              string
+				err               error
+				wantStatus        int
+				wantBody          string
+				wantAnthropicBody string
 			}{
 				{
-					name:       "connection failure",
-					err:        errors.New("connection refused at private gateway"),
-					wantStatus: http.StatusBadGateway,
-					wantBody:   `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					name:              "connection failure",
+					err:               errors.New("connection refused at private gateway"),
+					wantStatus:        http.StatusBadGateway,
+					wantBody:          `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`,
 				},
 				{
-					name:       "response header timeout",
-					err:        backendTimeoutErr{},
-					wantStatus: http.StatusBadGateway,
-					wantBody:   `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					name:              "response header timeout",
+					err:               backendTimeoutErr{},
+					wantStatus:        http.StatusBadGateway,
+					wantBody:          `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`,
 				},
 				{
-					name:       "body too large",
-					err:        &http.MaxBytesError{Limit: config.BytesPerMB},
-					wantStatus: http.StatusRequestEntityTooLarge,
-					wantBody:   `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
+					name:              "body too large",
+					err:               &http.MaxBytesError{Limit: config.BytesPerMB},
+					wantStatus:        http.StatusRequestEntityTooLarge,
+					wantBody:          `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`,
+					wantAnthropicBody: `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`,
 				},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
@@ -389,7 +394,7 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 					proxy.ErrorHandler(rec, req, failure.err)
 
 					require.Equal(t, failure.wantStatus, rec.Code)
-					if !tc.openAI {
+					if !tc.openAI && !tc.anthropic {
 						require.Empty(t, rec.Body.String())
 						require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
 						require.Empty(t, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
@@ -397,7 +402,11 @@ func TestPassthrough_ProxyErrorResponses(t *testing.T) {
 					}
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, reqcommon.ContentTypeOptionsNoSniff, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
-					require.JSONEq(t, failure.wantBody, rec.Body.String())
+					wantBody := failure.wantBody
+					if tc.anthropic {
+						wantBody = failure.wantAnthropicBody
+					}
+					require.JSONEq(t, wantBody, rec.Body.String())
 				})
 			}
 		})
@@ -662,7 +671,6 @@ func TestPassthrough_EmptyUpstream5xxWithoutEnvelopeIsForwarded(t *testing.T) {
 		path string
 	}{
 		{name: "sglang_generate", path: reqcommon.PathSGLangGenerate},
-		{name: "messages_count_tokens", path: "/v1/messages/count_tokens"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
@@ -937,4 +945,92 @@ func TestPassthrough_ConnectionHeaderDropsNominatedForwardingHeadersAndKeepsVali
 	}
 
 	require.Equal(t, "kept", headers.Get("X-Keep"))
+}
+
+// A path below a known API path answers the coordinator's own errors in that
+// API's envelope. A path that only shares a prefix without a "/" boundary is
+// not below it and keeps the empty body.
+func TestPassthrough_SubPathErrorsUseParentAPIEnvelope(t *testing.T) {
+	gwURL, err := url.Parse("http://gw:80")
+	require.NoError(t, err)
+	connRefused := errors.New("connection refused at private gateway")
+	tooLarge := &http.MaxBytesError{Limit: config.BytesPerMB}
+	for _, tc := range []struct {
+		name       string
+		path       string
+		err        error
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "messages_count_tokens_transport_error", path: "/v1/messages/count_tokens", err: connRefused, wantStatus: http.StatusBadGateway, wantBody: subPathAnthropic502},
+		{name: "messages_count_tokens_body_too_large", path: "/v1/messages/count_tokens", err: tooLarge, wantStatus: http.StatusRequestEntityTooLarge, wantBody: `{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}`},
+		{name: "messages_nested_sub_path_transport_error", path: "/v1/messages/batches/abc", err: connRefused, wantStatus: http.StatusBadGateway, wantBody: subPathAnthropic502},
+		{name: "responses_compact_transport_error", path: "/v1/responses/compact", err: connRefused, wantStatus: http.StatusBadGateway, wantBody: `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`},
+		{name: "responses_compact_body_too_large", path: "/v1/responses/compact", err: tooLarge, wantStatus: http.StatusRequestEntityTooLarge, wantBody: `{"error":{"message":"request body too large","type":"invalid_request_error","code":413}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+			rec := httptest.NewRecorder()
+
+			proxy.ErrorHandler(rec, httptest.NewRequest(http.MethodPost, tc.path, nil), tc.err)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+			require.JSONEq(t, tc.wantBody, rec.Body.String())
+		})
+	}
+}
+
+func TestPassthrough_PrefixWithoutPathBoundaryKeepsEmptyErrorBody(t *testing.T) {
+	gwURL, err := url.Parse("http://gw:80")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name       string
+		path       string
+		err        error
+		wantStatus int
+	}{
+		{name: "messages_transport_error", path: "/v1/messagesX", err: errors.New("connection refused"), wantStatus: http.StatusBadGateway},
+		{name: "models_body_too_large", path: "/v1/models-extra", err: &http.MaxBytesError{Limit: config.BytesPerMB}, wantStatus: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+			rec := httptest.NewRecorder()
+
+			proxy.ErrorHandler(rec, httptest.NewRequest(http.MethodPost, tc.path, nil), tc.err)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Empty(t, rec.Body.String())
+			require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+		})
+	}
+}
+
+const subPathAnthropic502 = `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`
+
+// An empty 5xx from the gateway on a path below /v1/messages is answered 502
+// in the Anthropic envelope. A path without the "/" boundary keeps the
+// upstream reply.
+func TestPassthrough_EmptyUpstream5xxBelowAPIPath(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		path       string
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "messages_count_tokens", path: "/v1/messages/count_tokens", wantStatus: http.StatusBadGateway, wantBody: subPathAnthropic502},
+		{name: "messages_prefix_without_boundary", path: "/v1/messagesX", wantStatus: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, _ := newCapturingUpstream(t, http.StatusInternalServerError, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.wantBody, strings.TrimSpace(rec.Body.String()))
+		})
+	}
 }
