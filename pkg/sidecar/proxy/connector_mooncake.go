@@ -88,6 +88,8 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 
 	// Build decode request body
 	decodeData := maps.Clone(requestData)
+	// Decode behind a prefiller has no ECConnector; the prefill stage consumed the encoder cache.
+	delete(decodeData, reqcommon.FieldECTransferParams)
 	decodeData[reqcommon.FieldKVTransferParams] = decodeKV
 	setPromptTokenIDs(decodeKV, promptTokenIDs)
 
