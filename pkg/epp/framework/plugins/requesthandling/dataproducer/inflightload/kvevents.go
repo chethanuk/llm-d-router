@@ -210,13 +210,14 @@ func (w *prefillWatch) reset(endpoint string) int {
 //
 // For vLLM, sessionStamp follows vLLM's precedence: body session_id, then the
 // session header, then vllm_xargs.session_id. With none present and allowStamp
-// true, it sets the header to the request id and reports own.
+// true, it sets the header to the request id and reports own. vLLM's HTTP
+// generate API reads only the header.
 func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowStamp bool) (stamp string, own, ok bool) {
 	if engineType == engineadapter.EngineTypeSGLang {
 		return sglangSessionStamp(request, allowStamp)
 	}
 	var payload fwkrequest.PayloadMap
-	if request.Body != nil {
+	if request.Body != nil && !fwkrequest.MatchPathSuffix(fwkrequest.GetRequestPath(request.Headers), reqcommon.PathVLLMGenerate) {
 		payload, _ = request.Body.Payload.(fwkrequest.PayloadMap)
 	}
 	if s, found := payload[sessionIDField].(string); found && s != "" {
