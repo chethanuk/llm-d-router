@@ -211,7 +211,8 @@ func extractMMItems(logger logr.Logger, requestData map[string]any, apiType reqc
 //
 // An entry whose kwargs_data slot is null carries no inputs to encode, since
 // the engine looks it up by hash, so it is skipped. If vLLM would reject the
-// features (mismatched maps or lists, a non-string kwargs_data slot, a
+// features (mismatched maps or lists, mm_metadata included, a null or missing
+// hash, offset or is_embed element, a non-string kwargs_data slot, a
 // zero-length, out-of-range or overlapping span, an is_embed whose length is
 // not the span length), no items are returned: priming encoders for a request
 // the prefiller will refuse only wastes them, and the prefiller still gets the
@@ -219,24 +220,27 @@ func extractMMItems(logger logr.Logger, requestData map[string]any, apiType reqc
 // content_parts is not fanned out.
 func generateFeatureItems(logger logr.Logger, requestData map[string]any) []map[string]any {
 	type placeholder struct {
-		Offset  uint64  `json:"offset"`
-		Length  uint64  `json:"length"`
-		IsEmbed *[]bool `json:"is_embed,omitempty"`
+		// Pointers tell a missing or null value from zero, which vLLM's schema rejects.
+		Offset  *uint64  `json:"offset"`
+		Length  uint64   `json:"length"`
+		IsEmbed *[]*bool `json:"is_embed,omitempty"`
 	}
 	var features *struct {
-		MMHashes       map[string][]string      `json:"mm_hashes"`
+		MMHashes       map[string][]*string     `json:"mm_hashes"`
 		MMPlaceholders map[string][]placeholder `json:"mm_placeholders"`
 		KwargsData     map[string][]*string     `json:"kwargs_data"`
+		MMMetadata     map[string][]*string     `json:"mm_metadata"`
 	}
 	if err := decodeBodyField(requestData, "features", &features); err != nil {
-		logger.V(logging.DEBUG).Info("cannot read generate features for multimodal extraction", "error", jsonErrorForLog(err))
+		logger.Info("skipping encoder fan-out: cannot read generate features", "error", jsonErrorForLog(err))
 		return nil
 	}
 	// No kwargs_data means every entry is looked up by hash.
 	if features == nil || len(features.KwargsData) == 0 {
 		return nil
 	}
-	if !sameKeys(features.MMHashes, features.MMPlaceholders) || !sameKeys(features.MMHashes, features.KwargsData) {
+	if !sameKeys(features.MMHashes, features.MMPlaceholders) || !sameKeys(features.MMHashes, features.KwargsData) ||
+		(features.MMMetadata != nil && !sameKeys(features.MMHashes, features.MMMetadata)) {
 		logger.Info("skipping encoder fan-out: generate features maps name different modalities")
 		return nil
 	}
@@ -258,15 +262,20 @@ func generateFeatureItems(logger logr.Logger, requestData map[string]any) []map[
 	for mod, hashes := range features.MMHashes {
 		spans := features.MMPlaceholders[mod]
 		kwargs := features.KwargsData[mod]
-		if len(spans) != len(hashes) || len(kwargs) != len(hashes) {
+		metadata, hasMetadata := features.MMMetadata[mod]
+		if len(spans) != len(hashes) || len(kwargs) != len(hashes) || (hasMetadata && len(metadata) != len(hashes)) {
 			logger.Info("skipping encoder fan-out: generate features lists differ in length",
-				"modality", mod, "mm_hashes", len(hashes), "mm_placeholders", len(spans), "kwargs_data", len(kwargs))
+				"modality", mod, "mm_hashes", len(hashes), "mm_placeholders", len(spans), "kwargs_data", len(kwargs), "mm_metadata", len(metadata))
 			return nil
 		}
 		for i, hash := range hashes {
 			span := spans[i]
+			if hash == nil || span.Offset == nil || (span.IsEmbed != nil && slices.Contains(*span.IsEmbed, nil)) {
+				logger.Info("skipping encoder fan-out: null or missing field in generate features entry", "modality", mod, "index", i)
+				return nil
+			}
 			// Every span is checked, skipped entries included, as vLLM checks them all.
-			ids, err := vllmwire.SliceEncoderSpan(tokenIDs, tokenIDs[0], span.Offset, span.Length, false)
+			ids, err := vllmwire.SliceEncoderSpan(tokenIDs, tokenIDs[0], *span.Offset, span.Length, false)
 			if err == nil && span.IsEmbed != nil && uint64(len(*span.IsEmbed)) != span.Length {
 				err = fmt.Errorf("is_embed has %d entries, want %d", len(*span.IsEmbed), span.Length)
 			}
@@ -274,7 +283,7 @@ func generateFeatureItems(logger logr.Logger, requestData map[string]any) []map[
 				logger.Info("skipping encoder fan-out: invalid generate features entry", "modality", mod, "index", i, "error", err)
 				return nil
 			}
-			e := entry{offset: span.Offset, end: span.Offset + span.Length}
+			e := entry{offset: *span.Offset, end: *span.Offset + span.Length}
 			if kwargs[i] != nil {
 				rebased := map[string]any{"offset": 1, "length": span.Length}
 				if span.IsEmbed != nil {
@@ -283,7 +292,7 @@ func generateFeatureItems(logger logr.Logger, requestData map[string]any) []map[
 				e.item = map[string]any{
 					"token_ids": ids,
 					"features": map[string]any{
-						"mm_hashes":       map[string][]string{mod: {hash}},
+						"mm_hashes":       map[string][]string{mod: {*hash}},
 						"mm_placeholders": map[string][]any{mod: {rebased}},
 						"kwargs_data":     map[string][]string{mod: {*kwargs[i]}},
 					},
