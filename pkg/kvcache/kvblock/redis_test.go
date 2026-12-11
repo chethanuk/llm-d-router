@@ -521,6 +521,68 @@ func TestRedisIndexEvictMissingEngineKeyIsNoOp(t *testing.T) {
 	require.NoError(t, index.Evict(t.Context(), EngineKey, []BlockHash{0xC1EA00F2}, []PodEntry{{}}))
 }
 
+// GetRequestKeys is the strict resolver: a wrong-type engine key is an error,
+// not a skipped group as in Clear.
+func TestRedisGetRequestKeys_WrongTypeEngineKeyReturnsError(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	require.NoError(t, server.Set("engine:1001", "x"))
+
+	_, err = index.GetRequestKeys(t.Context(), []BlockHash{1001})
+	require.ErrorContains(t, err, "WRONGTYPE")
+}
+
+// A request key that holds a string never loses its engine mapping: before
+// Evict the HDEL pipeline fails with WRONGTYPE, and once the HDELs ran the
+// prune script reads it with pcall and keeps the mapping.
+func TestRedisEvict_EngineKeyWithStringRequestKeyKeepsMapping(t *testing.T) {
+	tests := []struct {
+		name string
+		// retypeBeforeScript sets the request key to a string after the HDEL
+		// pipeline but before the prune script runs.
+		retypeBeforeScript bool
+		wantErr            string
+	}{
+		{name: "string_before_evict", wantErr: "WRONGTYPE"},
+		{name: "string_before_prune_script", retypeBeforeScript: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			_, err = server.ZAdd("engine:1001", 0, "2001")
+			require.NoError(t, err)
+			if !tt.retypeBeforeScript {
+				require.NoError(t, server.Set("2001", "foreign"))
+			}
+			var retype sync.Once
+			server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+				if tt.retypeBeforeScript && (command == "EVALSHA" || command == "EVAL") {
+					retype.Do(func() { _ = server.Set("2001", "foreign") })
+				}
+				return false
+			})
+
+			err = index.Evict(t.Context(), EngineKey, []BlockHash{1001}, []PodEntry{{PodIdentifier: "target"}})
+			server.Server().SetPreHook(nil)
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			members, err := server.ZMembers("engine:1001")
+			require.NoError(t, err)
+			require.Equal(t, []string{"2001"}, members)
+			value, err := server.Get("2001")
+			require.NoError(t, err)
+			require.Equal(t, "foreign", value)
+		})
+	}
+}
+
 // TestRedisBatchEvictPreservesMappingAndPrunesNext verifies that the batched
 // engine-key prune script advances to the next group after a group whose
 // request key is retained by another pod's entry.
