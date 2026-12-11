@@ -235,6 +235,78 @@ func TestRedisClear_LeavesForeignEngineKeysUntouched(t *testing.T) {
 	require.Equal(t, "v", value)
 }
 
+// A wrong-type key met while pruning one engine key must not fail Clear or stop
+// later engine keys from being pruned.
+func TestRedisClear_KeepsEngineMappingsWithWrongTypeKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		// stringRequestKey is set to a string value before Clear.
+		stringRequestKey string
+		// wrongTypeZRangeKey answers ZRANGE with WRONGTYPE, as if its type
+		// changed between the SCAN and the resolve pipeline.
+		wrongTypeZRangeKey string
+		// retypeBeforeScript replaces engine:1001 with a string after it was
+		// resolved but before the prune script reads it.
+		retypeBeforeScript bool
+	}{
+		{name: "request_key_holding_a_string", stringRequestKey: "2001"},
+		{name: "engine_key_type_changes_after_scan", wrongTypeZRangeKey: "engine:1001"},
+		{name: "engine_key_type_changes_before_script", retypeBeforeScript: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			ctx := t.Context()
+			// Two request keys exercise the script's group offsets after an early stop.
+			_, err = server.ZAdd("engine:1001", 0, "2001")
+			require.NoError(t, err)
+			_, err = server.ZAdd("engine:1001", 1, "2002")
+			require.NoError(t, err)
+			_, err = server.ZAdd("engine:1002", 0, "2003")
+			require.NoError(t, err)
+			if tt.stringRequestKey != "" {
+				require.NoError(t, server.Set(tt.stringRequestKey, "foreign"))
+			}
+			var retype sync.Once
+			server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, args ...string) bool {
+				if tt.retypeBeforeScript && (command == "EVALSHA" || command == "EVAL") {
+					retype.Do(func() {
+						server.Del("engine:1001")
+						_ = server.Set("engine:1001", "foreign")
+					})
+				}
+				if tt.wrongTypeZRangeKey == "" || command != "ZRANGE" || len(args) == 0 || args[0] != tt.wrongTypeZRangeKey {
+					return false
+				}
+				peer.WriteError("WRONGTYPE Operation against a key holding the wrong kind of value")
+				return true
+			})
+
+			err = index.Clear(ctx, "target")
+			server.Server().SetPreHook(nil)
+
+			require.NoError(t, err)
+			if tt.retypeBeforeScript {
+				value, err := server.Get("engine:1001")
+				require.NoError(t, err)
+				require.Equal(t, "foreign", value)
+			} else {
+				members, err := server.ZMembers("engine:1001")
+				require.NoError(t, err)
+				require.Equal(t, []string{"2001", "2002"}, members)
+			}
+			require.False(t, server.Exists("engine:1002"), "a clean orphan after the wrong-type group is still pruned")
+			if tt.stringRequestKey != "" {
+				value, err := server.Get(tt.stringRequestKey)
+				require.NoError(t, err)
+				require.Equal(t, "foreign", value)
+			}
+		})
+	}
+}
+
 func TestRedisClear_EnginePruneFailureReturnsErrorAndRetrySucceeds(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -293,6 +365,9 @@ func TestRedisClear_KeepsEngineMappingRefilledBeforePrune(t *testing.T) {
 	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{target}))
 
 	reached, release := make(chan struct{}), make(chan struct{})
+	// Runs before miniredis.RunT's cleanup, so a failed require cannot hang it.
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	var once sync.Once
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
 		if command == "SCAN" && slices.Contains(args, "zset") {
@@ -314,7 +389,7 @@ func TestRedisClear_KeepsEngineMappingRefilledBeforePrune(t *testing.T) {
 		t.Fatalf("Clear returned without scanning engine keys: %v", err)
 	}
 	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{keeper}))
-	close(release)
+	unblock()
 	require.NoError(t, <-cleared)
 
 	result, err := index.Lookup(ctx, []BlockHash{2001}, nil)
@@ -339,6 +414,9 @@ func TestRedisClear_KeepsEngineMappingExtendedBeforePrune(t *testing.T) {
 	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{target}))
 
 	reached, release := make(chan struct{}), make(chan struct{})
+	// Runs before miniredis.RunT's cleanup, so a failed require cannot hang it.
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	var once sync.Once
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
 		// Pause at the prune script, after Clear's ZRANGE read of engine:1001.
@@ -361,7 +439,7 @@ func TestRedisClear_KeepsEngineMappingExtendedBeforePrune(t *testing.T) {
 		t.Fatalf("Clear returned without running the prune script: %v", err)
 	}
 	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2002}, []PodEntry{keeper}))
-	close(release)
+	unblock()
 	require.NoError(t, <-cleared)
 
 	members, err := server.ZMembers("engine:1001")
@@ -540,6 +618,9 @@ func TestRedisIndexEngineEvictKeepsRequestKeyAppendedBeforePrune(t *testing.T) {
 	require.NoError(t, index.Add(ctx, []BlockHash{9001}, []BlockHash{1}, []PodEntry{podA}))
 
 	reached, release := make(chan struct{}), make(chan struct{})
+	// Runs before miniredis.RunT's cleanup, so a failed require cannot hang it.
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	var once sync.Once
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
 		if command == "EVALSHA" || command == "EVAL" {
@@ -561,7 +642,7 @@ func TestRedisIndexEngineEvictKeepsRequestKeyAppendedBeforePrune(t *testing.T) {
 		t.Fatalf("Evict returned without running the prune script: %v", err)
 	}
 	require.NoError(t, index.Add(ctx, []BlockHash{9001}, []BlockHash{2}, []PodEntry{podB}))
-	close(release)
+	unblock()
 	require.NoError(t, <-evicted)
 
 	members, err := server.ZMembers("engine:9001")

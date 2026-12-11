@@ -86,8 +86,10 @@ var _ Index = &RedisIndex{}
 // ("engine:<hash>") followed by its request key hashes. ARGV[i] is the number
 // of request keys in group i. An engine key that gained a member since the
 // caller read it is kept: that member's hash was not checked. "0" is the
-// EmptyBlockHash mark, which the caller trims. Returns the number of engine
-// keys pruned.
+// EmptyBlockHash mark, which the caller trims. A key that answers with an error
+// reply (e.g. WRONGTYPE) keeps the mapping instead of aborting the script.
+// Atomicity is per invocation; Redis rolls nothing back on a script error.
+// Returns the number of engine keys pruned.
 var pruneEngineKeyScript = redis.NewScript(`
 	local pruned = 0
 	local idx = 1
@@ -96,17 +98,23 @@ var pruneEngineKeyScript = redis.NewScript(`
 		local allEmpty = true
 		local checked = {}
 		for j = idx + 1, idx + n do
-			if redis.call('HLEN', KEYS[j]) > 0 then
+			local len = redis.pcall('HLEN', KEYS[j])
+			if type(len) ~= 'number' or len > 0 then
 				allEmpty = false
 				break
 			end
 			checked[KEYS[j]] = true
 		end
 		if allEmpty then
-			for _, member in ipairs(redis.call('ZRANGE', KEYS[idx], 0, -1)) do
-				if not checked[member] and member ~= '0' then
-					allEmpty = false
-					break
+			local members = redis.pcall('ZRANGE', KEYS[idx], 0, -1)
+			if members.err then
+				allEmpty = false
+			else
+				for _, member in ipairs(members) do
+					if not checked[member] and member ~= '0' then
+						allEmpty = false
+						break
+					end
 				end
 			end
 		end
@@ -361,7 +369,7 @@ func decodeRedisPodField(field string) (redisPodField, bool) {
 // with engineKeys, in one pipeline. An engine key with no mapping yields an
 // empty slice.
 func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
-	groups, invalid, err := r.resolveEngineKeys(ctx, engineKeys)
+	groups, invalid, err := r.resolveEngineKeys(ctx, engineKeys, false)
 	if err != nil {
 		return nil, err
 	}
@@ -375,14 +383,16 @@ func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash)
 
 // resolveEngineKeys is GetRequestKeys with a member that is not a block hash
 // reported per engine key in invalid, aligned with engineKeys, instead of failing
-// the call. The group of such an engine key is nil.
-func (r *RedisIndex) resolveEngineKeys(ctx context.Context, engineKeys []BlockHash) (groups [][]BlockHash, invalid []error, err error) {
+// the call. The group of such an engine key is nil. With skipWrongType, an
+// engine key that is no longer a zset (WRONGTYPE) is reported the same way.
+func (r *RedisIndex) resolveEngineKeys(ctx context.Context, engineKeys []BlockHash, skipWrongType bool) (groups [][]BlockHash, invalid []error, err error) {
 	pipe := r.RedisClient.Pipeline()
 	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
 	for i, key := range engineKeys {
 		cmds[i] = pipe.ZRange(ctx, redisEngineKey(key), 0, -1)
 	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) &&
+		(!skipWrongType || !redis.HasErrorPrefix(err, "WRONGTYPE")) {
 		return nil, nil, fmt.Errorf("failed to resolve engine keys: %w", err)
 	}
 
@@ -391,6 +401,10 @@ func (r *RedisIndex) resolveEngineKeys(ctx context.Context, engineKeys []BlockHa
 cmds:
 	for i, cmd := range cmds {
 		vals, err := cmd.Result()
+		if skipWrongType && redis.HasErrorPrefix(err, "WRONGTYPE") {
+			invalid[i] = err
+			continue
+		}
 		if err != nil && !errors.Is(err, redis.Nil) {
 			return nil, nil, fmt.Errorf("failed to resolve engine key %s: %w", engineKeys[i], err)
 		}
@@ -442,8 +456,10 @@ func redisEngineKey(engineKey BlockHash) string {
 // field and compares PodIdentifier — catching every tier, group, and speculative
 // variant. It pages the keyspace with SCAN (skipping non-hash keys) and HDELs
 // the pod's fields. O(keyspace), but Clear is rare and
-// off the Lookup/Add hot path. Because it deletes from the shared store, it is
-// correct for multi-replica deployments with no cross-process coordination.
+// off the Lookup/Add hot path. A second SCAN pass over engine:* then deletes the
+// mappings whose request keys are all empty. Because it deletes from the shared
+// store, it is correct for multi-replica deployments with no cross-process
+// coordination.
 func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear")
 
@@ -494,6 +510,8 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string) error {
 // pruneEmptyEngineKeys pages the engine:* mappings and drops each one whose
 // request keys are all empty. No engine-key Evict arrives for a block whose
 // last holder was cleared, so without this its mapping would never be removed.
+// Keys not in this index's name or member format are skipped, as is a key
+// whose type changes to a non-zset mid-scan.
 func (r *RedisIndex) pruneEmptyEngineKeys(ctx context.Context, scanBatch int64) error {
 	var cursor uint64
 	for {
@@ -502,7 +520,7 @@ func (r *RedisIndex) pruneEmptyEngineKeys(ctx context.Context, scanBatch int64) 
 			return fmt.Errorf("clear engine key scan failed: %w", err)
 		}
 
-		// Keys this index did not write (a shared Redis) are skipped.
+		// Only canonical engine:<hash> names; a shared Redis may hold others.
 		engineKeys := make([]BlockHash, 0, len(keys))
 		for _, key := range keys {
 			hash, err := strconv.ParseUint(strings.TrimPrefix(key, "engine:"), 10, 64)
@@ -510,7 +528,7 @@ func (r *RedisIndex) pruneEmptyEngineKeys(ctx context.Context, scanBatch int64) 
 				engineKeys = append(engineKeys, BlockHash(hash))
 			}
 		}
-		groups, invalid, err := r.resolveEngineKeys(ctx, engineKeys)
+		groups, invalid, err := r.resolveEngineKeys(ctx, engineKeys, true)
 		if err != nil {
 			return err
 		}
