@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -648,6 +649,34 @@ func TestResponseWriter_SSEContentChunkAllocs(t *testing.T) {
 	}
 }
 
+// Upstream can deliver one long SSE line in many small reads; total allocation
+// while buffering it must stay linear in the line size.
+func TestResponseWriter_LongSSELineInSmallWritesAllocatesLinearly(t *testing.T) {
+	line := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"" + strings.Repeat("x", 1<<20) + "\"}}]}\n")
+	rec := httptest.NewRecorder()
+	writer, finalize := NewCachedTokensResponseWriter(rec, 7, true)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for chunk := range slices.Chunk(line, 100) {
+		if _, err := writer.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16*uint64(len(line)) {
+		t.Errorf("allocated %d bytes for a %d-byte line, want at most %d", allocated, len(line), 16*len(line))
+	}
+	if !bytes.Equal(rec.Body.Bytes(), line) {
+		t.Errorf("body differs from the input line (got %d bytes, want %d)", rec.Body.Len(), len(line))
+	}
+}
+
 func TestResponseWriter_SSEContentChunkZeroCopyRecorder(t *testing.T) {
 	rec := httptest.NewRecorder()
 	rec.Body.Grow(len(benchSSEChunk))
@@ -773,6 +802,18 @@ func TestResponseWriter_SSEFastPathEdgeCases(t *testing.T) {
 			wantObserved: 0,
 		},
 		{
+			name:         "usage_line_split_across_many_writes",
+			chunks:       [][]byte{[]byte(contentLine + "\n\nda"), []byte("ta: " + usageIn[:20]), []byte(usageIn[20:40]), []byte(usageIn[40:] + "\r"), []byte("\n\r\n")},
+			wantBody:     contentLine + "\n\ndata: " + usageOut + "\r\n\r\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "unterminated_usage_line_flushed_on_finalize",
+			chunks:       [][]byte{[]byte(contentLine + "\n\n"), []byte("data: " + usageIn[:30]), []byte(usageIn[30:])},
+			wantBody:     contentLine + "\n\ndata: " + usageOut,
+			wantObserved: 1,
+		},
+		{
 			name:          "drop_usage_only_in_mixed_chunk_then_pass_through",
 			chunks:        [][]byte{[]byte(contentLine + "\n\ndata: " + usageIn + "\n\ndata: [DONE]\n\n"), []byte(contentLine + "\n\n")},
 			dropUsageOnly: true,
@@ -880,6 +921,18 @@ func TestResponseWriter_SSEPassthroughFastPathEdgeCases(t *testing.T) {
 			wantBody:     `data: {"choices":[{"delta":{"content":"a"}}]}` + "\n\n" + contentLine + "\n\ndata: " + usageIn + "\n\n",
 			wantObserved: 1,
 		},
+		{
+			name:         "usage_line_split_across_many_writes",
+			chunks:       [][]byte{[]byte(contentLine + "\n\nda"), []byte("ta: " + usageIn[:20]), []byte(usageIn[20:40]), []byte(usageIn[40:] + "\r"), []byte("\n\r\n")},
+			wantBody:     contentLine + "\n\ndata: " + usageIn + "\r\n\r\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "unterminated_usage_line_observed_on_finalize",
+			chunks:       [][]byte{[]byte(contentLine + "\n\n"), []byte("data: " + usageIn[:30]), []byte(usageIn[30:])},
+			wantBody:     contentLine + "\n\ndata: " + usageIn,
+			wantObserved: 1,
+		},
 	}
 
 	for _, tc := range tests {
@@ -909,6 +962,71 @@ func TestResponseWriter_SSEPassthroughFastPathEdgeCases(t *testing.T) {
 			}
 			if observed != tc.wantObserved {
 				t.Errorf("observed = %d, want %d", observed, tc.wantObserved)
+			}
+		})
+	}
+}
+
+// A line completes in the write that carries its newline, even when that
+// newline is the whole write or sits mid-write, without waiting for finalize.
+func TestResponseWriter_SSELineCompletedByLaterWrite(t *testing.T) {
+	usageIn := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":49}}}`
+	usageOut := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":7}}}`
+
+	tests := []struct {
+		name         string
+		watchOnly    bool
+		chunks       []string
+		wantBody     string
+		wantObserved int
+	}{
+		{
+			name:         "rewrite_newline_alone",
+			chunks:       []string{"data: " + usageIn, "\n"},
+			wantBody:     "data: " + usageOut + "\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "rewrite_newline_mid_write",
+			chunks:       []string{"data: " + usageIn[:30], usageIn[30:] + "\ndata: par"},
+			wantBody:     "data: " + usageOut + "\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "watch_newline_alone",
+			watchOnly:    true,
+			chunks:       []string{"data: " + usageIn, "\n"},
+			wantBody:     "data: " + usageIn + "\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "watch_newline_mid_write",
+			watchOnly:    true,
+			chunks:       []string{"data: " + usageIn[:30], usageIn[30:] + "\ndata: par"},
+			wantBody:     "data: " + usageIn + "\ndata: par",
+			wantObserved: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			observed := 0
+			opts := Options{OnUsage: func(map[string]any) { observed++ }}
+			if !tc.watchOnly {
+				cached := 7
+				opts.CachedTokens = &cached
+			}
+			writer, _ := NewResponseWriter(rec, opts, true)
+
+			for _, chunk := range tc.chunks {
+				writeChunk(t, writer, chunk)
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Errorf("body before finalize =\n%q\nwant\n%q", got, tc.wantBody)
+			}
+			if observed != tc.wantObserved {
+				t.Errorf("observed before finalize = %d, want %d", observed, tc.wantObserved)
 			}
 		})
 	}
@@ -944,6 +1062,44 @@ func BenchmarkResponseWriterSSEContentChunk(b *testing.B) {
 			b.SetBytes(int64(len(tc.chunk)))
 			for b.Loop() {
 				if _, err := writer.Write(tc.chunk); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// A watching writer allocates nothing per write, so the cost of handling one
+// long line in small writes shows only as time.
+func BenchmarkResponseWriterLongSSELineInSmallWrites(b *testing.B) {
+	line := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"" + strings.Repeat("x", 1<<20) + "\"}}]}\n")
+	cases := []struct {
+		name        string
+		passthrough bool
+	}{
+		{name: "rewrite"},
+		{name: "passthrough", passthrough: true},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			sink := &discardResponseWriter{header: http.Header{}}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(line)))
+			for b.Loop() {
+				var writer http.ResponseWriter
+				var finalize func() error
+				if tc.passthrough {
+					writer, finalize = NewResponseWriter(sink, Options{OnUsage: func(map[string]any) {}}, true)
+				} else {
+					writer, finalize = NewCachedTokensResponseWriter(sink, 48, true)
+				}
+				for chunk := range slices.Chunk(line, 64) {
+					if _, err := writer.Write(chunk); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := finalize(); err != nil {
 					b.Fatal(err)
 				}
 			}
