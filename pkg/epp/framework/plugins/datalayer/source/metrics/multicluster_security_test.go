@@ -65,6 +65,34 @@ func TestParseBoundedMetricsCapsResponse(t *testing.T) {
 	require.LessOrEqual(t, cr.read, maxResponseBytes, "must not read past the cap")
 }
 
+// A sample cut by the cap is a parse error on both paths, never a shorter value.
+func TestMetricsParserRejectsSampleCutAtCap(t *testing.T) {
+	const cut = "vllm:num_requests_waiting 1" // the server sent 123
+	pad := maxResponseBytes - len(cut)
+	var b strings.Builder
+	for b.Len()+len("other_metric 1\n") <= pad {
+		b.WriteString("other_metric 1\n")
+	}
+	b.WriteString("# " + strings.Repeat("x", pad-b.Len()-3) + "\n")
+	require.Equal(t, pad, b.Len())
+	b.WriteString("vllm:num_requests_waiting 123\n")
+	body := b.String()
+
+	for _, tc := range []struct {
+		name     string
+		families []string
+	}{
+		{name: "filtered_families", families: []string{"vllm:num_requests_waiting"}},
+		{name: "whole_response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parse, _ := newMetricsParser(tc.families)
+			got, err := parse(strings.NewReader(body))
+			require.Error(t, err, "parsed %v from a truncated scrape", got["vllm:num_requests_waiting"])
+		})
+	}
+}
+
 // The pod metrics source applies the same cap as the multicluster source: a
 // model server that streams an oversized body must not make the EPP buffer it
 // in full. Bytes past the cap are never read, so garbage there never reaches

@@ -242,6 +242,7 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 			f.buffers.Put(kept)
 		}
 	}()
+	capped, _ := data.(*io.LimitedReader)
 	var long []byte // a line longer than the reader's buffer, assembled across reads
 	var excluded map[string]struct{}
 	var runs familyRuns
@@ -260,8 +261,9 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 				runs.observe(line, kept.Len())
 			}
 			kept.Write(line)
-			// The whole-response parse leaves an unterminated last line to the parser.
-			if !f.all && len(line) > 0 && line[len(line)-1] != '\n' {
+			// The whole-response parse leaves an unterminated last line to the parser, and so
+			// does a filtered parse whose last line the response cap cut.
+			if !f.all && len(line) > 0 && line[len(line)-1] != '\n' && (capped == nil || capped.N > 0) {
 				kept.WriteByte('\n')
 			}
 		}
