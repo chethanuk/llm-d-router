@@ -724,6 +724,8 @@ func TestGenerateRequestHeaderResponse_EndpointScores(t *testing.T) {
 	}
 }
 
+const vllmPriorityHeader = "x-vllm-priority"
+
 func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) {
 	t.Parallel()
 
@@ -739,6 +741,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 		routing.EndpointPinHeader,
+		vllmPriorityHeader,
 	}
 	allRoutingHeaders := make([]string, 0, 2*len(canonical))
 	for _, h := range canonical {
@@ -778,6 +781,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.LegacyKVCacheSourceHeaders[0],
 				routing.LegacyKVCacheSourceHeaders[1],
 				routing.EndpointPinHeader,
+				vllmPriorityHeader,
 			},
 		},
 		{
@@ -801,6 +805,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.LegacyKVCacheSourceHeaders[0],
 				routing.LegacyKVCacheSourceHeaders[1],
 				routing.EndpointPinHeader,
+				vllmPriorityHeader,
 			},
 		},
 		{
@@ -820,6 +825,7 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 				routing.LegacyKVCacheSourceHeaders[0],
 				routing.LegacyKVCacheSourceHeaders[1],
 				routing.EndpointPinHeader,
+				vllmPriorityHeader,
 			},
 		},
 		{
@@ -827,6 +833,13 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 			// the model server must not see it.
 			name:        "a client pin is removed and not set",
 			headers:     map[string]string{routing.EndpointPinHeader: "10.0.0.1:8000"},
+			wantRemoved: allRoutingHeaders,
+		},
+		{
+			// vLLM reads this header over the body priority EPP assigns, so a
+			// client copy must not reach the model server.
+			name:        "a client vLLM priority is removed and not set",
+			headers:     map[string]string{vllmPriorityHeader: "2147483647"},
 			wantRemoved: allRoutingHeaders,
 		},
 	}
