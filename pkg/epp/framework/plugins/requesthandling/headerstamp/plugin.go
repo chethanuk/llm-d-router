@@ -176,8 +176,12 @@ func (h *Handler) PreRequest(_ context.Context, request *fwksched.InferenceReque
 		case modePrepend:
 			// Guarantee exactly one separator: an attribute value without a
 			// leading slash would otherwise concatenate onto the header value.
-			prefix := "/" + strings.Trim(string(v), "/")
-			request.Headers[r.headerName] = prefix + request.Headers[r.headerName]
+			// A root prefix ("/") leaves the header as sent instead of doubling its slash.
+			trimmed := strings.Trim(string(v), "/")
+			if trimmed == "" {
+				continue
+			}
+			request.Headers[r.headerName] = "/" + trimmed + request.Headers[r.headerName]
 		default:
 			request.Headers[r.headerName] = string(v)
 		}

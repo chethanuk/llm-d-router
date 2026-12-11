@@ -230,3 +230,18 @@ func TestPreRequest_PrependNormalizesMissingLeadingSlash(t *testing.T) {
 	assert.Equal(t, "/laneA/v1/chat/completions", request.Headers[":path"],
 		"a slash-less attribute value must still yield a valid prefixed path")
 }
+
+// An endpoint whose pathPrefix is the root ("/", or slashes only) must leave
+// the path as sent, not produce a "//v1/..." path.
+func TestPreRequest_PrependRootPrefixKeepsPath(t *testing.T) {
+	for _, prefix := range []attrstring.Value{"/", "//", "///"} {
+		t.Run(string(prefix), func(t *testing.T) {
+			ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): prefix})
+			h := newTestHandler(stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()})
+			request := &fwksched.InferenceRequest{Headers: map[string]string{":path": "/v1/chat/completions"}}
+
+			require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
+			assert.Equal(t, "/v1/chat/completions", request.Headers[":path"])
+		})
+	}
+}
