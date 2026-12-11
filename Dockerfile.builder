@@ -3,6 +3,20 @@ FROM golang:1.27.4
 RUN mkdir /app
 WORKDIR /app
 
+# Dependabot only proposes patch updates for the FROM line (see the docker
+# ignore in .github/dependabot.yml), so Go minor bumps are manual and must
+# change every golang tag in the repo's Dockerfiles together with the go
+# directive in go.mod. A Go minor bump also needs a GOLANGCI_LINT_VERSION built
+# with that Go, since golangci-lint refuses a go.mod newer than its toolchain.
+# The other version pins in this file are also bumped by hand: the ARGs below,
+# HELM_VERSION and WEAVER_VERSION further down, and the inline ginkgo version,
+# which should match github.com/onsi/ginkgo/v2 in go.mod (they can drift, so
+# compare them on each bump). Check them monthly. The builder Trivy scan runs
+# only when this file changes, so it shows the tools as of the last rebuild and
+# will not flag CVEs disclosed since. Helm's checksum comes from the .sha256sum
+# fetched beside the archive, so it needs no edit. Weaver's two CHECKSUM values
+# must be updated with WEAVER_VERSION, from the release assets for both
+# architectures.
 ARG TYPOS_VERSION=v1.34.0
 ARG KIND_VERSION=v0.33.0
 ARG GOLANGCI_LINT_VERSION=v2.14.0

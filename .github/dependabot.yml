@@ -45,6 +45,7 @@ updates:
           - "*"
 
   # 3. Docker base image updates
+  # In Dockerfiles, only FROM lines. Tool pins in Dockerfile.builder are bumped by hand; see the note there.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
