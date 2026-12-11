@@ -95,6 +95,15 @@ host tier. With `use_kv_cache_manager_v2` the gauge counts GPU blocks only and t
 reported (NVIDIA/TensorRT-LLM#21395); set `lruCapacityPerServer` with `autoTune: false` on such
 deployments.
 
+With a quantized KV cache dtype such as vLLM's TurboQuant (`--kv-cache-dtype` set to `turboquant_k8v4`,
+`turboquant_4bit_nc`, `turboquant_k3v4_nc` or `turboquant_3bit_nc`), each token takes fewer bytes, so
+`num_gpu_blocks` rises. On vLLM v0.34.0 with Qwen/Qwen3-0.6B on one RTX 3090, `turboquant_k8v4` reports
+5112 blocks against 2416 for `auto`, both at `block_size` 64, and lists layers 0, 1, 26 and 27 in
+`kv_cache_dtype_skip_layers`. The router reads `block_size` and `num_gpu_blocks` as reported and ignores
+`cache_dtype` and `kv_cache_dtype_skip_layers`, so `autoTune` follows the new capacity. With
+`autoTune: false`, `lruCapacityPerServer` counts router blocks of `blockSizeTokens` tokens: after
+changing the dtype, set it to `num_gpu_blocks * block_size / blockSizeTokens`.
+
 ### TotalKVCacheTokens (optional)
 
 The capacity in tokens of the model server's offload-extended KV cache, for example a host-memory
