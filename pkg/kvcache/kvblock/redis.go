@@ -84,17 +84,30 @@ var _ Index = &RedisIndex{}
 // where a concurrent Add could insert into a request key between checking and
 // deleting. KEYS holds one group per engine key: the engine key
 // ("engine:<hash>") followed by its request key hashes. ARGV[i] is the number
-// of request keys in group i. Returns the number of engine keys pruned.
+// of request keys in group i. An engine key that gained a member since the
+// caller read it is kept: that member's hash was not checked. "0" is the
+// EmptyBlockHash mark, which the caller trims. Returns the number of engine
+// keys pruned.
 var pruneEngineKeyScript = redis.NewScript(`
 	local pruned = 0
 	local idx = 1
 	for i = 1, #ARGV do
 		local n = tonumber(ARGV[i])
 		local allEmpty = true
+		local checked = {}
 		for j = idx + 1, idx + n do
 			if redis.call('HLEN', KEYS[j]) > 0 then
 				allEmpty = false
 				break
+			end
+			checked[KEYS[j]] = true
+		end
+		if allEmpty then
+			for _, member in ipairs(redis.call('ZRANGE', KEYS[idx], 0, -1)) do
+				if not checked[member] and member ~= '0' then
+					allEmpty = false
+					break
+				end
 			end
 		end
 		if allEmpty then
@@ -348,32 +361,51 @@ func decodeRedisPodField(field string) (redisPodField, bool) {
 // with engineKeys, in one pipeline. An engine key with no mapping yields an
 // empty slice.
 func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	groups, invalid, err := r.resolveEngineKeys(ctx, engineKeys)
+	if err != nil {
+		return nil, err
+	}
+	for _, err := range invalid {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return groups, nil
+}
+
+// resolveEngineKeys is GetRequestKeys with a member that is not a block hash
+// reported per engine key in invalid, aligned with engineKeys, instead of failing
+// the call. The group of such an engine key is nil.
+func (r *RedisIndex) resolveEngineKeys(ctx context.Context, engineKeys []BlockHash) (groups [][]BlockHash, invalid []error, err error) {
 	pipe := r.RedisClient.Pipeline()
 	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
 	for i, key := range engineKeys {
 		cmds[i] = pipe.ZRange(ctx, redisEngineKey(key), 0, -1)
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return nil, fmt.Errorf("failed to resolve engine keys: %w", err)
+		return nil, nil, fmt.Errorf("failed to resolve engine keys: %w", err)
 	}
 
-	groups := make([][]BlockHash, len(engineKeys))
+	groups = make([][]BlockHash, len(engineKeys))
+	invalid = make([]error, len(engineKeys))
+cmds:
 	for i, cmd := range cmds {
 		vals, err := cmd.Result()
 		if err != nil && !errors.Is(err, redis.Nil) {
-			return nil, fmt.Errorf("failed to resolve engine key %s: %w", engineKeys[i], err)
+			return nil, nil, fmt.Errorf("failed to resolve engine key %s: %w", engineKeys[i], err)
 		}
 		rks := make([]BlockHash, 0, len(vals))
 		for _, val := range vals {
 			hash, err := strconv.ParseUint(val, 10, 64)
 			if err != nil {
-				return nil, fmt.Errorf("invalid hash format: %s", val)
+				invalid[i] = fmt.Errorf("invalid hash format: %s", val)
+				continue cmds
 			}
 			rks = append(rks, BlockHash(hash))
 		}
 		groups[i] = trimInteriorMark(rks)
 	}
-	return groups, nil
+	return groups, invalid, nil
 }
 
 // GetRequestKey returns the last request key (highest score) associated with the given engineKey.
@@ -478,7 +510,7 @@ func (r *RedisIndex) pruneEmptyEngineKeys(ctx context.Context, scanBatch int64) 
 				engineKeys = append(engineKeys, BlockHash(hash))
 			}
 		}
-		groups, err := r.GetRequestKeys(ctx, engineKeys)
+		groups, invalid, err := r.resolveEngineKeys(ctx, engineKeys)
 		if err != nil {
 			return err
 		}
@@ -486,6 +518,11 @@ func (r *RedisIndex) pruneEmptyEngineKeys(ctx context.Context, scanBatch int64) 
 		var scriptKeys []string
 		var groupSizes []interface{}
 		for i, rks := range groups {
+			if invalid[i] != nil {
+				log.FromContext(ctx).V(logging.DEBUG).Info("skipping engine key that does not map to block hashes",
+					"key", redisEngineKey(engineKeys[i]), "reason", invalid[i].Error())
+				continue
+			}
 			if len(rks) == 0 {
 				continue
 			}
