@@ -238,11 +238,29 @@ schedulingProfiles:
 	decision, err := server.Get(coordinationKeys[0])
 	require.NoError(t, err)
 
+	// mappedRequestKeys lists the request keys every engine:* mapping resolves to.
+	mappedRequestKeys := func() []string {
+		var mapped []string
+		for _, key := range server.Keys() {
+			if members, err := server.ZMembers(key); err == nil && strings.HasPrefix(key, "engine:") {
+				mapped = append(mapped, members...)
+			}
+		}
+		slices.Sort(mapped)
+		return mapped
+	}
+	wantMapped := []string{keys[0].String(), keys[1].String()}
+	slices.Sort(wantMapped)
+	require.Equal(t, wantMapped, mappedRequestKeys(), "both stored blocks must have an engine mapping")
+
 	publish(target.PodIdentifier, []any{string(kvevents.EventTypeAllBlocksCleared)})
 	require.Eventually(t, func() bool {
 		fields, err := server.HKeys(keys[0].String())
 		return err == nil && slices.Equal(fields, []string{string(keeperField)}) && !server.Exists(keys[1].String())
 	}, 5*time.Second, 50*time.Millisecond, "AllBlocksCleared must remove every target pod entry despite coordination records")
+	require.Eventually(t, func() bool {
+		return slices.Equal(mappedRequestKeys(), []string{keys[0].String()})
+	}, 5*time.Second, 50*time.Millisecond, "AllBlocksCleared must drop only the engine mapping of the block keeper does not hold")
 
 	actual, err := server.Get(coordinationKeys[0])
 	require.NoError(t, err)
