@@ -76,12 +76,16 @@ var (
 		routing.DataParallelEndpointHeader,
 	)...)
 
-	// ScreeningHeaders are client headers that screener plugins read. They stay
+	// ScreeningHeaders are client headers that screener plugins read, and
+	// model-server headers that would override a decision EPP owns. They stay
 	// on the request on ingress, unlike InternalRoutingHeaders. EPP does not
 	// re-set them and removes them from the forwarded request, so the model
 	// server does not see them.
 	ScreeningHeaders = sets.New(
 		routing.EndpointPinHeader,
+		// vLLM takes its scheduling priority from this header over the request
+		// body, where EPP writes the priority it assigned.
+		"x-vllm-priority",
 	)
 
 	// CallerAuthHeaders carry per-hop caller authentication tokens verified by
