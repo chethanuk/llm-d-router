@@ -1164,3 +1164,51 @@ func BenchmarkTokensToKVBlockKeysCBORFNV(b *testing.B) {
 func BenchmarkTokensToKVBlockKeysXXH64(b *testing.B) {
 	benchmarkTokensToKVBlockKeys(b, kvblock.HashAlgorithmXXH64)
 }
+
+// Text-only prompts must hash without per-block allocations, and passing nil
+// extra features must give the same keys as passing one nil entry per block.
+func TestTokensToKVBlockKeys_TextOnlyAllocations(t *testing.T) {
+	tests := []struct {
+		name      string
+		algorithm string
+	}{
+		{name: "cbor_fnv", algorithm: kvblock.HashAlgorithmCBORFNV},
+		{name: "xxh64", algorithm: kvblock.HashAlgorithmXXH64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+				BlockSizeTokens: 16,
+				HashAlgorithm:   tt.algorithm,
+			})
+			require.NoError(t, err)
+
+			tokens := make([]uint32, 1024+7) // 64 full blocks plus a partial one
+			for i := range tokens {
+				tokens[i] = uint32(i) //#nosec G115 -- test data, i is small
+			}
+
+			keys, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model", nil)
+			require.NoError(t, err)
+			require.Len(t, keys, 64)
+
+			perBlockNil, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model",
+				make([]*kvblock.BlockExtraFeatures, 64))
+			require.NoError(t, err)
+			assert.Equal(t, keys, perBlockNil)
+
+			for _, n := range []int{0, 63, 65} {
+				_, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model",
+					make([]*kvblock.BlockExtraFeatures, n))
+				assert.ErrorContains(t, err, "does not match token chunk count", "len %d", n)
+			}
+
+			// A non-empty parent skips the model seed hash, so only the chunk
+			// slice and the returned keys are left.
+			allocs := testing.AllocsPerRun(100, func() {
+				_, _ = processor.TokensToKVBlockKeys(keys[0], tokens, "model", nil)
+			})
+			assert.LessOrEqual(t, allocs, 2.0)
+		})
+	}
+}
