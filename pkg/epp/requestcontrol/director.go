@@ -1610,9 +1610,12 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 // releaseProducerState calls RequestAbandoned on every DataProducer and RequestHeaderProcessor
 // that implements it. A plugin registered at both is called twice, which RequestAbandoned allows.
 func (d *Director) releaseProducerState(ctx context.Context, request *fwksched.InferenceRequest) {
+	logger := log.FromContext(ctx)
 	release := func(p fwkplugin.Plugin) {
 		if abandoner, ok := p.(fwkrh.RequestAbandoned); ok {
-			abandoner.RequestAbandoned(ctx, request)
+			// Violations dropped: RequestAbandoned has no error return.
+			scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.RequestAbandonedExtensionPoint, p, request)
+			abandoner.RequestAbandoned(ctx, scopedRequest)
 		}
 	}
 	for _, plugins := range [][]fwkrh.DataProducer{d.requestControlPlugins.requestHandlingDataProducers, d.requestControlPlugins.dataProducerPlugins} {
