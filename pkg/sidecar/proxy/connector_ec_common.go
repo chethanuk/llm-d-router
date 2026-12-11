@@ -25,13 +25,17 @@ package proxy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -73,7 +77,14 @@ func requestInput(req map[string]any) ([]json.RawMessage, error) {
 // its client-supplied uuid both move the serving engine's multimodal hash, so
 // collapsing two parts that share a URL can leave the prefiller looking up a
 // hash nothing primed.
+//
+// A vLLM generate request's items come from its features object instead; see
+// generateFeatureItems.
 func extractMMItems(logger logr.Logger, requestData map[string]any, apiType reqcommon.APIType) []map[string]any {
+	if apiType == reqcommon.APITypeVLLMGenerate {
+		return generateFeatureItems(logger, requestData)
+	}
+
 	var items []map[string]any
 
 	var wrapped []json.RawMessage
@@ -190,6 +201,160 @@ func extractMMItems(logger logr.Logger, requestData map[string]any, apiType reqc
 	return items
 }
 
+// generateFeatureItems returns one encoder body skeleton per multimodal entry
+// in a vLLM /inference/v1/generate request's features, ordered by placeholder
+// offset. It follows the gRPC twin's per-item plan (prepareVLLMEncoderPlan):
+// token_ids is the prompt's first token followed by the entry's placeholder
+// span, the placeholder offset becomes 1, and kwargs_data keeps only the
+// entry's slot. The field shapes and checks are vLLM's MultiModalFeatures and
+// GenerateRequest (vllm/entrypoints/scale_out/token_in_token_out/protocol.py).
+//
+// An entry whose kwargs_data slot is null carries no inputs to encode, since
+// the engine looks it up by hash, so it is skipped. If vLLM would reject the
+// features (mismatched maps or lists, a non-string kwargs_data slot, a
+// zero-length, out-of-range or overlapping span, an is_embed whose length is
+// not the span length), no items are returned: priming encoders for a request
+// the prefiller will refuse only wastes them, and the prefiller still gets the
+// unchanged request and answers it as before. Only features is read;
+// content_parts is not fanned out.
+func generateFeatureItems(logger logr.Logger, requestData map[string]any) []map[string]any {
+	type placeholder struct {
+		Offset  uint64  `json:"offset"`
+		Length  uint64  `json:"length"`
+		IsEmbed *[]bool `json:"is_embed,omitempty"`
+	}
+	var features *struct {
+		MMHashes       map[string][]string      `json:"mm_hashes"`
+		MMPlaceholders map[string][]placeholder `json:"mm_placeholders"`
+		KwargsData     map[string][]*string     `json:"kwargs_data"`
+	}
+	if err := decodeBodyField(requestData, "features", &features); err != nil {
+		logger.V(logging.DEBUG).Info("cannot read generate features for multimodal extraction", "error", jsonErrorForLog(err))
+		return nil
+	}
+	// No kwargs_data means every entry is looked up by hash.
+	if features == nil || len(features.KwargsData) == 0 {
+		return nil
+	}
+	if !sameKeys(features.MMHashes, features.MMPlaceholders) || !sameKeys(features.MMHashes, features.KwargsData) {
+		logger.Info("skipping encoder fan-out: generate features maps name different modalities")
+		return nil
+	}
+	var tokenIDs []uint32
+	if err := decodeBodyField(requestData, "token_ids", &tokenIDs); err != nil {
+		logger.V(logging.DEBUG).Info("cannot read generate token_ids for multimodal extraction", "error", jsonErrorForLog(err))
+		return nil
+	}
+	if len(tokenIDs) == 0 {
+		logger.V(logging.DEBUG).Info("generate request has no token_ids to slice encoder spans from")
+		return nil
+	}
+
+	type entry struct {
+		offset, end uint64
+		item        map[string]any // nil for an entry with a null kwargs_data slot
+	}
+	var entries []entry
+	for mod, hashes := range features.MMHashes {
+		spans := features.MMPlaceholders[mod]
+		kwargs := features.KwargsData[mod]
+		if len(spans) != len(hashes) || len(kwargs) != len(hashes) {
+			logger.Info("skipping encoder fan-out: generate features lists differ in length",
+				"modality", mod, "mm_hashes", len(hashes), "mm_placeholders", len(spans), "kwargs_data", len(kwargs))
+			return nil
+		}
+		for i, hash := range hashes {
+			span := spans[i]
+			// Every span is checked, skipped entries included, as vLLM checks them all.
+			ids, err := vllmwire.SliceEncoderSpan(tokenIDs, tokenIDs[0], span.Offset, span.Length, false)
+			if err == nil && span.IsEmbed != nil && uint64(len(*span.IsEmbed)) != span.Length {
+				err = fmt.Errorf("is_embed has %d entries, want %d", len(*span.IsEmbed), span.Length)
+			}
+			if err != nil {
+				logger.Info("skipping encoder fan-out: invalid generate features entry", "modality", mod, "index", i, "error", err)
+				return nil
+			}
+			e := entry{offset: span.Offset, end: span.Offset + span.Length}
+			if kwargs[i] != nil {
+				rebased := map[string]any{"offset": 1, "length": span.Length}
+				if span.IsEmbed != nil {
+					rebased["is_embed"] = *span.IsEmbed
+				}
+				e.item = map[string]any{
+					"token_ids": ids,
+					"features": map[string]any{
+						"mm_hashes":       map[string][]string{mod: {hash}},
+						"mm_placeholders": map[string][]any{mod: {rebased}},
+						"kwargs_data":     map[string][]string{mod: {*kwargs[i]}},
+					},
+				}
+			}
+			entries = append(entries, e)
+		}
+	}
+
+	// Spans are non-empty, so once they do not overlap their offsets are
+	// distinct and order the entries fully.
+	slices.SortFunc(entries, func(a, b entry) int { return cmp.Compare(a.offset, b.offset) })
+	var items []map[string]any
+	for i, e := range entries {
+		if i > 0 && e.offset < entries[i-1].end {
+			logger.Info("skipping encoder fan-out: generate features placeholders overlap", "offset", e.offset)
+			return nil
+		}
+		if e.item != nil {
+			items = append(items, e.item)
+		}
+	}
+	return items
+}
+
+// sameKeys reports whether a and b have the same key set.
+func sameKeys[A, B any](a map[string]A, b map[string]B) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// generateEncoderBody builds the generate encoder request for one
+// generateFeatureItems item: the item plus the client's model, capped at one
+// token like the coordinator's generate features body. cache_salt is left
+// out because mm_hashes are precomputed, so it does not move the hash the
+// prefiller looks up.
+func generateEncoderBody(originalRequest, item map[string]any) map[string]any {
+	body := make(map[string]any, len(item)+3)
+	if v, ok := originalRequest[reqcommon.FieldModel]; ok {
+		body[reqcommon.FieldModel] = v
+	}
+	maps.Copy(body, item)
+	reqcommon.CapSingleToken(body, reqcommon.APITypeVLLMGenerate)
+	return body
+}
+
+// decodeBodyField decodes field of a decoded request body into dst. The field
+// may still be the raw bytes decodeRequestBody left it as, or a Go value. An
+// absent field leaves dst untouched.
+func decodeBodyField(body map[string]any, field string, dst any) error {
+	v, ok := body[field]
+	if !ok {
+		return nil
+	}
+	raw, isRaw := v.(json.RawMessage)
+	if !isRaw {
+		var err error
+		if raw, err = json.Marshal(v); err != nil {
+			return err
+		}
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 // mmItemsForFanout extracts the fanout items for one request, tagging the
 // extraction logs with requestID.
 func (s *Server) mmItemsForFanout(ctx context.Context, originalRequest map[string]any, requestID string, apiType reqcommon.APIType) []map[string]any {
@@ -237,8 +402,11 @@ func (s *Server) fanoutEncoder(
 
 	logger := log.FromContext(ctx)
 	encoderPath := reqcommon.PathChatCompletions
-	if apiType == reqcommon.APITypeResponses {
+	switch apiType {
+	case reqcommon.APITypeResponses:
 		encoderPath = reqcommon.PathResponses
+	case reqcommon.APITypeVLLMGenerate:
+		encoderPath = reqcommon.PathVLLMGenerate
 	}
 
 	logger.Info("processing multimodal items", "count", len(items), "requestID", requestID, "encoderHostPorts", encoderHostPorts)
@@ -260,7 +428,12 @@ func (s *Server) fanoutEncoder(
 
 			// A Messages request gets NewEncoderPrimingBody's Messages body at
 			// the chat path; see its doc for why that holds.
-			encoderRequest := reqcommon.NewEncoderPrimingBody(originalRequest, mmItem, apiType)
+			var encoderRequest map[string]any
+			if apiType == reqcommon.APITypeVLLMGenerate {
+				encoderRequest = generateEncoderBody(originalRequest, mmItem)
+			} else {
+				encoderRequest = reqcommon.NewEncoderPrimingBody(originalRequest, mmItem, apiType)
+			}
 			if prepare != nil {
 				prepare(idx, encoderRequest)
 			}
