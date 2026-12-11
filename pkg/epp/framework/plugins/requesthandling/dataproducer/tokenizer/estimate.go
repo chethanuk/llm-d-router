@@ -176,6 +176,24 @@ func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 }
 
 func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
+	tp, err := b.estimate(ctx, body)
+	if err != nil || !hasTruncatePromptTokens(body) {
+		return tp, err
+	}
+	// vLLM truncates the prompt when truncate_prompt_tokens is set, and only a
+	// render yields the tokens it keeps, so drop the estimated tokens. The
+	// multimodal features are kept so consumers still see the media items.
+	var features []fwkrequest.MultiModalFeature
+	for _, prompt := range tp.Prompts {
+		features = append(features, prompt.MultiModalFeatures...)
+	}
+	if len(features) == 0 {
+		return nil, errUnsupportedBody
+	}
+	return promptTokens(nil, features), nil
+}
+
+func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
 	// /v1/completions, and /v1/embeddings.
