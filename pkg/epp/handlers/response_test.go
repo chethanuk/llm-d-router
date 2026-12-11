@@ -1425,9 +1425,13 @@ func TestUsageFrameFilter(t *testing.T) {
 
 	crlf := strings.ReplaceAll(usageStream, "\n", "\r\n")
 	crlfWant := strings.ReplaceAll(usageStreamWant, "\n", "\r\n")
+	// SSE allows "data:" with no space after the colon.
+	spaceless := strings.ReplaceAll(usageStream, "data: ", "data:")
+	spacelessWant := strings.ReplaceAll(usageStreamWant, "data: ", "data:")
 	for _, tc := range []struct{ name, stream, want string }{
 		{"LF", usageStream, usageStreamWant},
 		{"CRLF", crlf, crlfWant},
+		{"no space after data:", spaceless, spacelessWant},
 	} {
 		t.Run(tc.name+" split at every offset", func(t *testing.T) {
 			for i := 0; i <= len(tc.stream); i++ {
