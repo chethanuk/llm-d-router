@@ -19,6 +19,7 @@ package request
 import (
 	"encoding/json"
 	"maps"
+	"strings"
 )
 
 // InjectIncludeUsage asks a streamed chat or completions request for the
@@ -41,7 +42,9 @@ func InjectIncludeUsage(body map[string]any, stream bool, apiType APIType) (inje
 	if present && !ok {
 		return false, true
 	}
-	if include, ok := options[FieldIncludeUsage].(bool); ok && include {
+	// Workers read stream_options with lax bool parsing, so "true" or 1 already
+	// asks for the usage frame; only an absent or false-decoding value is ours.
+	if !flagOff(options[FieldIncludeUsage]) {
 		return false, false
 	}
 	// vLLM reports usage on every chunk when include_usage and
@@ -49,7 +52,7 @@ func InjectIncludeUsage(body map[string]any, stream bool, apiType APIType) (inje
 	// gets no usage; adding include_usage would put a usage block in each of
 	// its content chunks, which cannot be dropped, so nothing is injected
 	// rather than reshaping the stream.
-	if continuous, ok := options[FieldContinuousUsageStats].(bool); ok && continuous {
+	if !flagOff(options[FieldContinuousUsageStats]) {
 		return false, false
 	}
 	// A copy, since the client's stream_options object can be shared with
@@ -61,6 +64,26 @@ func InjectIncludeUsage(body map[string]any, stream bool, apiType APIType) (inje
 	merged[FieldIncludeUsage] = true
 	body[FieldStreamOptions] = merged
 	return true, false
+}
+
+// flagOff reports whether v is absent or decodes to false under the workers'
+// lax (pydantic) bool parsing. Values a worker would reject are not off, so they
+// reach the worker unchanged.
+func flagOff(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !t
+	case float64:
+		return t == 0
+	case string:
+		switch strings.ToLower(t) {
+		case "0", "off", "f", "false", "n", "no":
+			return true
+		}
+	}
+	return false
 }
 
 // streamOptions returns the request's stream_options object. present says
