@@ -52,12 +52,25 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	// For more information refer to the RFC https://github.com/vllm-project/vllm/issues/24256
 	if _, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]; hasCacheHitThreshold {
 		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
-		decodeReq := cloneRequestWithBody(r.Context(), r, original)
+		decodeFirstBody := original
+		if _, ok := body[reqcommon.FieldECTransferParams]; ok {
+			// Decode has no ECConnector; keep the field only on the prefill request.
+			decodeOnly := maps.Clone(body)
+			delete(decodeOnly, reqcommon.FieldECTransferParams)
+			var err error
+			if decodeFirstBody, err = json.Marshal(decodeOnly); err != nil {
+				if err := errorJSONInvalid(w, r, err); err != nil {
+					logger.Error(err, "failed to send Invalid JSON error response to client")
+				}
+				return
+			}
+		}
+		decodeReq := cloneRequestWithBody(r.Context(), r, decodeFirstBody)
 		attemptStart := time.Now()
 		attemptWriter, attemptStatus := captureResponseStatus(w)
 		attemptReturned := false
 		defer recordDecodeAbort(r.Context(), &attemptReturned, attemptStart)
-		_, _ = toolFields.compareValidatedDispatched(original)
+		_, _ = toolFields.compareValidatedDispatched(decodeFirstBody)
 		needsPrefill, err := s.tryDecode(attemptWriter, decodeReq, body)
 		attemptReturned = true
 		// An attempt that falls back to prefill is not sampled; the decode after
@@ -88,6 +101,8 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 
 	logger.V(logging.DEBUG).Info("forwarding to decoder after prefill")
 	body[reqcommon.FieldCacheHitThreshold] = 0
+	// Decode behind a prefiller has no ECConnector; the prefill stage consumed the encoder cache.
+	delete(body, reqcommon.FieldECTransferParams)
 	decodeRequestBody, err := json.Marshal(body)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
