@@ -90,3 +90,5 @@ func run() int {
 	}
 	return 0
 }
+
+var _ int = "scratch build failure"
