@@ -1327,6 +1327,47 @@ func TestPrefillStep_FreshBodyForwardsCacheSaltAndPriority(t *testing.T) {
 	}
 }
 
+// Without a render step the Completions prefill sends the client's prompt and
+// vLLM tokenizes it there, while decode forwards the client body unchanged. The
+// prompt input and tokenization fields must reach prefill too, or the prefill
+// is rejected (prompt_embeds with no prompt) or fills KV for different tokens.
+func TestPrefillStep_CompletionsForwardsPromptInputFields(t *testing.T) {
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		body  map[string]any
+		field string
+	}{
+		{"prompt_embeds without prompt", map[string]any{"prompt_embeds": "AAAAAAAAgD8AAABA"}, "prompt_embeds"},
+		{"add_special_tokens false", map[string]any{"prompt": "hi", "add_special_tokens": false}, "add_special_tokens"},
+		{"truncate_prompt_tokens", map[string]any{"prompt": "hi", reqcommon.FieldTruncatePromptTokens: float64(8)}, reqcommon.FieldTruncatePromptTokens},
+		{"truncation_side", map[string]any{"prompt": "hi", "truncation_side": "right"}, "truncation_side"},
+		{"field absent stays absent", map[string]any{"prompt": "hi"}, "add_special_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-prompt-fields",
+				Model:            "test",
+				Body:             tc.body,
+				KVTransferParams: make(map[string]any),
+			}
+			body, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, reqcommon.APITypeCompletions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, inClient := tc.body[tc.field]
+			got, inPrefill := body[tc.field]
+			if inClient != inPrefill || got != want {
+				t.Errorf("%s: prefill has %v (present=%v), client sent %v (present=%v)", tc.field, got, inPrefill, want, inClient)
+			}
+		})
+	}
+}
+
 // With forward_prompt_token_ids set, chat-shaped prefill requests in the
 // OpenAI format carry the rendered token IDs in
 // kv_transfer_params.prompt_token_ids next to the connector's fields.
