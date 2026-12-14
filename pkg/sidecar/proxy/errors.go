@@ -69,8 +69,10 @@ func errorInternalServerError(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // sendError writes msg in the error envelope of the API r was sent to. A path
-// that is not an inference route, which only the decoder catch-all serves, and
-// a request or URL net/http never produces both get the OpenAI envelope. gRPC
+// that is not an inference route, which only the decoder catch-all serves, gets
+// the envelope DetectAPIType picks for it: Anthropic when the path contains
+// /v1/messages, as /v1/messages/count_tokens does, and OpenAI otherwise. A
+// request or URL net/http never produces gets the OpenAI envelope. gRPC
 // requests receive a trailers-only gRPC status response.
 func sendError(w http.ResponseWriter, r *http.Request, status int, msg string) error {
 	if isGRPCRequest(r) {
