@@ -25,7 +25,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
@@ -215,10 +219,18 @@ func (w *prefillWatch) reset(endpoint string) int {
 // following vLLM's precedence: body session_id, then the session header,
 // then vllm_xargs.session_id. With none present it sets the header to the
 // request id and reports own. ok is false when the request carries no headers
-// to stamp.
+// to stamp. vllm.Inference Generate and GenerateStream read only
+// GenerateRequest.session_id, so without one there is no stamp and ok is
+// false. vLLM's HTTP generate API reads only the header.
 func sessionStamp(request *fwksched.InferenceRequest) (stamp string, own, ok bool) {
+	path := fwkrequest.GetRequestPath(request.Headers)
+	if fwkrequest.MatchPathSuffix(path, vllmpb.Inference_Generate_FullMethodName) ||
+		fwkrequest.MatchPathSuffix(path, vllmpb.Inference_GenerateStream_FullMethodName) {
+		id := generateSessionID(request.Body)
+		return id, false, id != ""
+	}
 	var payload fwkrequest.PayloadMap
-	if request.Body != nil {
+	if request.Body != nil && !fwkrequest.MatchPathSuffix(path, reqcommon.PathVLLMGenerate) {
 		payload, _ = request.Body.Payload.(fwkrequest.PayloadMap)
 	}
 	if s, found := payload[sessionIDField].(string); found && s != "" {
@@ -239,6 +251,27 @@ func sessionStamp(request *fwksched.InferenceRequest) (stamp string, own, ok boo
 	}
 	request.Headers[sessionIDHeader] = request.RequestID
 	return request.RequestID, true, true
+}
+
+// generateSessionID reads session_id from a framed vllm.Inference
+// GenerateRequest body.
+func generateSessionID(body *fwkrequest.InferenceRequestBody) string {
+	if body == nil {
+		return ""
+	}
+	raw, ok := body.Payload.(fwkrequest.PayloadBytes)
+	if !ok {
+		return ""
+	}
+	msg, err := grpcframe.ParsePayload(raw)
+	if err != nil {
+		return ""
+	}
+	req, err := vllmwire.ScanGenerateRequest(msg)
+	if err != nil {
+		return ""
+	}
+	return req.SessionID()
 }
 
 // eventEndpoint is the endpoint identity under which the KV events source
