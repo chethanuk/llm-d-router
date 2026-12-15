@@ -499,6 +499,24 @@ records, but the `precise-prefix-cache-producer` creates a pool and does not
 call `Pool.Shutdown` on `ctx.Done()`, so following the example loses the
 buffered tail on EPP exit unless the producer is wired to shut the pool down.
 
+To replay a recording offline, save the `precise-prefix-cache-producer`
+parameters as JSON and run:
+
+```shell
+go run ./tools/kvevents-replay --config parameters.json events.rec
+```
+
+The command builds the index and the event pool from the parameters, ignores
+`eventRecordingPath`, replays the whole recording, and prints the non-zero
+`llm_d_epp_kv_cache_*` counters and the wall time. Index admissions and
+evictions are counted only when
+`indexerConfig.kvBlockIndexConfig.enableMetrics` is true. Parameters that set
+`kvEventsSourceRef` are rejected, because the engine type then lives in the
+`kv-events-source` config. `Pool.ReplayFile` reads ahead of the workers
+without a bound, so a large recording can hold most of its events in memory. An index
+config that names a Redis or Valkey backend writes the replayed blocks to
+that backend, so point it at a scratch instance.
+
 **Constraints:**
 
 - `address` must be a literal IPv4 address (IPv6 is not supported).
