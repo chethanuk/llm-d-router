@@ -239,7 +239,7 @@ func TestRegisterIdempotent(t *testing.T) {
 // breaking every scrape config/dashboard built on the doc comments' promises.
 func TestMetricNames(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(requestsTotal, disaggRequestsTotal, encodeDuration, prefillDuration, decodeDuration, errorsTotal, toolCallingFieldStatusTotal)
+	reg.MustRegister(requestsTotal, disaggRequestsTotal, encodeDuration, prefillDuration, decodeDuration, errorsTotal, kvTransferParamsMissingTotal, toolCallingFieldStatusTotal)
 	// Gather omits a CounterVec with no children, so create one in each.
 	requestsTotal.WithLabelValues("x")
 	disaggRequestsTotal.WithLabelValues("x")
@@ -262,6 +262,7 @@ func TestMetricNames(t *testing.T) {
 		"llm_d_disagg_sidecar_prefill_duration_seconds",
 		"llm_d_disagg_sidecar_decode_duration_seconds",
 		"llm_d_disagg_sidecar_request_errors_total",
+		"llm_d_disagg_sidecar_kv_transfer_params_missing_total",
 		"llm_d_disagg_sidecar_tool_calling_field_status_total",
 	}, names)
 }

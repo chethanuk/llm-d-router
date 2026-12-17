@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
 
 // MoRI-IO WRITE-mode kv_transfer_params fields, populated by the sidecar
@@ -452,6 +453,12 @@ retryLoop:
 	pKVTransferParams, pCachedTokens, pCreatedCacheTokens, ok := leg.extractPrefill(w, r, uuidStr, pw, prefillErr, prefillSpan)
 	if !ok {
 		return
+	}
+	// Both legs land here. Without a handoff decode recomputes the prompt,
+	// which no stage error shows. Check before the MoRI-IO decode preparation
+	// below adds fields to the map in place.
+	if kv, _ := pKVTransferParams.(map[string]any); len(kv) == 0 {
+		metrics.RecordKVTransferParamsMissing()
 	}
 
 	dCtx, decodeSpan := tracer.Start(ctx, "decode",

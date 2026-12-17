@@ -2423,3 +2423,40 @@ func TestVLLMGRPCEncodedPathRedirectOverH2C(t *testing.T) {
 	}
 	assert.Empty(t, decodeSrv.Calls())
 }
+
+// The gRPC leg counts a prefill FinishInfo without kv_transfer_params the same
+// way the HTTP leg does.
+func TestVLLMGRPCNIXLSerialCountsMissingKVTransferParams(t *testing.T) {
+	tests := []struct {
+		name        string
+		kvParams    map[string]any
+		wantMissing float64
+	}{
+		{name: "handoff is not counted", kvParams: map[string]any{"remote_block_ids": []any{1}}},
+		{name: "absent is counted", kvParams: nil, wantMissing: 1},
+		{name: "empty is counted", kvParams: map[string]any{}, wantMissing: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefillSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+					return []*vllmpb.GenerateResponse{makePrefillFinishResponse(t, tt.kvParams, nil, 0)}, nil
+				},
+			})
+			decodeSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+			decodeURL, err := url.Parse(decodeSrv.URL())
+			require.NoError(t, err)
+			addr := startCustomSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorNIXLV2}, nil)
+
+			beforeMissing := kvParamsMissing(t)
+			ctx := metadata.AppendToOutgoingContext(t.Context(), routing.PrefillEndpointHeader, prefillSrv.Addr())
+			_, err = newVLLMGRPCClient(t, addr).Generate(ctx, &vllmpb.GenerateRequest{
+				Model:  "m",
+				Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+			})
+			require.NoError(t, err)
+			require.Len(t, decodeSrv.Calls(), 1)
+			assert.Equal(t, tt.wantMissing, kvParamsMissing(t)-beforeMissing)
+		})
+	}
+}

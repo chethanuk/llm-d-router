@@ -1619,6 +1619,60 @@ func TestHandleNIXLV2SerialMetrics(t *testing.T) {
 	}
 }
 
+// A serial NIXL prefill that returns no kv_transfer_params still goes to
+// decode, which then recomputes the prompt. It is not a stage error, so it is
+// counted on its own, before decode runs.
+func TestHandleNIXLV2SerialCountsMissingKVTransferParams(t *testing.T) {
+	tests := []struct {
+		name          string
+		prefillStatus int
+		prefillBody   string
+		decodeStatus  int
+		wantMissing   float64
+		wantDelta     stageMetrics
+	}{
+		{name: "handoff is not counted", prefillStatus: 200, prefillBody: `{"kv_transfer_params":{"remote_block_ids":[1]}}`,
+			decodeStatus: 200, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1}},
+		{name: "absent field is counted", prefillStatus: 200, prefillBody: `{"usage":{"prompt_tokens":6}}`,
+			decodeStatus: 200, wantMissing: 1, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1}},
+		{name: "null is counted", prefillStatus: 200, prefillBody: `{"kv_transfer_params":null}`,
+			decodeStatus: 200, wantMissing: 1, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1}},
+		{name: "empty object is counted", prefillStatus: 200, prefillBody: `{"kv_transfer_params":{}}`,
+			decodeStatus: 200, wantMissing: 1, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1}},
+		{name: "non-object is counted", prefillStatus: 200, prefillBody: `{"kv_transfer_params":[1]}`,
+			decodeStatus: 200, wantMissing: 1, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1}},
+		{name: "counted before a decode failure", prefillStatus: 200, prefillBody: `{"kv_transfer_params":{}}`,
+			decodeStatus: 500, wantMissing: 1, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}},
+		{name: "failed prefill is not counted", prefillStatus: 500, prefillBody: `{"kv_transfer_params":{}}`,
+			wantDelta: stageMetrics{prefillCount: 1, prefillErrors: 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := httptest.NewServer(statusHandler(tt.prefillStatus, tt.prefillBody))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: prefillURL})
+			s.logger = log.Log
+			decodes := 0
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				decodes++
+				statusHandler(tt.decodeStatus, `{"choices":[]}`).ServeHTTP(w, r)
+			})
+
+			before, beforeMissing := snapshotStageMetrics(t), kvParamsMissing(t)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, chatRequest(t, textChatBody()), prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, max(tt.prefillStatus, tt.decodeStatus), rw.Code)
+			assert.Equal(t, int(tt.wantDelta.decodeCount), decodes)
+			assert.Equal(t, tt.wantMissing, kvParamsMissing(t)-beforeMissing)
+			assert.Equal(t, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+		})
+	}
+}
+
 func TestHandleNIXLV2SerialUnusablePrefillResponse(t *testing.T) {
 	const secret = "private_prefill_body_fixture"
 	tests := []struct {

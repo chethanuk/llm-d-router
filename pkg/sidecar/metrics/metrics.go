@@ -94,6 +94,14 @@ var (
 		[]string{"stage"},
 	)
 
+	kvTransferParamsMissingTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Subsystem: subsystem,
+			Name:      "kv_transfer_params_missing_total",
+			Help:      metricsutil.HelpMsgWithStability("Serial NIXL v2 prefill responses accepted with kv_transfer_params absent, null, empty or not an object, counted before decode is sent. Decode is then attempted without a KV handoff and may compute the prompt locally.", compbasemetrics.ALPHA),
+		},
+	)
+
 	buildInfo = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: subsystem,
@@ -133,6 +141,7 @@ func Register() {
 			prefillDuration,
 			decodeDuration,
 			errorsTotal,
+			kvTransferParamsMissingTotal,
 			toolCallingFieldStatusTotal,
 		)
 		RecordBuildInfo(version.CommitSHA, version.BuildRef)
@@ -178,6 +187,13 @@ func RecordDecodeDuration(ctx context.Context, d time.Duration) {
 // RecordError counts a stage error (StageEncode, StagePrefill, or StageDecode).
 func RecordError(stage string) {
 	errorsTotal.WithLabelValues(stage).Inc()
+}
+
+// RecordKVTransferParamsMissing counts a serial NIXL v2 prefill response
+// accepted with kv_transfer_params absent, null, empty or not an object. It is
+// recorded before decode is sent; decode is then attempted without a KV handoff.
+func RecordKVTransferParamsMissing() {
+	kvTransferParamsMissingTotal.Inc()
 }
 
 const toolCallingComponent = "routing_sidecar"

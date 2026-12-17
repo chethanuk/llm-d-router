@@ -32,6 +32,7 @@ const (
 	metricEncodeDuration  = "llm_d_disagg_sidecar_encode_duration_seconds"
 	metricPrefillDuration = "llm_d_disagg_sidecar_prefill_duration_seconds"
 	metricDecodeDuration  = "llm_d_disagg_sidecar_decode_duration_seconds"
+	metricKVParamsMissing = "llm_d_disagg_sidecar_kv_transfer_params_missing_total"
 )
 
 // gatherFamily returns the named metric family from the controller-runtime
@@ -85,4 +86,13 @@ func stageErrors(t *testing.T, stage string) float64 {
 func disaggCount(t *testing.T, disaggType string) float64 {
 	t.Helper()
 	return counterValue(t, metricDisaggRequests, "disagg_type", disaggType)
+}
+
+// kvParamsMissing reads the decode-recompute fallback counter. It fails when
+// the counter is not registered, so a missing counter cannot pass as zero.
+func kvParamsMissing(t *testing.T) float64 {
+	t.Helper()
+	mf := gatherFamily(t, metricKVParamsMissing)
+	require.NotNil(t, mf, "%s is not registered", metricKVParamsMissing)
+	return mf.GetMetric()[0].GetCounter().GetValue()
 }
