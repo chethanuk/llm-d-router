@@ -211,3 +211,55 @@ func TestApplySchedulingDefaultsForReloadReusesInjectedPicker(t *testing.T) {
 	require.Equal(t, []configapiv1.SchedulingPlugin{{PluginRef: picker}}, candidate.SchedulingProfiles[0].Plugins)
 	require.Empty(t, candidate.Plugins)
 }
+
+func TestSchedulingProfileScorerWeight(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	// Two scorers: the first keeps weight 0, the second takes the case weight,
+	// so the guard must check every reference and keep an explicit zero.
+	twoScorers := strings.Replace(successSchedulerConfigText, "- name: maxScorePicker\n",
+		"- name: testScorer2\n  type: test-scorer\n  parameters:\n    blockSize: 32\n- name: maxScorePicker\n", 1)
+	twoScorers = strings.Replace(twoScorers, "    weight: 50\n",
+		"    weight: 0\n  - pluginRef: testScorer2\n    weight: WEIGHT\n", 1)
+	startupSource, startupProfiles, handle := reloadStartup(t, strings.Replace(twoScorers, "WEIGHT", "0.5", 1))
+
+	tests := []struct {
+		name   string
+		weight string
+		want   string // effective scorers on success, error suffix on failure
+	}{
+		{name: "positive_integer", weight: "50", want: "Scorers: [testScorer/test-scorer: 0.000000, testScorer2/test-scorer: 50.000000]"},
+		{name: "positive_fraction", weight: "0.5", want: "Scorers: [testScorer/test-scorer: 0.000000, testScorer2/test-scorer: 0.500000]"},
+		{name: "zero", weight: "0", want: "Scorers: [testScorer/test-scorer: 0.000000, testScorer2/test-scorer: 0.000000]"},
+		{name: "negative_integer", weight: "-1", want: "schedulingProfiles[default]: scorer 'testScorer2' weight must be >= 0, got -1"},
+		{name: "negative_fraction", weight: "-0.25", want: "schedulingProfiles[default]: scorer 'testScorer2' weight must be >= 0, got -0.25"},
+	}
+	for _, tc := range tests {
+		text := strings.Replace(twoScorers, "WEIGHT", tc.weight, 1)
+		rejected := strings.HasPrefix(tc.weight, "-")
+		t.Run("startup_"+tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			raw, _, err := LoadRawConfig([]byte(text), logger)
+			require.NoError(t, err)
+			cfg, err := InstantiateAndConfigure(raw, testutils.NewTestHandle(t.Context()), logger)
+			if rejected {
+				require.Error(t, err)
+				require.True(t, strings.HasSuffix(err.Error(), tc.want), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, cfg.SchedulerConfig.String(), tc.want)
+		})
+		t.Run("reload_"+tc.name, func(t *testing.T) {
+			_, schedulerConfig, err := BuildSchedulerForReload([]byte(text), startupSource, startupProfiles, handle)
+			if rejected {
+				require.Error(t, err)
+				require.True(t, strings.HasSuffix(err.Error(), tc.want), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, schedulerConfig.String(), tc.want)
+		})
+	}
+}

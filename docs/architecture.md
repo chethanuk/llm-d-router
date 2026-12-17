@@ -399,7 +399,7 @@ Scheduling:
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
 - A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
   `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
-- A scorer's `weight` defaults to `1.0` when omitted.
+- A scorer's `weight` defaults to `1.0` when omitted and must be `>= 0`.
 
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
