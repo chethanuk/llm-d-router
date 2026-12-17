@@ -1537,7 +1537,7 @@ func TestDropRequestedUsageFrame(t *testing.T) {
 func TestCompleteSSELines(t *testing.T) {
 	t.Parallel()
 
-	oversized := strings.Repeat("x", maxSSELineBytes)
+	oversized := strings.Repeat("x", reqcommon.MaxSSELineBytes)
 	tests := []struct {
 		name   string
 		chunks []string
@@ -2763,19 +2763,19 @@ func TestUsageFinalEventWins(t *testing.T) {
 	assert.Equal(t, 8, reqCtx.Usage.TotalTokens)
 }
 
-// TestCapAppliesToWholeLine asserts maxSSELineBytes bounds every line,
+// TestCapAppliesToWholeLine asserts reqcommon.MaxSSELineBytes bounds every line,
 // not only the one carried across chunks.
 func TestCapAppliesToWholeLine(t *testing.T) {
 	t.Run("oversized line complete in one chunk", func(t *testing.T) {
 		reqCtx := &RequestContext{}
 		got := completeSSELines(context.Background(), reqCtx,
-			[]byte(strings.Repeat("x", maxSSELineBytes+1)+"\n"), false)
+			[]byte(strings.Repeat("x", reqcommon.MaxSSELineBytes+1)+"\n"), false)
 		assert.Empty(t, got, "a line over the cap must be dropped")
 	})
 
 	t.Run("oversized line closed by a later chunk", func(t *testing.T) {
 		reqCtx := &RequestContext{}
-		completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("x", maxSSELineBytes-10)), false)
+		completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("x", reqcommon.MaxSSELineBytes-10)), false)
 		got := completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("y", 100)+"\n"), false)
 		assert.Empty(t, got, "a line over the cap must be dropped")
 	})

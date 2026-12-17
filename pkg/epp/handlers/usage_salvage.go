@@ -34,7 +34,7 @@ import (
 const maxSalvageObjectBytes = 64 << 10
 
 // salvageDroppedSSELine feeds the bytes of an SSE line dropped for exceeding
-// maxSSELineBytes. A dropped line can carry the request's only usage event.
+// reqcommon.MaxSSELineBytes. A dropped line can carry the request's only usage event.
 // lineDone marks the end of the dropped line, flushing the collected usage.
 // The scan starts at the head of the dropped line, so string parsing stays in
 // phase and usage keys echoed inside a string value never match.
@@ -67,7 +67,7 @@ func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped 
 			reqCtx.sampleCompletionTokens = map[int]int{}
 		}
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("salvaged usage from a dropped oversized SSE line",
-			"limit", maxSSELineBytes)
+			"limit", reqcommon.MaxSSELineBytes)
 	}
 }
 

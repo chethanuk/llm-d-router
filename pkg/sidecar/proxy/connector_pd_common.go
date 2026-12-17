@@ -284,7 +284,7 @@ func (s *Server) runConcurrentPD(
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
 		// trailers-only response or in the trailers the writer buffers.
-		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+		decodeError := decodeStatus.statusCode >= http.StatusBadRequest || decodeStatus.streamFailed() ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
 		if decodeError && deferred.commit(w) {
 			cancelPrefill()

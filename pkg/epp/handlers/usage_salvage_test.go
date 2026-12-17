@@ -35,12 +35,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
-// A chat-completions usage line over maxSSELineBytes must still record its usage
+// A chat-completions usage line over reqcommon.MaxSSELineBytes must still record its usage
 // instead of silently zeroing the request metrics.
 func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 	t.Parallel()
 
-	pad := strings.Repeat("x", maxSSELineBytes+1024)
+	pad := strings.Repeat("x", reqcommon.MaxSSELineBytes+1024)
 	stream := `data: {"id":"c","choices":[{"delta":{"content":"` + pad + `"}}],"usage":{"prompt_tokens":2901,"completion_tokens":42,"total_tokens":2943}}` + "\n" +
 		"data: [DONE]"
 
@@ -68,7 +68,7 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 	t.Parallel()
 
 	event := "event: response.completed\n" +
-		`data: {"type":"response.completed","response":{"id":"r","instructions":"` + strings.Repeat("x", maxSSELineBytes*2) +
+		`data: {"type":"response.completed","response":{"id":"r","instructions":"` + strings.Repeat("x", reqcommon.MaxSSELineBytes*2) +
 		`","usage":{"input_tokens":38617,"output_tokens":80,"total_tokens":38697,"input_tokens_details":{"cached_tokens":775}}}}` + "\n\n" +
 		"data: [DONE]"
 
@@ -104,7 +104,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
 		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 	}
-	pad := strings.Repeat("x", maxSSELineBytes)
+	pad := strings.Repeat("x", reqcommon.MaxSSELineBytes)
 	chunks := []string{
 		`data: {"text":"` + pad + `\"meta_info\":{\"prompt_tokens\":999,\"finish_reason\":{}}","meta_`,
 		`info":{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"finish_reason":{"type":"stop"}},`,
@@ -123,13 +123,13 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	}, reqCtx.Usage)
 }
 
-// A parallel-sampling final event over maxSSELineBytes loses its sample index
+// A parallel-sampling final event over reqcommon.MaxSSELineBytes loses its sample index
 // when salvaged, but its completion tokens must still add to the other samples
 // whichever order the samples finish in.
 func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 	t.Parallel()
 
-	pad := strings.Repeat("x", maxSSELineBytes)
+	pad := strings.Repeat("x", reqcommon.MaxSSELineBytes)
 	small := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
 	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"length"}}}` + "\n\n"
 	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
@@ -176,7 +176,7 @@ func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
 		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 	}
-	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) +
+	line := `data: {"text":"` + strings.Repeat("x", reqcommon.MaxSSELineBytes) +
 		`","meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}}}`
 	server.HandleResponseBody(t.Context(), reqCtx, []byte(line), true)
 
@@ -401,8 +401,8 @@ func TestOverflowChunkKeepsFollowingEventOutOfSalvage(t *testing.T) {
 	t.Parallel()
 
 	prefix := `{"pad":"`
-	first := prefix + strings.Repeat("x", maxSSELineBytes-len(prefix))
-	require.Len(t, first, maxSSELineBytes)
+	first := prefix + strings.Repeat("x", reqcommon.MaxSSELineBytes-len(prefix))
+	require.Len(t, first, reqcommon.MaxSSELineBytes)
 	require.NotContains(t, first, "\n")
 
 	second := strings.Repeat("y", 8) + `","usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}` + "\n" +
@@ -427,7 +427,7 @@ func TestOverflowChunkKeepsFollowingEventOutOfSalvage(t *testing.T) {
 func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 	t.Parallel()
 
-	stream := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
+	stream := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", reqcommon.MaxSSELineBytes) +
 		`"}}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`
 
 	server := &StreamingServer{
@@ -456,7 +456,7 @@ func TestOversizedTailAndDataLineSalvagedSeparately(t *testing.T) {
 	t.Parallel()
 
 	dataLine := `data: {"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}` + "\n"
-	pad := strings.Repeat("x", maxSSELineBytes)
+	pad := strings.Repeat("x", reqcommon.MaxSSELineBytes)
 	first := pad + dataLine + `data: {"usage":{"prompt_tokens":200,"completion_tokens":70,"total_tokens":270}}` + pad
 
 	reqCtx := &RequestContext{}
@@ -482,7 +482,7 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 	t.Parallel()
 
 	small := `data: {"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n"
-	big := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
+	big := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", reqcommon.MaxSSELineBytes) +
 		`"}}],"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998}}` + "\n"
 
 	server := &StreamingServer{

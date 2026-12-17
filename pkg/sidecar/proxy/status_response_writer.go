@@ -29,6 +29,7 @@ import (
 	"github.com/felixge/httpsnoop"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
@@ -97,6 +98,15 @@ type responseStatus struct {
 	statusCode   int
 	bytesWritten int64
 	writeFailed  bool
+	// streamErrored records that an event-stream body carried an error event
+	// after the status was committed, the way vLLM and SGLang report a
+	// failure once a streamed response has started.
+	streamErrored bool
+	// sseCarry holds the partial last line of an event-stream body, so an
+	// error event split across writes is still seen whole. sseSkip drops a
+	// line longer than sseLineCarryLimit up to its newline.
+	sseCarry []byte
+	sseSkip  bool
 }
 
 // captureResponseStatus wraps w so writes pass straight through while being
@@ -105,7 +115,8 @@ type responseStatus struct {
 // wrappers stacked on top of it keep their own hooks for those interfaces.
 func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *responseStatus) {
 	s := &responseStatus{header: w.Header()}
-	writer := httpsnoop.Wrap(w, httpsnoop.Hooks{
+	var writer http.ResponseWriter
+	writer = httpsnoop.Wrap(w, httpsnoop.Hooks{
 		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
 			return func(statusCode int) {
 				// 1xx responses are informational; the final status follows them.
@@ -125,11 +136,21 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 				if err != nil {
 					s.writeFailed = true
 				}
+				s.observeEventStream(b[:n])
 				return n, err
 			}
 		},
 		ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 			return func(src io.Reader) (int64, error) {
+				if reqcommon.IsEventStream(s.header.Get("Content-Type")) {
+					s.implicitOK()
+					// Copy through Write so the delivered bytes are observed.
+					n, err := io.Copy(writerFunc(writer.Write), src)
+					if err != nil {
+						s.writeFailed = true
+					}
+					return n, err
+				}
 				s.implicitOK()
 				n, err := next(src)
 				s.bytesWritten += n
@@ -141,6 +162,59 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 		},
 	})
 	return writer, s
+}
+
+// writerFunc adapts a Write method to io.Writer without exposing ReadFrom.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+// observeEventStream scans the delivered bytes of an event-stream body for an
+// error event, one whole line at a time, with the classifier the EPP uses.
+func (s *responseStatus) observeEventStream(b []byte) {
+	if s.streamErrored || len(b) == 0 || !reqcommon.IsEventStream(s.header.Get("Content-Type")) {
+		return
+	}
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			if !s.sseSkip {
+				s.sseCarry = append(s.sseCarry, b...)
+				if len(s.sseCarry) > reqcommon.MaxSSELineBytes {
+					s.sseCarry, s.sseSkip = nil, true
+				}
+			}
+			return
+		}
+		line := b[:i+1]
+		b = b[i+1:]
+		if s.sseSkip {
+			s.sseSkip = false
+			continue
+		}
+		// Like the EPP, drop a line over the cap however the writes split it.
+		if len(s.sseCarry)+i > reqcommon.MaxSSELineBytes {
+			s.sseCarry = nil
+			continue
+		}
+		if len(s.sseCarry) > 0 {
+			line = append(s.sseCarry, line...)
+			s.sseCarry = nil
+		}
+		if reqcommon.SSEChunkErrorStatus(line) != 0 {
+			s.streamErrored, s.sseCarry = true, nil
+			return
+		}
+	}
+}
+
+// streamFailed reports whether an event-stream body carried an error event,
+// including one on a last line the server did not terminate.
+func (s *responseStatus) streamFailed() bool {
+	if !s.streamErrored && len(s.sseCarry) > 0 && reqcommon.SSEChunkErrorStatus(s.sseCarry) != 0 {
+		s.streamErrored, s.sseCarry = true, nil
+	}
+	return s.streamErrored
 }
 
 func (s *responseStatus) implicitOK() {
@@ -192,12 +266,12 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 	})
 }
 
-// failed reports whether the response carried an error status or could not be
-// delivered to the client. A response that wrote no status at all also counts
-// as failed: the stage produced nothing, and net/http would send the client an
-// empty 200.
+// failed reports whether the response carried an error status, could not be
+// delivered to the client, or streamed an error event after a 200. A response
+// that wrote no status at all also counts as failed: the stage produced
+// nothing, and net/http would send the client an empty 200.
 func (s *responseStatus) failed() bool {
-	return s.statusCode == 0 || isHTTPError(s.statusCode) || s.writeFailed || grpcframe.HasErrorStatus(s.header)
+	return s.statusCode == 0 || isHTTPError(s.statusCode) || s.writeFailed || grpcframe.HasErrorStatus(s.header) || s.streamFailed()
 }
 
 // upstreamFailed reports whether the response is evidence that the server behind
