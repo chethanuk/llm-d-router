@@ -19,6 +19,8 @@ package kvblock_test
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,6 +108,395 @@ func TestRedisClear_ConnectionFailureReturnsError(t *testing.T) {
 	require.ErrorContains(t, index.Clear(t.Context(), "target"), "clear scan failed")
 }
 
+// Once the cleared pod was the only holder of a block, no engine-key Evict will
+// ever arrive for it, so Clear has to drop the block's engine mapping itself.
+func TestRedisClear_PrunesEngineMappingsOfEmptiedRequestKeys(t *testing.T) {
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	type add struct {
+		engineKeys, requestKeys []BlockHash
+		pods                    []PodEntry
+	}
+	tests := []struct {
+		name string
+		adds []add
+		// orphans are engine mappings whose request keys no pod holds.
+		orphans  map[string]string
+		wantGone []BlockHash
+		wantKept map[BlockHash]BlockHash
+	}{
+		{
+			name:     "only_holder_mapping_removed",
+			adds:     []add{{[]BlockHash{1001, 1002}, []BlockHash{2001, 2002}, []PodEntry{target}}},
+			wantGone: []BlockHash{1001, 1002},
+		},
+		{
+			// many:1, so engine:1001 also holds the EmptyBlockHash mark.
+			name:     "mapping_ending_inside_canonical_block_removed",
+			adds:     []add{{[]BlockHash{1001, 1002}, []BlockHash{2001}, []PodEntry{target}}},
+			wantGone: []BlockHash{1001, 1002},
+		},
+		{
+			name:     "block_held_by_another_pod_kept",
+			adds:     []add{{[]BlockHash{1001}, []BlockHash{2001}, []PodEntry{target, keeper}}},
+			wantKept: map[BlockHash]BlockHash{1001: 2001},
+		},
+		{
+			name: "engine_key_with_one_request_key_still_held_kept",
+			adds: []add{
+				{[]BlockHash{1001}, []BlockHash{2001, 2002}, []PodEntry{target}},
+				{nil, []BlockHash{2001}, []PodEntry{keeper}},
+			},
+			wantKept: map[BlockHash]BlockHash{1001: 2002},
+		},
+		{
+			name:     "mapping_already_empty_before_clear_pruned",
+			adds:     []add{{[]BlockHash{1002}, []BlockHash{2002}, []PodEntry{keeper}}},
+			orphans:  map[string]string{"engine:1001": "2001"},
+			wantGone: []BlockHash{1001},
+			wantKept: map[BlockHash]BlockHash{1002: 2002},
+		},
+		{
+			name:     "pod_holding_nothing_keeps_live_mappings",
+			adds:     []add{{[]BlockHash{1001}, []BlockHash{2001}, []PodEntry{keeper}}},
+			wantKept: map[BlockHash]BlockHash{1001: 2001},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			ctx := t.Context()
+			for _, a := range tt.adds {
+				require.NoError(t, index.Add(ctx, a.engineKeys, a.requestKeys, a.pods))
+			}
+			for engineKey, requestKey := range tt.orphans {
+				_, err := server.ZAdd(engineKey, 0, requestKey)
+				require.NoError(t, err)
+			}
+
+			// The second Clear finds nothing to remove and must leave the same state.
+			for attempt := 1; attempt <= 2; attempt++ {
+				require.NoError(t, index.Clear(ctx, target.PodIdentifier), "Clear %d", attempt)
+				for _, engineKey := range tt.wantGone {
+					require.False(t, server.Exists("engine:"+engineKey.String()),
+						"Clear %d: engine:%s maps only to request keys no pod holds", attempt, engineKey)
+				}
+				for engineKey, want := range tt.wantKept {
+					got, err := index.GetRequestKey(ctx, engineKey)
+					require.NoError(t, err, "Clear %d: engine:%s still maps to a held request key", attempt, engineKey)
+					require.Equal(t, want, got)
+				}
+			}
+		})
+	}
+}
+
+// A Redis shared with other writers can hold engine:* keys this index did not
+// write. Clear must neither fail on nor modify them.
+func TestRedisClear_LeavesForeignEngineKeysUntouched(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	ctx := t.Context()
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{target}))
+	_, err = server.ZAdd("engine:abc", 0, "x")
+	require.NoError(t, err)
+	// engine:007 parses to 7; resolving it as engine:7 would hit the string below.
+	_, err = server.ZAdd("engine:007", 0, "1")
+	require.NoError(t, err)
+	require.NoError(t, server.Set("engine:7", "foreign"))
+	// engine:9 has a canonical name, but its member is not a request key.
+	_, err = server.ZAdd("engine:9", 0, "not-a-hash")
+	require.NoError(t, err)
+	server.HSet("engine:5", "f", "v")
+	require.NoError(t, server.Set("unrelated", "v"))
+
+	require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+
+	require.False(t, server.Exists("engine:1001"))
+	members, err := server.ZMembers("engine:abc")
+	require.NoError(t, err)
+	require.Equal(t, []string{"x"}, members)
+	members, err = server.ZMembers("engine:007")
+	require.NoError(t, err)
+	require.Equal(t, []string{"1"}, members)
+	members, err = server.ZMembers("engine:9")
+	require.NoError(t, err)
+	require.Equal(t, []string{"not-a-hash"}, members)
+	value, err := server.Get("engine:7")
+	require.NoError(t, err)
+	require.Equal(t, "foreign", value)
+	require.Equal(t, "v", server.HGet("engine:5", "f"))
+	value, err = server.Get("unrelated")
+	require.NoError(t, err)
+	require.Equal(t, "v", value)
+}
+
+// A wrong-type key met while pruning one engine key must not fail Clear or stop
+// later engine keys from being pruned.
+func TestRedisClear_KeepsEngineMappingsWithWrongTypeKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		// stringRequestKey is set to a string value before Clear.
+		stringRequestKey string
+		// wrongTypeZRangeKey answers ZRANGE with WRONGTYPE, as if its type
+		// changed between the SCAN and the resolve pipeline.
+		wrongTypeZRangeKey string
+		// retypeBeforeScript replaces engine:1001 with a string after it was
+		// resolved but before the prune script reads it.
+		retypeBeforeScript bool
+	}{
+		{name: "request_key_holding_a_string", stringRequestKey: "2001"},
+		{name: "engine_key_type_changes_after_scan", wrongTypeZRangeKey: "engine:1001"},
+		{name: "engine_key_type_changes_before_script", retypeBeforeScript: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			ctx := t.Context()
+			// Two request keys exercise the script's group offsets after an early stop.
+			_, err = server.ZAdd("engine:1001", 0, "2001")
+			require.NoError(t, err)
+			_, err = server.ZAdd("engine:1001", 1, "2002")
+			require.NoError(t, err)
+			_, err = server.ZAdd("engine:1002", 0, "2003")
+			require.NoError(t, err)
+			if tt.stringRequestKey != "" {
+				require.NoError(t, server.Set(tt.stringRequestKey, "foreign"))
+			}
+			var retype sync.Once
+			server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, args ...string) bool {
+				if tt.retypeBeforeScript && (command == "EVALSHA" || command == "EVAL") {
+					retype.Do(func() {
+						server.Del("engine:1001")
+						_ = server.Set("engine:1001", "foreign")
+					})
+				}
+				if tt.wrongTypeZRangeKey == "" || command != "ZRANGE" || len(args) == 0 || args[0] != tt.wrongTypeZRangeKey {
+					return false
+				}
+				peer.WriteError("WRONGTYPE Operation against a key holding the wrong kind of value")
+				return true
+			})
+
+			err = index.Clear(ctx, "target")
+			server.Server().SetPreHook(nil)
+
+			require.NoError(t, err)
+			if tt.retypeBeforeScript {
+				value, err := server.Get("engine:1001")
+				require.NoError(t, err)
+				require.Equal(t, "foreign", value)
+			} else {
+				members, err := server.ZMembers("engine:1001")
+				require.NoError(t, err)
+				require.Equal(t, []string{"2001", "2002"}, members)
+			}
+			require.False(t, server.Exists("engine:1002"), "a clean orphan after the wrong-type group is still pruned")
+			if tt.stringRequestKey != "" {
+				value, err := server.Get(tt.stringRequestKey)
+				require.NoError(t, err)
+				require.Equal(t, "foreign", value)
+			}
+		})
+	}
+}
+
+func TestRedisClear_EnginePruneFailureReturnsErrorAndRetrySucceeds(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		arg     string
+		wantErr string
+	}{
+		{name: "engine_key_scan_fails", command: "SCAN", arg: "zset", wantErr: "clear engine key scan failed"},
+		{name: "engine_key_resolve_fails", command: "ZRANGE", wantErr: "failed to resolve engine keys"},
+		{name: "prune_script_fails", command: "EVALSHA", wantErr: "failed to prune engine key mappings"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			ctx := t.Context()
+			target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+			keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+			require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{target, keeper}))
+			require.NoError(t, index.Add(ctx, []BlockHash{1002}, []BlockHash{2002}, []PodEntry{target}))
+			server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, args ...string) bool {
+				if command != tt.command || (tt.arg != "" && !slices.Contains(args, tt.arg)) {
+					return false
+				}
+				peer.WriteError("ERR injected")
+				return true
+			})
+
+			require.ErrorContains(t, index.Clear(ctx, target.PodIdentifier), tt.wantErr)
+			result, err := index.Lookup(ctx, []BlockHash{2001, 2002}, nil)
+			require.NoError(t, err)
+			require.Equal(t, map[BlockHash][]PodEntry{2001: {keeper}}, result, "the hash pass completes before the prune")
+			require.True(t, server.Exists("engine:1002"))
+
+			server.Server().SetPreHook(nil)
+			require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+			require.False(t, server.Exists("engine:1002"), "a retry prunes although no pod fields remain")
+			got, err := index.GetRequestKey(ctx, 1001)
+			require.NoError(t, err)
+			require.Equal(t, BlockHash(2001), got)
+		})
+	}
+}
+
+// TestRedisClear_KeepsEngineMappingRefilledBeforePrune runs another pod's Add
+// between Clear's hash pass and its engine-key prune. The refilled request key
+// is no longer empty, so its engine mapping must stay.
+func TestRedisClear_KeepsEngineMappingRefilledBeforePrune(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{target}))
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	// Runs before miniredis.RunT's cleanup, so a failed require cannot hang it.
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	var once sync.Once
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
+		if command == "SCAN" && slices.Contains(args, "zset") {
+			once.Do(func() {
+				close(reached)
+				<-release
+			})
+		}
+		return false
+	})
+
+	cleared := make(chan error, 1)
+	go func() {
+		cleared <- index.Clear(ctx, target.PodIdentifier)
+	}()
+	select {
+	case <-reached:
+	case err := <-cleared:
+		t.Fatalf("Clear returned without scanning engine keys: %v", err)
+	}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{keeper}))
+	unblock()
+	require.NoError(t, <-cleared)
+
+	result, err := index.Lookup(ctx, []BlockHash{2001}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []PodEntry{keeper}, result[2001])
+	got, err := index.GetRequestKey(ctx, 1001)
+	require.NoError(t, err, "engine mapping removed while keeper's entry remains")
+	require.Equal(t, BlockHash(2001), got)
+}
+
+// TestRedisClear_KeepsEngineMappingExtendedBeforePrune runs another pod's Add
+// of a new request key under the same engine key after Clear read the engine
+// members but before its prune script runs. The script only sees the stale
+// member list, so it must not drop the engine mapping that now holds 2002.
+func TestRedisClear_KeepsEngineMappingExtendedBeforePrune(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2001}, []PodEntry{target}))
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	// Runs before miniredis.RunT's cleanup, so a failed require cannot hang it.
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	var once sync.Once
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		// Pause at the prune script, after Clear's ZRANGE read of engine:1001.
+		if command == "EVALSHA" || command == "EVAL" {
+			once.Do(func() {
+				close(reached)
+				<-release
+			})
+		}
+		return false
+	})
+
+	cleared := make(chan error, 1)
+	go func() {
+		cleared <- index.Clear(ctx, target.PodIdentifier)
+	}()
+	select {
+	case <-reached:
+	case err := <-cleared:
+		t.Fatalf("Clear returned without running the prune script: %v", err)
+	}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001}, []BlockHash{2002}, []PodEntry{keeper}))
+	unblock()
+	require.NoError(t, <-cleared)
+
+	members, err := server.ZMembers("engine:1001")
+	require.NoError(t, err, "engine mapping removed while keeper's request key 2002 remains")
+	require.Contains(t, members, "2002")
+	result, err := index.Lookup(ctx, []BlockHash{2002}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []PodEntry{keeper}, result[2002])
+}
+
+// miniredis ignores SCAN COUNT, so the hook serves one engine key per page to
+// exercise the cursor loop.
+func TestRedisClear_PrunesEngineMappingsAcrossScanPages(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{1001, 1002, 1003}, []BlockHash{2001, 2002, 2003}, []PodEntry{target}))
+	require.NoError(t, index.Add(ctx, []BlockHash{1004}, []BlockHash{2004}, []PodEntry{keeper}))
+	var engineKeys []string
+	for _, key := range server.Keys() {
+		if strings.HasPrefix(key, "engine:") {
+			engineKeys = append(engineKeys, key)
+		}
+	}
+	require.Len(t, engineKeys, 4)
+	server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, args ...string) bool {
+		if command != "SCAN" || !slices.Contains(args, "zset") {
+			return false
+		}
+		page, err := strconv.Atoi(args[0])
+		if err != nil || page >= len(engineKeys) {
+			peer.WriteError("ERR invalid cursor")
+			return true
+		}
+		next := strconv.Itoa(page + 1)
+		if page+1 == len(engineKeys) {
+			next = "0"
+		}
+		peer.WriteLen(2)
+		peer.WriteBulk(next)
+		peer.WriteStrings([]string{engineKeys[page]})
+		return true
+	})
+
+	require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+
+	for _, engineKey := range []string{"engine:1001", "engine:1002", "engine:1003"} {
+		require.False(t, server.Exists(engineKey), "%s maps only to a request key no pod holds", engineKey)
+	}
+	got, err := index.GetRequestKey(ctx, 1004)
+	require.NoError(t, err)
+	require.Equal(t, BlockHash(2004), got)
+}
+
 // TestRedisIndexEvictLookupFailure verifies that a lookup failure (e.g. lost
 // connectivity) is propagated instead of being reported as a successful no-op,
 // so callers and metrics do not treat a failed eviction as completed.
@@ -128,6 +519,68 @@ func TestRedisIndexEvictMissingEngineKeyIsNoOp(t *testing.T) {
 	index := createRedisIndexForTesting(t)
 
 	require.NoError(t, index.Evict(t.Context(), EngineKey, []BlockHash{0xC1EA00F2}, []PodEntry{{}}))
+}
+
+// GetRequestKeys is the strict resolver: a wrong-type engine key is an error,
+// not a skipped group as in Clear.
+func TestRedisGetRequestKeys_WrongTypeEngineKeyReturnsError(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	require.NoError(t, server.Set("engine:1001", "x"))
+
+	_, err = index.GetRequestKeys(t.Context(), []BlockHash{1001})
+	require.ErrorContains(t, err, "WRONGTYPE")
+}
+
+// A request key that holds a string never loses its engine mapping: before
+// Evict the HDEL pipeline fails with WRONGTYPE, and once the HDELs ran the
+// prune script reads it with pcall and keeps the mapping.
+func TestRedisEvict_EngineKeyWithStringRequestKeyKeepsMapping(t *testing.T) {
+	tests := []struct {
+		name string
+		// retypeBeforeScript sets the request key to a string after the HDEL
+		// pipeline but before the prune script runs.
+		retypeBeforeScript bool
+		wantErr            string
+	}{
+		{name: "string_before_evict", wantErr: "WRONGTYPE"},
+		{name: "string_before_prune_script", retypeBeforeScript: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			_, err = server.ZAdd("engine:1001", 0, "2001")
+			require.NoError(t, err)
+			if !tt.retypeBeforeScript {
+				require.NoError(t, server.Set("2001", "foreign"))
+			}
+			var retype sync.Once
+			server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+				if tt.retypeBeforeScript && (command == "EVALSHA" || command == "EVAL") {
+					retype.Do(func() { _ = server.Set("2001", "foreign") })
+				}
+				return false
+			})
+
+			err = index.Evict(t.Context(), EngineKey, []BlockHash{1001}, []PodEntry{{PodIdentifier: "target"}})
+			server.Server().SetPreHook(nil)
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			members, err := server.ZMembers("engine:1001")
+			require.NoError(t, err)
+			require.Equal(t, []string{"2001"}, members)
+			value, err := server.Get("2001")
+			require.NoError(t, err)
+			require.Equal(t, "foreign", value)
+		})
+	}
 }
 
 // TestRedisBatchEvictPreservesMappingAndPrunesNext verifies that the batched
@@ -213,6 +666,50 @@ func TestRedisIndexEngineEvictKeepsMappingAddedConcurrently(t *testing.T) {
 	got, err := index.GetRequestKey(ctx, engineKey)
 	require.NoError(t, err, "engine key mapping removed while pod B's entry remains")
 	require.Equal(t, requestKey, got)
+}
+
+// Pod B's Add of a new request key under the same engine key lands after pod A's
+// engine-key Evict read the engine members but before its prune script runs.
+func TestRedisIndexEngineEvictKeepsRequestKeyAppendedBeforePrune(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{9001}, []BlockHash{1}, []PodEntry{podA}))
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	// Runs before miniredis.RunT's cleanup, so a failed require cannot hang it.
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	var once sync.Once
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "EVALSHA" || command == "EVAL" {
+			once.Do(func() {
+				close(reached)
+				<-release
+			})
+		}
+		return false
+	})
+
+	evicted := make(chan error, 1)
+	go func() {
+		evicted <- index.Evict(ctx, EngineKey, []BlockHash{9001}, []PodEntry{podA})
+	}()
+	select {
+	case <-reached:
+	case err := <-evicted:
+		t.Fatalf("Evict returned without running the prune script: %v", err)
+	}
+	require.NoError(t, index.Add(ctx, []BlockHash{9001}, []BlockHash{2}, []PodEntry{podB}))
+	unblock()
+	require.NoError(t, <-evicted)
+
+	members, err := server.ZMembers("engine:9001")
+	require.NoError(t, err, "engine mapping removed while pod B's request key 2 remains")
+	require.Contains(t, members, "2")
 }
 
 // TestRedisLookup_OneBadKeyDoesNotDiscardOtherMatches verifies that a single
