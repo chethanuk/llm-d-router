@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1880,6 +1881,30 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if config.MaxBulkSize != 75 {
 		t.Errorf("Expected MaxBulkSize to be 75, got %d", config.MaxBulkSize)
+	}
+}
+
+func TestConfigFromEnvPredictionURLsDropsEmptyEntries(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+		want []string
+	}{
+		{name: "single_url", env: "http://a:8001", want: []string{"http://a:8001"}},
+		{name: "whitespace_trimmed", env: " http://a:8001 , http://b:8002 ", want: []string{"http://a:8001", "http://b:8002"}},
+		{name: "trailing_comma", env: "http://a:8001,", want: []string{"http://a:8001"}},
+		{name: "leading_comma", env: ",http://a:8001", want: []string{"http://a:8001"}},
+		{name: "blank_middle_entry", env: "http://a:8001, ,http://b:8002", want: []string{"http://a:8001", "http://b:8002"}},
+		{name: "only_separators_keeps_default", env: " , ", want: DefaultConfig().PredictionURLs},
+		{name: "whitespace_only_keeps_default", env: " ", want: DefaultConfig().PredictionURLs},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PREDICTION_SERVER_URL", tt.env)
+			if got := ConfigFromEnv().PredictionURLs; !slices.Equal(got, tt.want) {
+				t.Errorf("PREDICTION_SERVER_URL=%q: PredictionURLs = %q, want %q", tt.env, got, tt.want)
+			}
+		})
 	}
 }
 
