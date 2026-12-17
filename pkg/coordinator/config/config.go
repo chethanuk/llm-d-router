@@ -260,11 +260,14 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.body_fields_sanitization_policy", string(request.BodyFieldsSanitizationPolicyStrip))
 	v.SetDefault("server.http_allowed_paths", []string{})
 	v.SetDefault("server.grpc_allowed_methods", []string{})
+	v.SetDefault("gateway.address", "")
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
 	v.SetDefault("gateway.timeout", 60*time.Second)
 	v.SetDefault("gateway.auth_secret_env", "")
 	v.SetDefault("gateway.auth_secret_file", "")
+	v.SetDefault("pipeline.kv_connector", "")
+	v.SetDefault("pipeline.ec_connector", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)
 	// Bind both format keys without defaults so v.IsSet distinguishes explicit
 	// file or env values from the default for conflict and deprecation checks.

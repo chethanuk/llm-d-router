@@ -295,6 +295,12 @@ func TestLoadEnvOverride(t *testing.T) {
 			},
 		},
 		{
+			name:   "gateway_address",
+			envKey: "COORDINATOR_GATEWAY_ADDRESS",
+			envVal: "http://gateway.example:8080",
+			check:  func(c *Config) (any, any) { return c.Gateway.Address, "http://gateway.example:8080" },
+		},
+		{
 			name:   "top-level scalar",
 			envKey: "COORDINATOR_LOG_LEVEL",
 			envVal: "5",
@@ -313,6 +319,18 @@ func TestLoadEnvOverride(t *testing.T) {
 			envKey: "COORDINATOR_PIPELINE_WORKER_PROTOCOL",
 			envVal: "grpc",
 			check:  func(c *Config) (any, any) { return c.Pipeline.WorkerProtocol, "grpc" },
+		},
+		{
+			name:   "kv_connector",
+			envKey: "COORDINATOR_PIPELINE_KV_CONNECTOR",
+			envVal: "kv-nixl",
+			check:  func(c *Config) (any, any) { return c.Pipeline.KVConnector, "kv-nixl" },
+		},
+		{
+			name:   "ec_connector",
+			envKey: "COORDINATOR_PIPELINE_EC_CONNECTOR",
+			envVal: "ec-nixl",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ECConnector, "ec-nixl" },
 		},
 		{
 			name:   "force stream",
