@@ -21,7 +21,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -603,6 +606,211 @@ func TestLabel_HostnameLabelAbsent_FallsBackToNodeName(t *testing.T) {
 	}
 	if got.Hostname != testNodeHostname {
 		t.Errorf("hostname = %q, want %q", got.Hostname, testNodeHostname)
+	}
+}
+
+func TestLabel_HostnameLabelAddedLater_WinsOverNodeName(t *testing.T) {
+	_, epH, podH := getHandlers(t, nil)
+
+	// First seen without the hostname label: tracked for the spec.nodeName fallback.
+	ep := newRankEndpoint("worker-z5", 0, nil)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+
+	// A later update adds the hostname label.
+	meta := ep.GetMetadata().Clone()
+	meta.Labels = map[string]string{defaultHostnameLabel: "label-host"}
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if got, ok := readTopology(ep); !ok || got.Hostname != "label-host" {
+		t.Fatalf("after label added: topology = %+v, want hostname %q", got, "label-host")
+	}
+
+	// A ready pod event must not replace the label value with spec.nodeName.
+	pod := makePod("worker-z5", testNodeHostname, true)
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	got, ok := readTopology(ep)
+	if !ok {
+		t.Fatal("expected Topology attribute")
+	}
+	if got.Hostname != "label-host" {
+		t.Errorf("hostname = %q, want %q", got.Hostname, "label-host")
+	}
+}
+
+func TestLabel_HostnameLabelAddedThenRemoved_CachedNodeName(t *testing.T) {
+	_, epH, podH := getHandlers(t, &params{Hostname: "example.com/nvlink-domain"})
+	pod := makePod("worker-z6", testNodeHostname, true)
+
+	// Node name is cached before the endpoint is seen without the label.
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	ep := newRankEndpoint("worker-z6", 0, nil)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	hostname := func() string {
+		got, ok := readTopology(ep)
+		if !ok {
+			return ""
+		}
+		return got.Hostname
+	}
+	if got := hostname(); got != testNodeHostname {
+		t.Fatalf("before label: hostname = %q, want %q", got, testNodeHostname)
+	}
+
+	// The label is added, then another ready pod event arrives.
+	meta := ep.GetMetadata().Clone()
+	meta.Labels = map[string]string{"example.com/nvlink-domain": "nvl-1"}
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if got := hostname(); got != "nvl-1" {
+		t.Fatalf("after label added, before pod event: hostname = %q, want %q", got, "nvl-1")
+	}
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	if got := hostname(); got != "nvl-1" {
+		t.Errorf("after label added: hostname = %q, want %q", got, "nvl-1")
+	}
+
+	// Removing the label falls back to the cached node name.
+	meta = ep.GetMetadata().Clone()
+	meta.Labels = nil
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if got := hostname(); got != testNodeHostname {
+		t.Errorf("after label removed: hostname = %q, want %q", got, testNodeHostname)
+	}
+
+	// A different label added later wins over the node name again.
+	meta = ep.GetMetadata().Clone()
+	meta.Labels = map[string]string{"example.com/nvlink-domain": "nvl-2"}
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	if got := hostname(); got != "nvl-2" {
+		t.Errorf("after label re-added: hostname = %q, want %q", got, "nvl-2")
+	}
+}
+
+// pausingEndpoint blocks once inside GetMetadata or GetAttributes, when armed,
+// so a test can interleave two handler callbacks deterministically.
+type pausingEndpoint struct {
+	fwkdl.Endpoint
+	pauseMeta, pauseAttrs atomic.Bool
+	paused, release       chan struct{}
+}
+
+func newPausingEndpoint(ep fwkdl.Endpoint) *pausingEndpoint {
+	return &pausingEndpoint{Endpoint: ep, paused: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (p *pausingEndpoint) GetMetadata() *fwkdl.EndpointMetadata {
+	meta := p.Endpoint.GetMetadata()
+	if p.pauseMeta.CompareAndSwap(true, false) {
+		close(p.paused)
+		<-p.release
+	}
+	return meta
+}
+
+func (p *pausingEndpoint) GetAttributes() fwkdl.AttributeMap {
+	if p.pauseAttrs.CompareAndSwap(true, false) {
+		close(p.paused)
+		<-p.release
+	}
+	return p.Endpoint.GetAttributes()
+}
+
+// runPaused starts first, waits until it pauses inside ep, runs second
+// (giving it up to 100ms, since it may correctly block on the handler lock),
+// then releases first and waits for both.
+func runPaused(t *testing.T, ep *pausingEndpoint, first, second func() error) {
+	t.Helper()
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() { defer wg.Done(); errs <- first() }()
+	<-ep.paused
+	secondDone := make(chan struct{})
+	go func() { defer wg.Done(); defer close(secondDone); errs <- second() }()
+	select {
+	case <-secondDone:
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(ep.release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+	}
+}
+
+// A stale endpoint callback that read the old label must not drop the
+// tracking a newer, label-less callback registered.
+func TestLabel_StaleLabeledCallback_DoesNotUntrackNewerUpdate(t *testing.T) {
+	_, epH, podH := getHandlers(t, &params{Hostname: "example.com/nvlink-domain"})
+	ep := newPausingEndpoint(newRankEndpoint("worker-z7", 0, map[string]string{"example.com/nvlink-domain": "nvl-1"}))
+	extract := func() error { return epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)) }
+
+	ep.pauseMeta.Store(true)
+	runPaused(t, ep, extract, func() error {
+		meta := ep.Endpoint.GetMetadata().Clone()
+		meta.Labels = nil
+		ep.UpdateMetadata(meta)
+		return extract()
+	})
+
+	if err := podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, makePod("worker-z7", testNodeHostname, true))); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	if got, ok := readTopology(ep); !ok || got.Hostname != testNodeHostname {
+		t.Errorf("topology = %+v, want hostname %q", got, testNodeHostname)
+	}
+}
+
+// A Pod notification already writing spec.nodeName must not overwrite a
+// hostname label that an endpoint update applies at the same time.
+func TestLabel_PodCallbackInFlight_DoesNotOverwriteNewLabel(t *testing.T) {
+	_, epH, podH := getHandlers(t, &params{Hostname: "example.com/nvlink-domain"})
+	ep := newPausingEndpoint(newRankEndpoint("worker-z8", 0, nil))
+	if err := epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+
+	ep.pauseAttrs.Store(true)
+	runPaused(t, ep,
+		func() error {
+			return podH.Extract(context.Background(), podEvent(fwkdl.EventAddOrUpdate, makePod("worker-z8", testNodeHostname, true)))
+		},
+		func() error {
+			meta := ep.Endpoint.GetMetadata().Clone()
+			meta.Labels = map[string]string{"example.com/nvlink-domain": "nvl-1"}
+			ep.UpdateMetadata(meta)
+			return epH.Extract(context.Background(), epEvent(fwkdl.EventAddOrUpdate, ep))
+		})
+
+	if got, ok := readTopology(ep); !ok || got.Hostname != "nvl-1" {
+		t.Errorf("topology = %+v, want hostname %q", got, "nvl-1")
 	}
 }
 

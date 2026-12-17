@@ -199,6 +199,10 @@ func (h *endpointHandler) TypedName() fwkplugin.TypedName {
 }
 
 func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
+	// Hold mu from metadata read to Put so a stale callback cannot undo a newer one's tracking or attribute.
+	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
+
 	meta := event.Endpoint.GetMetadata()
 	if meta == nil {
 		return nil
@@ -218,13 +222,14 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 		// Hostname label absent: track endpoint for spec.nodeName fallback via pod notification.
 		key := podKey(meta)
 		epKey := meta.GetID()
-		h.ext.mu.Lock()
 		if h.ext.endpoints[key] == nil {
 			h.ext.endpoints[key] = make(map[types.NamespacedName]fwkdl.Endpoint)
 		}
 		h.ext.endpoints[key][epKey] = event.Endpoint
 		hn = h.ext.hostnames[key]
-		h.ext.mu.Unlock()
+	} else {
+		// A non-empty hostname label disables fallback on subsequent Pod notifications.
+		h.removeEndpoint(meta, event.Endpoint)
 	}
 
 	if hn == "" && rack == "" && zone == "" && region == "" {
@@ -239,12 +244,10 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 	return nil
 }
 
+// removeEndpoint requires h.ext.mu to be held.
 func (h *endpointHandler) removeEndpoint(meta *fwkdl.EndpointMetadata, _ fwkdl.Endpoint) {
 	key := podKey(meta)
 	epKey := meta.GetID()
-
-	h.ext.mu.Lock()
-	defer h.ext.mu.Unlock()
 
 	eps := h.ext.endpoints[key]
 	delete(eps, epKey)
@@ -289,15 +292,11 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
+	// Hold mu through the Puts so an endpoint that gains a hostname label meanwhile is not overwritten.
 	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
 	h.ext.hostnames[key] = hostname
-	eps := make([]fwkdl.Endpoint, 0, len(h.ext.endpoints[key]))
 	for _, ep := range h.ext.endpoints[key] {
-		eps = append(eps, ep)
-	}
-	h.ext.mu.Unlock()
-
-	for _, ep := range eps {
 		// Preserve rack/zone/region already set from the endpoint event.
 		topo := &attrtopology.Topology{Hostname: hostname}
 		if raw, ok := ep.GetAttributes().Get(h.ext.dk); ok {
