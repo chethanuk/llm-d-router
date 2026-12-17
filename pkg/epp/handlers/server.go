@@ -293,6 +293,9 @@ type RequestContext struct {
 	// keyed by sample index, for parsers that report SampleCompletionTokens;
 	// Usage.CompletionTokens is their sum.
 	sampleCompletionTokens map[int]int
+	// outputChoices is the request's n, the number of samples it asks for, read
+	// before the request body is released. It is 0 for an API without n.
+	outputChoices int
 
 	// sseLineCarry is the partial last SSE line of the previous response chunk.
 	sseLineCarry      []byte
@@ -1066,6 +1069,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 						hasToolCallingAPI = false
 					} else {
 						hasInboundToolSnapshot = true
+					}
+				}
+				// Only these APIs define n; a stray n on another API is ignored. The
+				// strict classifier keeps an unmatched path from falling back to chat.
+				if bodyAPI, ok := reqcommon.MatchAPIType(fwkrequest.GetRequestPath(reqCtx.Request.Headers)); ok && parseErr == nil && parseResult.Body != nil && parseResult.Body.Payload != nil {
+					switch bodyAPI {
+					case reqcommon.APITypeChatCompletions, reqcommon.APITypeCompletions, reqcommon.APITypeVLLMGenerate:
+						if m, ok := parseResult.Body.Payload.AsMap(); ok {
+							reqCtx.outputChoices = reqcommon.OutputChoiceCount(m, bodyAPI)
+						}
 					}
 				}
 				if parseErr != nil {
