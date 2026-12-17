@@ -143,7 +143,7 @@ table.
 | DELETE | `/v1/responses/{response_id}` | passthrough [2] | passthrough [2] | no route |
 | POST | `/v1/responses/{response_id}/cancel` | passthrough [2] | passthrough [2] | no route |
 | GET | `/v1/responses/{response_id}/input_items` | passthrough [2] | passthrough [2] | no route |
-| POST | `/v1/chat/completions/render`, `/v1/completions/render` | passthrough | passthrough | no route |
+| POST | `/v1/chat/completions/render`, `/v1/completions/render`, `/v1/responses/render` | passthrough | passthrough | no route |
 | GET, POST, DELETE | `/v1/chat/completions/{id}`, `/v1/chat/completions/{id}/messages` | passthrough [2] | passthrough [2] | no route |
 | GET, POST, DELETE | `/v1/messages/batches` and its sub-paths | passthrough [2] | passthrough [2] | no route |
 | GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |

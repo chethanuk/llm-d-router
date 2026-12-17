@@ -42,6 +42,7 @@ func TestNativeRenderPathMatching(t *testing.T) {
 	}{
 		{"chat/completions/render", openai.NewOpenAIParser()},
 		{"completions/render", openai.NewOpenAIParser()},
+		{"responses/render", openai.NewOpenAIParser()},
 		{"messages/render", anthropic.NewAnthropicParser()},
 	} {
 		for _, path := range []string{tc.path, "/v1/" + tc.path, "/v1/" + tc.path + "/", " /v1/" + tc.path + "/ "} {
@@ -187,6 +188,7 @@ func TestDirectRenderRequestsPassThrough(t *testing.T) {
 	}{
 		{"/v1/completions/render", openai.NewOpenAIParser()},
 		{"/v1/chat/completions/render", openai.NewOpenAIParser()},
+		{"/v1/responses/render", openai.NewOpenAIParser()},
 		{"/v1/messages/render", anthropic.NewAnthropicParser()},
 	} {
 		t.Run(tt.path, func(t *testing.T) {

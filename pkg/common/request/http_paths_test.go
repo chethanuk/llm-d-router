@@ -33,6 +33,7 @@ func TestHTTPPathAllowlist(t *testing.T) {
 		{name: "inference", path: PathChatCompletions, want: true},
 		{name: "system_one", path: "/v1/systemone", want: true},
 		{name: "render", path: "/v1/messages/render", want: true},
+		{name: "responses_render_trailing_slash", path: "/v1/responses/render/", want: true},
 		{name: "video_status", path: "/v1/videos/job-1", want: true},
 		{name: "video_content", path: "/v1/videos/job-1/content", want: true},
 		{name: "video_unknown_action", path: "/v1/videos/job-1/other"},

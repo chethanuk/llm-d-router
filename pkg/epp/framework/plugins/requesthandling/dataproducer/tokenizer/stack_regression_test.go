@@ -211,10 +211,11 @@ func TestDirectRenderKeepsModel(t *testing.T) {
 	}{
 		{"/v1/chat/completions/render", openai.NewOpenAIParser()},
 		{"/v1/completions/render", openai.NewOpenAIParser()},
+		{"/v1/responses/render", openai.NewOpenAIParser()},
 		{"/v1/messages/render", anthropic.NewAnthropicParser()},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			raw := []byte(` {"model":"adapter","messages":[{"role":"user","content":"hi"}],"prompt":"hi","system":"keep","tools":[{"z":9007199254740993,"a":1.00}]} `)
+			raw := []byte(` {"model":"adapter","messages":[{"role":"user","content":"hi"}],"prompt":"hi","system":"keep","input":"\u0061","instructions":"x\/y","tools":[{"z":9007199254740993,"a":1.00}]} `)
 			parsed, err := tc.parser.ParseRequest(context.Background(), raw, map[string]string{":path": tc.path})
 			require.NoError(t, err)
 			require.Equal(t, "adapter", parsed.Body.Model)

@@ -77,7 +77,7 @@ func (a HTTPPathAllowlist) Allows(path string) bool {
 		PathVLLMGenerate, PathSGLangGenerate, PathConversations, PathModels,
 		PathEmbeddings, PathAudioSpeech, PathAudioGenerate, PathAudioTranscriptions,
 		PathAudioTranslations, PathImagesGenerations, PathImagesEdits, PathVideos, PathVideosSync,
-		PathChatCompletions + "/render", PathCompletions + "/render", PathMessages + "/render",
+		PathChatCompletions + "/render", PathCompletions + "/render", PathResponses + "/render", PathMessages + "/render",
 		PathMessages + "/count_tokens", PathMessages + "/batches",
 		"/v1/files", "/v1/decisions", "/v1/systemone", "/v1/realtime",
 		"/health", "/healthz", "/readyz", "/openai/v1/models":

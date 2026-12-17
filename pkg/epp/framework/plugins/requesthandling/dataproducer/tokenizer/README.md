@@ -151,7 +151,7 @@ projections to read content. Prompt-affecting mutations must finish before
 token production; metadata added afterward must not affect tokenization.
 
 Native Generate requests carry final tokens and bypass
-rendering. Direct requests to the three `/render` endpoints retain model
+rendering. Direct requests to the four `/render` endpoints retain model
 routing and pass through without local token
 production or response parsing.
 
