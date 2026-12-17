@@ -155,6 +155,7 @@ server:
 gateway:
   # address is the base URL of the Inference Gateway (no trailing slash).
   # Every path-bearing call (e.g. /v1/chat/completions) is appended to this.
+  # env: COORDINATOR_GATEWAY_ADDRESS
   address: "http://inference-gateway:80"
 
   # max_idle_conns_per_host caps the size of the keep-alive pool. Encode
@@ -200,12 +201,14 @@ pipeline:
   #   kv-shared-storage - shared filesystem / object store (default)
   #   kv-sglang         - SGLang-style KV bootstrap
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
+  # env: COORDINATOR_PIPELINE_KV_CONNECTOR
   kv_connector: kv-shared-storage
 
   # ec_connector picks the protocol used to ship encoded multimodal embedding
   # tensors from encoder pods to prefill pods.
   #   ec-nixl           - NIXL P2P RDMA
   #   ec-shared-storage - shared filesystem (default for non-RDMA clusters)
+  # env: COORDINATOR_PIPELINE_EC_CONNECTOR
   ec_connector: ec-shared-storage
 
   # worker_format selects the wire format for the encode and prefill steps.
