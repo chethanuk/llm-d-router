@@ -50,6 +50,9 @@ type modelsDatasourceParams struct {
 	// target can require+verify the client.
 	ClientCertPath string `json:"clientCertPath"`
 	ClientKeyPath  string `json:"clientKeyPath"`
+	// ProxyURL sends polls through this HTTP proxy instead of dialing the endpoint,
+	// for model servers reachable only through a proxy, such as a sidecar that adds mTLS.
+	ProxyURL string `json:"proxyURL,omitempty"`
 	// Interval is the scrape period (e.g. "5s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
@@ -90,6 +93,11 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
+	proxyOpt, err := http.ParseProxyURLOption(cfg.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+
 	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
 	if err != nil {
 		return nil, err
@@ -104,7 +112,7 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt, sharedOpt)
+		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt, proxyOpt, sharedOpt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP data source: %w", err)
 	}

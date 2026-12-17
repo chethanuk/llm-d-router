@@ -23,6 +23,14 @@ The Models Data Source polls inference server pods for model information and pas
 - `caCertPath` (string, optional): PEM CA bundle to verify the target's server cert. Setting it enables verification regardless of `insecureSkipVerify`.
 - `clientCertPath` / `clientKeyPath` (string, optional): client certificate for mTLS. Set both together. A rotated
   certificate is picked up without a restart; the CA bundle is read once at startup.
+- `proxyURL` (string, optional): HTTP proxy (`http://` or `https://`) that every poll is
+  sent to instead of dialing the endpoint, for model servers reachable only through a proxy,
+  such as a local sidecar that adds mTLS. The request still names the endpoint, so the proxy
+  reads the target from it. When the model server uses HTTPS (`scheme: "https"`), the proxy
+  must accept `CONNECT`. The source does not provide independent TLS settings for the proxy
+  and the model server. Do not embed credentials in `proxyURL`; configuration and validation
+  errors can be logged. The source is used only when listed under `dataLayer.sources`, as in
+  the complete example below. Omit to dial endpoints directly.
 - `interval` (string, optional): Scrape period (e.g. `"5s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.

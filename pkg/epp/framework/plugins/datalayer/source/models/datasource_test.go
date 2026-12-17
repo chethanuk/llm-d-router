@@ -177,3 +177,39 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		assert.Error(t, err, params)
 	}
 }
+
+// proxyURL sends /v1/models polls through an HTTP proxy, such as a sidecar
+// that adds mTLS, instead of dialing the endpoint.
+func TestModelDataSourceFactory_ProxyURL(t *testing.T) {
+	var got atomic.Value
+	proxy := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		got.Store(r.Method + " " + r.URL.String())
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	defer proxy.Close()
+
+	// Distinct inference and metrics ports make a wrong target port visible.
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:          types.NamespacedName{Namespace: "default", Name: "ep"},
+		Address:     "192.0.2.1",
+		Port:        "9080",
+		MetricsHost: "192.0.2.1:9081",
+	}, nil)
+
+	p, err := ModelDataSourceFactory("models", fwkplugin.StrictDecoder(json.RawMessage(`{"proxyURL":"`+proxy.URL+`"}`)), nil)
+	require.NoError(t, err)
+	require.NoError(t, p.(fwkdl.PollingDispatcher).Dispatch(t.Context(), ep))
+	assert.Equal(t, "GET http://192.0.2.1:9080/v1/models", got.Load())
+}
+
+func TestModelDataSourceFactory_InvalidProxyURL(t *testing.T) {
+	for _, tt := range []struct{ name, params string }{
+		{name: "invalid_proxy_scheme", params: `{"proxyURL":"ftp://proxy"}`},
+		{name: "missing_proxy_host", params: `{"proxyURL":"http://"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ModelDataSourceFactory("models", fwkplugin.StrictDecoder(json.RawMessage(tt.params)), nil)
+			assert.ErrorContains(t, err, "invalid proxy URL")
+		})
+	}
+}
