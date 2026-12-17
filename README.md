@@ -6,12 +6,6 @@
 
 # llm-d Router
 
-> [!IMPORTANT]
-> **Terminology Change**: The *Inference Scheduler* has been renamed to **llm-d Router**; see [Terminology](README.md#terminology).
-
-> [!IMPORTANT]
-> **API & Code Consolidation**: Core Endpoint Picker (EPP) code and the `InferenceObjective` and `InferenceModelRewrite` APIs have been merged into this repository from [Gateway API Inference Extension (GIE)]. The GIE repository now exclusively hosts the `InferencePool` API—an extension of the [Kubernetes Gateway API]—and defines the Endpoint Picker Protocol.
-
 The **llm-d Router** is the intelligent entry point for inference traffic, delivering LLM load and prefix-cache aware routing, request prioritization, and advanced flow control across diverse request formats to fulfill complex serving objectives. It supports a flexible deployment model: it can run in **Standalone Mode**, where a self-managed Envoy proxy runs either alongside the EPP or as a separate service, or integrate with L7 load balancers—including self-managed instances (e.g., Istio, AgentGateway) and cloud-managed services (e.g., Google Cloud's Application Load Balancer)—via the Kubernetes Gateway API.
 
 The router achieves its intelligence through an **Endpoint Picker (EPP)** that integrates with production-grade proxies (such as [Envoy]) via the [ext-proc] protocol, injecting real-time signals into the data plane to optimize request placement.
@@ -19,6 +13,32 @@ The router achieves its intelligence through an **Endpoint Picker (EPP)** that i
 <p align="center">
   <img src="docs/images/llm-d-router.svg" width="800" alt="llm-d Router Architecture">
 </p>
+
+## Who This Is For
+
+Platform teams that serve LLMs on Kubernetes and need each request routed by model server load and prefix-cache locality.
+
+## Quick Evaluation
+
+You need Make, Go, Docker or Podman, kind, kubectl and `envsubst` (from gettext); [DEVELOPMENT.md](DEVELOPMENT.md#requirements) has the version requirements. No GPU is needed: the model servers are the vLLM simulator.
+
+Build the images and deploy the EPP, the simulator and an Istio gateway into a local kind cluster:
+
+```bash
+make env-dev-kind
+```
+
+Forward the gateway to port 8080, then send a completion through it from a second terminal:
+
+```bash
+kubectl --context kind-llm-d-router-dev port-forward service/inference-gateway-istio 8080:80
+```
+
+```bash
+curl -s -w '\n' http://localhost:8080/v1/completions -H 'Content-Type: application/json' -d '{"model":"TinyLlama/TinyLlama-1.1B-Chat-v1.0","prompt":"hi","max_tokens":10,"temperature":0}'
+```
+
+A JSON completion with a `choices` array means the request went through the gateway, the EPP picked a pod, and the simulator answered. `make clean-env-dev-kind` deletes the cluster. For the disaggregated setups and other ways to reach the gateway, see [Kind Development Environment](DEVELOPMENT.md#kind-development-environment).
 
 ## Core Components and APIs
 
@@ -29,6 +49,14 @@ This repository hosts the following core components:
     - **InferenceObjective**: Configures the EPP's scheduling goals for specific requests, including priority levels and performance targets.
     - **InferenceModelRewrite**: Directs the EPP to perform model name rewriting, enabling flexible traffic management for A/B testing and canary rollouts.
 - **Disaggregation Sidecar**: A coordination component deployed alongside model servers (typically as a sidecar to the decode worker). It orchestrates complex multi-stage inference lifecycles, such as **P/D (Prefill/Decode)** and **E/P/D (Encode/Prefill/Decode)**, by communicating with specialized encode and prefill workers to manage KV-cache and embedding transfers. For more details, see the [Disaggregation Documentation].
+
+## Project Status and Migration Notes
+
+> [!IMPORTANT]
+> **Terminology Change**: The *Inference Scheduler* has been renamed to **llm-d Router**; see [Terminology](README.md#terminology).
+
+> [!IMPORTANT]
+> **API & Code Consolidation**: Core Endpoint Picker (EPP) code and the `InferenceObjective` and `InferenceModelRewrite` APIs have been merged into this repository from [Gateway API Inference Extension (GIE)]. The GIE repository now exclusively hosts the `InferencePool` API—an extension of the [Kubernetes Gateway API]—and defines the Endpoint Picker Protocol.
 
 ## Modes of Operation
 
