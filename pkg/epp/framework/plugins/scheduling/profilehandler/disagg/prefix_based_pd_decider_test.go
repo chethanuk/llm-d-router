@@ -18,9 +18,12 @@ package disagg
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -558,6 +561,106 @@ func TestDisaggregateWithNamedProducer(t *testing.T) {
 	ep.Put(preciseKey, attrprefix.NewPrefixCacheMatchInfo(2, testTotalTokens, testBlockSize))
 
 	assert.True(t, decider.disaggregate(ctx, makeRequestWithTokens(10), ep))
+}
+
+// prefixDeciderErrors returns llm_d_epp_prefix_pd_decider_errors_total for one
+// plugin instance, by reason, as scraped from registry.
+func prefixDeciderErrors(t *testing.T, registry *prometheus.Registry, pluginName string) map[string]float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_prefix_pd_decider_errors_total" {
+			continue
+		}
+		require.Equal(t, dto.MetricType_COUNTER, family.GetType())
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			require.Len(t, labels, 2)
+			if labels["plugin_name"] == pluginName {
+				got[labels["reason"]] += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return got
+}
+
+// A gate that cannot be evaluated skips remote prefill (or forwards a
+// conditional-decode request). disagg_decision_total cannot tell that apart
+// from a legitimate decode-only decision, so each failed evaluation is counted
+// once, by reason, in whichever hook evaluates first.
+func TestPrefixBasedPDDecider_CountsFailedEvaluations(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+
+	wrongType := makeTestEndpointBase()
+	wrongType.Put(attrprefix.PrefixCacheMatchInfoDataKey, &notPrefixCacheMatchInfo{})
+	notTokenized := func() *scheduling.InferenceRequest {
+		return completionsRequestWithPrompt(fwkrequest.Prompt{Raw: "not tokenized"})
+	}
+
+	const (
+		viaDisaggregate = "disaggregate"
+		viaPreRequest   = "PreRequest"
+	)
+	tests := []struct {
+		name            string
+		nonCachedTokens int
+		request         *scheduling.InferenceRequest
+		endpoint        scheduling.Endpoint
+		calls           []string
+		want            map[string]float64
+	}{
+		{name: "prompt_not_tokenized", nonCachedTokens: 5, request: notTokenized(), endpoint: makeTestEndpoint(0),
+			calls: []string{viaDisaggregate}, want: map[string]float64{"not_tokenized": 1}},
+		{name: "valid_tokens_without_prefix_cache_state", nonCachedTokens: 5, request: makeRequestWithTokens(100), endpoint: makeTestEndpointBase(),
+			calls: []string{viaDisaggregate}, want: map[string]float64{"no_prefix_info": 1}},
+		{name: "prefix_cache_state_of_wrong_type", nonCachedTokens: 5, request: makeRequestWithTokens(100), endpoint: wrongType,
+			calls: []string{viaDisaggregate}, want: map[string]float64{"invalid_prefix_info": 1}},
+		{name: "nil_endpoint", nonCachedTokens: 5, request: makeRequestWithTokens(10), endpoint: nil,
+			calls: []string{viaDisaggregate}, want: map[string]float64{"other": 1}},
+		{name: "standalone_conditional_decode_counts_in_prerequest", nonCachedTokens: 5, request: notTokenized(), endpoint: makeTestEndpoint(0),
+			calls: []string{viaPreRequest}, want: map[string]float64{"not_tokenized": 1}},
+		{name: "prerequest_reusing_the_memoized_failure_does_not_count_again", nonCachedTokens: 5, request: notTokenized(), endpoint: makeTestEndpoint(0),
+			calls: []string{viaDisaggregate, viaPreRequest}, want: map[string]float64{"not_tokenized": 1}},
+		{name: "repeated_disaggregate_counts_once", nonCachedTokens: 5, request: notTokenized(), endpoint: makeTestEndpoint(0),
+			calls: []string{viaDisaggregate, viaDisaggregate}, want: map[string]float64{"not_tokenized": 1}},
+		{name: "decider_disabled_is_not_an_error", nonCachedTokens: 0, request: notTokenized(), endpoint: makeTestEndpointBase(),
+			calls: []string{viaDisaggregate, viaPreRequest}, want: map[string]float64{}},
+		{name: "short_prompt_is_not_an_error", nonCachedTokens: 20, request: makeRequestWithTokens(10), endpoint: makeTestEndpointBase(),
+			calls: []string{viaDisaggregate}, want: map[string]float64{}},
+		{name: "cached_prefix_is_not_an_error", nonCachedTokens: 5, request: makeRequestWithTokens(10), endpoint: makeTestEndpoint(8),
+			calls: []string{viaDisaggregate}, want: map[string]float64{}},
+		{name: "remote_prefill_is_not_an_error", nonCachedTokens: 5, request: makeRequestWithTokens(10), endpoint: makeTestEndpoint(0),
+			calls: []string{viaDisaggregate, viaPreRequest}, want: map[string]float64{}},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The counter is package-global; reset so -count>1 does not accumulate.
+			LlmdPrefixPDDeciderErrorsCount.Reset()
+			registry := prometheus.NewRegistry()
+			handle := fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(registry))
+			pluginName := fmt.Sprintf("prefix-errors-%d", i)
+			raw := json.RawMessage(fmt.Sprintf(`{"nonCachedTokens":%d}`, tt.nonCachedTokens))
+			p, err := PrefixBasedPDDeciderPluginFactory(pluginName, fwkplugin.StrictDecoder(raw), handle)
+			require.NoError(t, err)
+			decider := p.(*PrefixBasedPDDecider)
+
+			req := withHeaders(tt.request, map[string]string{"prefer": "if-available"})
+			for _, call := range tt.calls {
+				if call == viaPreRequest {
+					require.NoError(t, decider.PreRequest(ctx, req, resultWithEndpoint(tt.endpoint)))
+				} else {
+					decider.disaggregate(ctx, req, tt.endpoint)
+				}
+			}
+			assert.Equal(t, tt.want, prefixDeciderErrors(t, registry, pluginName))
+		})
+	}
 }
 
 func TestWithName(t *testing.T) {

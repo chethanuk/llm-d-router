@@ -1139,6 +1139,24 @@ endpoint are failing.
     failing. Compare `llm_d_epp_per_endpoint_nixl_failed_transfers_total` across decode endpoints
     and check the NIXL path between the prefill and decode pools.
 
+#### `prefix-based-pd-decider`
+
+This plugin records gate evaluations it could not complete.
+
+#### `llm_d_epp_prefix_pd_decider_errors_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `plugin_name`: the `prefix-based-pd-decider` plugin instance
+    *   `reason`: `not_tokenized`, `no_prefix_info` (no `PrefixCacheMatchInfo` on the decode
+        endpoint), `invalid_prefix_info` (that attribute has an unexpected type), or `other`
+*   **Description:** Counts failed gate evaluations, once per request. Remote prefill is skipped,
+    or a conditional-decode (`Prefer: if-available`) request is forwarded.
+*   **Actionability:** `not_tokenized`: check `llm_d_epp_token_producer_render_failures_total`.
+    It also has a steady baseline when the token-producer cannot tokenize a request by design,
+    for example the `passthrough` backend with a text prompt. `no_prefix_info` or
+    `invalid_prefix_info`: check the producer named by `prefixMatchInfoProducerName`.
+
 #### `disaggregatedset-rollout-screener`
 
 This Alpha plugin records revision-match failures and revision-gating state.

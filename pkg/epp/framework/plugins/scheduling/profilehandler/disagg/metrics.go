@@ -64,6 +64,19 @@ var (
 		},
 		[]string{"plugin_name"},
 	)
+
+	// LlmdPrefixPDDeciderErrorsCount records prefix-based-pd-decider gate
+	// evaluations that failed, by reason. Memoized reuse is not counted.
+	LlmdPrefixPDDeciderErrorsCount = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "prefix_pd_decider_errors_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Total number of prefix-based-pd-decider gate evaluations that failed; remote prefill was skipped or the conditional-decode request was forwarded",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"plugin_name", "reason"},
+	)
 )
 
 func registerMetrics(registerer prometheus.Registerer) error {
@@ -74,6 +87,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 		LlmdDisaggDecisionCount,
 		LlmdKVCompatDeclinedCount,
 		LlmdNixlHealthDeclinedCount,
+		LlmdPrefixPDDeciderErrorsCount,
 	} {
 		if err := registerer.Register(collector); err != nil {
 			var alreadyRegistered prometheus.AlreadyRegisteredError
@@ -126,4 +140,10 @@ func recordKVCompatDeclined(pluginName string) {
 // recordNixlHealthDeclined increments the counter of remote prefill declined for failing NIXL transfers.
 func recordNixlHealthDeclined(pluginName string) {
 	LlmdNixlHealthDeclinedCount.WithLabelValues(pluginName).Inc()
+}
+
+// recordPrefixPDDeciderError increments the counter of failed
+// prefix-based-pd-decider gate evaluations.
+func recordPrefixPDDeciderError(pluginName, reason string) {
+	LlmdPrefixPDDeciderErrorsCount.WithLabelValues(pluginName, reason).Inc()
 }

@@ -39,6 +39,29 @@ const (
 	PrefixBasedPDDeciderPluginType = "prefix-based-pd-decider"
 )
 
+// Sentinel errors for the gate inputs that can be missing, so a failed
+// evaluation is counted under a bounded reason label.
+var (
+	errPromptNotTokenized        = errors.New("prompt not tokenized")
+	errPrefixCacheStateMissing   = errors.New("unable to read prefix cache state")
+	errPrefixCacheStateWrongType = errors.New("prefix cache match info has unexpected type")
+)
+
+// evaluationErrorReason maps a gate evaluation error to the reason label of
+// llm_d_epp_prefix_pd_decider_errors_total.
+func evaluationErrorReason(err error) string {
+	switch {
+	case errors.Is(err, errPromptNotTokenized):
+		return "not_tokenized"
+	case errors.Is(err, errPrefixCacheStateMissing):
+		return "no_prefix_info"
+	case errors.Is(err, errPrefixCacheStateWrongType):
+		return "invalid_prefix_info"
+	default:
+		return "other"
+	}
+}
+
 // PrefixBasedPDDeciderConfig holds the configuration for the prefixBasedPDDecider plugin.
 type PrefixBasedPDDeciderConfig struct {
 	// NonCachedTokens non cached minimum tokens that triggers disaggregated PD
@@ -111,6 +134,13 @@ func PrefixBasedPDDeciderPluginFactory(name string, rawParameters *json.Decoder,
 	decider, err := NewPrefixBasedPDDecider(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s plugin: %w", PrefixBasedPDDeciderPluginType, err)
+	}
+	// Register here too: a standalone conditional-decode deployment has no
+	// disagg-profile-handler to register the disagg metrics.
+	if handle != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, err
+		}
 	}
 
 	return decider.WithName(name), nil
@@ -240,7 +270,8 @@ func (d *PrefixBasedPDDecider) disaggregate(ctx context.Context, request *schedu
 // soft-fail on error — disaggregate returns false, PreRequest forwards.
 //
 // The outcome is memoized on the request: disaggregate populates it during
-// scheduling, and PreRequest reuses it without recomputing.
+// scheduling, and PreRequest reuses it without recomputing. A failed
+// evaluation is counted here, once per request, whichever caller runs first.
 func (d *PrefixBasedPDDecider) needsRemotePrefill(ctx context.Context, request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) (bool, error) {
 	if request == nil {
 		return false, errors.New("request is nil")
@@ -249,6 +280,9 @@ func (d *PrefixBasedPDDecider) needsRemotePrefill(ctx context.Context, request *
 		return cached.needs, cached.err
 	}
 	needs, err := d.computeNeedsRemotePrefill(ctx, request, endpoint)
+	if err != nil {
+		recordPrefixPDDeciderError(d.typedName.Name, evaluationErrorReason(err))
+	}
 	request.PutAttribute(remotePrefillDecisionAttributeKey, remotePrefillDecision{needs: needs, err: err})
 	return needs, err
 }
@@ -283,11 +317,11 @@ func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, re
 	}
 	prefixInfoRaw, ok := endpoint.Get(d.prefixMatchInfoDK)
 	if !ok || prefixInfoRaw == nil {
-		return false, fmt.Errorf("unable to read prefix cache state for %s", d.prefixMatchInfoDK)
+		return false, fmt.Errorf("%w for %s", errPrefixCacheStateMissing, d.prefixMatchInfoDK)
 	}
 	info, ok := prefixInfoRaw.(*attrprefix.PrefixCacheMatchInfo)
 	if !ok {
-		return false, fmt.Errorf("prefix cache match info from %s has unexpected type: %T",
+		return false, fmt.Errorf("%w from %s: %T", errPrefixCacheStateWrongType,
 			d.prefixMatchInfoDK, prefixInfoRaw)
 	}
 	hitPrefixTokens := info.CachedBlockCount() * info.BlockSizeTokens()
@@ -307,7 +341,7 @@ func getUserInputLenInTokens(request *scheduling.InferenceRequest) (int, error) 
 		return 0, errors.New("request or request body is nil")
 	}
 	if request.Body.TokenizedRequest == nil {
-		return 0, errors.New("prompt not tokenized")
+		return 0, errPromptNotTokenized
 	}
 	return request.Body.TokenizedRequest.TokenCount(), nil
 }
