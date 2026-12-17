@@ -1749,10 +1749,12 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
       fi
       client_regex=$("${YQ}" -N "${client_envoy_expr} | .[0].match.safe_regex.regex" "${client_output}") || exit 1
       if ! CLIENT_REGEX="${client_regex}" EXTENDED="${extended}" "${YQ}" -ne '
-        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content"]
+        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/responses/render", "/v1/responses/render/",
+          "/v1/videos/job", "/v1/videos/job/content"]
          | all_c(test(strenv(CLIENT_REGEX))))
         and (["/pause_generation", "/v1/load_lora_adapter", "/health_generate", "/metrics", "/v1/videos/job/other",
-              "/v1/exampleXextension", "/vllm.grpc.engine.VllmEngine/Embed", "/grpc.health.v1.Health/Watch"]
+              "/v1/exampleXextension", "/vllm.grpc.engine.VllmEngine/Embed", "/grpc.health.v1.Health/Watch",
+              "/v1/responses/render/extra"]
          | any_c(test(strenv(CLIENT_REGEX))) | not)
         and (["/v1/example.extension", "/example.v1.Service/Predict", "/google.cloud.aiplatform.v1beta1.PredictionService/ChatCompletions"]
          | all_c(test(strenv(CLIENT_REGEX)) == env(EXTENDED)))

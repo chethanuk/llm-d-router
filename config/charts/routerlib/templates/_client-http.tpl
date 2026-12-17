@@ -12,7 +12,7 @@ Keep the HTTP defaults in sync with pkg/common/request/http_paths.go.
     "/v1/models" "/openai/v1/models"
     "/v1/chat/completions" "/v1/chat/completions/" "/v1/chat/completions/render"
     "/v1/completions" "/v1/completions/" "/v1/completions/render"
-    "/v1/responses" "/v1/responses/" "/v1/responses/compact" "/v1/responses/input_tokens"
+    "/v1/responses" "/v1/responses/" "/v1/responses/compact" "/v1/responses/input_tokens" "/v1/responses/render" "/v1/responses/render/"
     "/v1/conversations" "/v1/decisions" "/v1/systemone"
     "/v1/messages" "/v1/messages/" "/v1/messages/count_tokens" "/v1/messages/render" "/v1/messages/batches"
     "/v1/embeddings" "/v1/files"

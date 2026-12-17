@@ -134,6 +134,7 @@ func (p *OpenAIParser) Claims() fwkrh.Claims {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,
@@ -160,7 +161,8 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 // ParseRequest parses the request body and headers and returns a map representation.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
-	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") {
+	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
+		request.MatchPathSuffix(path, responsesAPI+"/render") {
 		return parserutil.ParseRenderRequest(body)
 	}
 	apiType := determineAPITypeFromPath(path)
@@ -269,7 +271,8 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
 	m, ok := payload.(request.PayloadMap)
 	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
-		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, responsesAPI+"/render") {
 		return payload, false
 	}
 	var apiType reqcommon.APIType
@@ -448,12 +451,13 @@ func extractUsageHeaders(headers map[string]string) *request.Usage {
 // determineAPITypeFromPath determines the API type based on the request path.
 // The suffix-based matching supports both standard OpenAI paths (e.g. /v1/chat/completions)
 // and provider-specific paths (e.g. Vertex AI's /v1/projects/.../chat/completions).
-// Sub-paths /render under chat-completions and completions share the parent's body schema.
+// Sub-paths /render under chat-completions, completions and responses share the parent's body schema.
 func determineAPITypeFromPath(path string) string {
 	if request.MatchPathSuffix(path, "/conversations") {
 		return conversationsAPI
 	}
-	if request.MatchPathSuffix(path, "/responses") {
+	if request.MatchPathSuffix(path, "/responses") ||
+		request.MatchPathSuffix(path, "/responses/render") {
 		return responsesAPI
 	}
 	if request.MatchPathSuffix(path, "/chat/completions") ||
