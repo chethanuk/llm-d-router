@@ -810,6 +810,8 @@ func (s *Server) executeNIXLV2WriteParallel(
 	// commit() (prefill succeeded -> flush + stream on) or abort() (prefill
 	// failed -> discard); it never writes to the client directly.
 	dcw := newDeferredCommitWriter()
+	// dcw judges status only; this wrapper also sees an SSE error event after 200.
+	dcwCapture, dcwStatus := captureStreamStatus(dcw)
 	var finalizeDecodeWriter func() error
 
 	// Prefill goroutine: body is buffered so it can be returned to the client
@@ -885,14 +887,14 @@ func (s *Server) executeNIXLV2WriteParallel(
 			}
 		}()
 		// The request goroutine reads the aggregate only after decodeDone closes.
-		dataParallelUsed := s.forwardDataParallel && s.dataParallelHandler(dcw, dreq, func() {
+		dataParallelUsed := s.forwardDataParallel && s.dataParallelHandler(dcwCapture, dreq, func() {
 			leg.observeDecodeSpan(decodeSpan)
 		})
 		decodeSpan.SetAttributes(semconv.LLMDPDProxyDecodeDataParallel(dataParallelUsed))
 		if !dataParallelUsed {
 			decodeSpan.SetAttributes(semconv.LLMDPDProxyDecodeTarget(s.config.DecoderURL.Host))
 			leg.observeDecodeSpan(decodeSpan)
-			s.decoderProxy.ServeHTTP(dcw, dreq)
+			s.decoderProxy.ServeHTTP(dcwCapture, dreq)
 		}
 		decodeSpan.SetAttributes(semconv.LLMDPDProxyDecodeDurationMs(float64(time.Since(decodeStartedAt).Milliseconds())))
 	}()
@@ -984,7 +986,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 	// sampled on the KV-wait timeout, where decode waited the full timeout.
 	if !clientResponded {
 		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
-		if decodeAborted.Load() || dcw.failed() || finalizeErr != nil {
+		if decodeAborted.Load() || dcw.failed() || dcwStatus.streamFailed() || finalizeErr != nil {
 			observeStageError(r.Context(), routing.StageDecode)
 		}
 	} else if decodeTimedOut {

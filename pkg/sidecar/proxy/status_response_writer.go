@@ -164,7 +164,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 
 // captureStreamStatus is captureResponseStatus that also scans an
 // event-stream body for an error event, reported by streamFailed. Only the
-// serial decode stages use it; other callers keep the plain status capture.
+// decode stages use it; other callers keep the plain status capture.
 func captureStreamStatus(w http.ResponseWriter) (http.ResponseWriter, *responseStatus) {
 	writer, s := captureResponseStatus(w)
 	s.observeStream = true

@@ -17,12 +17,15 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 const (
@@ -150,13 +154,14 @@ func assertDecodeSpanFailed(t *testing.T, spans []sdktrace.ReadOnlySpan, want bo
 
 // newStreamErrorProxy returns a proxy whose decoder streams an error event
 // after 200, with a prefill server that answers prefillBody.
-func newStreamErrorProxy(t *testing.T, prefillBody string) (*Server, string) {
+func newStreamErrorProxy(t *testing.T, prefillBody string, cfg Config) (*Server, string) {
 	t.Helper()
 	prefill := httptest.NewServer(statusHandler(http.StatusOK, prefillBody))
 	t.Cleanup(prefill.Close)
 	prefillURL, err := url.Parse(prefill.URL)
 	require.NoError(t, err)
-	s := NewProxy(Config{Port: "0", DecoderURL: prefillURL})
+	cfg.Port, cfg.DecoderURL = "0", prefillURL
+	s := NewProxy(cfg)
 	s.logger = log.Log
 	s.decoderProxy = sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone)
 	return s, prefillURL.Host
@@ -175,7 +180,7 @@ func TestStreamedDecodeErrorEventSerialDecodePaths(t *testing.T) {
 
 	t.Run("p2p_serial", func(t *testing.T) {
 		spans := recordSpans(t)
-		s, host := newStreamErrorProxy(t, `{"kv_transfer_params":{}}`)
+		s, host := newStreamErrorProxy(t, `{"kv_transfer_params":{}}`, Config{})
 		before := snapshotStageMetrics(t)
 		rw := httptest.NewRecorder()
 		s.handleP2P(rw, streamingChatRequest(t), host,
@@ -189,7 +194,7 @@ func TestStreamedDecodeErrorEventSerialDecodePaths(t *testing.T) {
 
 	// This path has no decode span.
 	t.Run("shared_storage_serial", func(t *testing.T) {
-		s, host := newStreamErrorProxy(t, chatResponse("", "length", 1, 1))
+		s, host := newStreamErrorProxy(t, chatResponse("", "length", 1, 1), Config{})
 		before := snapshotStageMetrics(t)
 		rw := httptest.NewRecorder()
 		s.handleSharedStorage(rw, streamingChatRequest(t), host, reqcommon.APITypeChatCompletions)
@@ -197,5 +202,84 @@ func TestStreamedDecodeErrorEventSerialDecodePaths(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rw.Code)
 		assert.Equal(t, sseRoleChunk+sseErrorEvent+sseDone, rw.Body.String())
 		assert.Equal(t, wantDelta, snapshotStageMetrics(t).delta(before))
+	})
+}
+
+// The parallel paths also count an error event after 200 as a decode error, and
+// stop prefill as they do for a decode 5xx.
+func TestStreamedDecodeErrorEventParallelDecodePaths(t *testing.T) {
+	wantDelta := stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}
+
+	// MoRI-IO parallel dispatch buffers decode in a deferredCommitWriter and
+	// commits it once prefill succeeds. This path sets no decode span status.
+	t.Run("moriio_parallel_dispatch", func(t *testing.T) {
+		s, host := newStreamErrorProxy(t, `{}`, Config{
+			KVConnector:                constants.KVConnectorNIXLV2,
+			MoRIIOWriteMode:            true,
+			MoRIIOParallelDispatch:     true,
+			MoRIIODecodePodIP:          "127.0.0.1",
+			MoRIIODecodeNotifyPort:     61005,
+			MoRIIODecodeHandshakePort:  6301,
+			MoRIIOPrefillNotifyPort:    61006,
+			MoRIIOPrefillHandshakePort: 6302,
+			MoRIIOTPSize:               1,
+			MoRIIODPSize:               1,
+		})
+		before := snapshotStageMetrics(t)
+		rw := httptest.NewRecorder()
+		s.handleNIXLV2(rw, streamingChatRequest(t), host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+		assert.Equal(t, http.StatusOK, rw.Code)
+		assert.Equal(t, sseRoleChunk+sseErrorEvent+sseDone, rw.Body.String())
+		assert.Equal(t, wantDelta, snapshotStageMetrics(t).delta(before))
+	})
+
+	// The error event makes decodeFailed() true, so the still-running prefill
+	// is cancelled instead of running to the 30s grace period.
+	t.Run("concurrent_non_streaming_cancels_prefill", func(t *testing.T) {
+		spans := recordSpans(t)
+		prefill := newHeldPrefill(t)
+		decoder := sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone)
+		held := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-prefill.started
+			decoder.ServeHTTP(w, r)
+		})
+		assert.Equal(t, wantDelta, runConcurrentPDAgainst(context.Background(), t, prefill, held, nil))
+		assertDecodeSpanFailed(t, spans.Ended(), true)
+	})
+
+	// A streaming request holds decode output until prefill's outcome. An error
+	// event commits decode's response and cancels prefill, as a 5xx does,
+	// instead of waiting out the grace period and answering 504.
+	t.Run("concurrent_streaming_commits_decode_error", func(t *testing.T) {
+		spans := recordSpans(t)
+		prefill := newHeldPrefill(t)
+		decoder := sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone)
+		held := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-prefill.started
+			decoder.ServeHTTP(w, r)
+		})
+		decoderURL, err := url.Parse("http://decoder:8000")
+		require.NoError(t, err)
+		s := NewProxy(Config{Port: "0", DecoderURL: decoderURL})
+		s.logger = log.Log
+		s.decoderProxy = held
+
+		body := []byte(`{"model":"m","messages":[],"stream":true}`)
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
+		before := snapshotStageMetrics(t)
+		rw := httptest.NewRecorder()
+		s.runConcurrentPD(rw, req, body, body, prefill.host(), constants.KVConnectorMooncake, true, nil, nil)
+
+		prefill.requireCancelled(t)
+		assert.Equal(t, http.StatusOK, rw.Code)
+		assert.Equal(t, sseRoleChunk+sseErrorEvent+sseDone, rw.Body.String())
+		var delta stageMetrics
+		require.Eventually(t, func() bool {
+			delta = snapshotStageMetrics(t).delta(before)
+			return delta.prefillCount == 1
+		}, concurrentPDTestWait, 10*time.Millisecond, "prefill sample was not recorded")
+		assert.Equal(t, wantDelta, delta)
+		assertDecodeSpanFailed(t, spans.Ended(), true)
 	})
 }
