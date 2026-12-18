@@ -143,6 +143,8 @@ var (
 		reqcommon.FieldReturnTokenIDs:       {},
 		reqcommon.FieldECTransferParams:     {},
 		reqcommon.FieldKVTransferParams:     {},
+		// vLLM's render output; token_offsets has no gRPC field and is dropped.
+		"token_offsets": {},
 	}
 
 	allowedStreamOptionsFields = map[string]struct{}{
@@ -185,6 +187,12 @@ var (
 		reqcommon.FieldPromptLogprobTokenIDs: {},
 		reqcommon.FieldTruncatePromptTokens:  {},
 		"vllm_xargs":                         {},
+		// vLLM's render output; output_kind, skip_clone and output_text_buffer_length have no
+		// gRPC field and are dropped. The worker derives output_text_buffer_length from stop.
+		"output_kind":               {},
+		"skip_clone":                {},
+		"skip_reading_prefix_cache": {},
+		"output_text_buffer_length": {},
 	}
 
 	allowedStructuredOutputsFields = map[string]struct{}{
@@ -651,6 +659,13 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		}
 		if promptLogprobs {
 			promptTokenIDsOpt = true
+		}
+
+		if skip, ok, err := decodeOptionalBoolField(sp, "skip_reading_prefix_cache"); err != nil {
+			return false, err
+		} else if ok && skip {
+			bypassPrefixCache = true
+			hasKV = true
 		}
 
 		if rawXargs, present := sp["vllm_xargs"]; present && rawXargs != nil {
