@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1778,6 +1779,38 @@ func TestConfigFromEnvAcceptsLargestRepresentableSeconds(t *testing.T) {
 
 	if got, want := ConfigFromEnv().FlushInterval, 9223372036*time.Second; got != want {
 		t.Errorf("FlushInterval = %v, want %v", got, want)
+	}
+}
+
+// Empty entries in PREDICTION_SERVER_URL must not become request URLs.
+func TestConfigFromEnvPredictionURLsDropsEmptyEntries(t *testing.T) {
+	const def = "http://localhost:8001"
+	tests := []struct {
+		name  string
+		value string
+		set   bool
+		want  []string
+	}{
+		{"single URL", "http://a:8001", true, []string{"http://a:8001"}},
+		{"two URLs", "http://a:8001,http://b:8001", true, []string{"http://a:8001", "http://b:8001"}},
+		{"double comma", "http://a:8001,,http://b:8001", true, []string{"http://a:8001", "http://b:8001"}},
+		{"trailing comma", "http://a:8001,http://b:8001,", true, []string{"http://a:8001", "http://b:8001"}},
+		{"leading comma", ",http://a:8001", true, []string{"http://a:8001"}},
+		{"whitespace-only part", "http://a:8001, ,http://b:8001", true, []string{"http://a:8001", "http://b:8001"}},
+		{"all empty", ", ,", true, []string{def}},
+		{"unset", "", false, []string{def}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.set {
+				t.Setenv("PREDICTION_SERVER_URL", tc.value)
+			} else {
+				t.Setenv("PREDICTION_SERVER_URL", "")
+			}
+			if got := ConfigFromEnv().PredictionURLs; !slices.Equal(got, tc.want) {
+				t.Errorf("PredictionURLs = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
