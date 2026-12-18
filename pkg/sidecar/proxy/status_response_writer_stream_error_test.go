@@ -1,0 +1,201 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package proxy
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+)
+
+const (
+	sseRoleChunk  = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"
+	sseTokenChunk = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	sseStopChunk  = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+	// The event vLLM writes when generation fails after the response started
+	// (chat_completion/serving.py, GenerationError).
+	sseErrorEvent = "data: {\"error\":{\"message\":\"Internal server error\",\"type\":\"InternalServerError\",\"param\":null,\"code\":500}}\n\n"
+	sseDone       = "data: [DONE]\n\n"
+)
+
+// sseDecoder answers 200 text/event-stream and writes each chunk in its own
+// flushed write, the way a model server streams after committing headers.
+func sseDecoder(contentType string, chunks ...string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		for _, c := range chunks {
+			_, _ = io.WriteString(w, c)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	})
+}
+
+// A decode response that commits 200 and then reports a failure as an SSE
+// error event is a failed decode, as the EPP already classifies it.
+func TestHandleNIXLV2SerialStreamedDecodeErrorEvent(t *testing.T) {
+	errorEventSplit := sseErrorEvent[:17] // cut inside the JSON payload
+	tests := []struct {
+		name        string
+		decoder     http.Handler
+		wantBody    string
+		wantDecodeE float64
+	}{
+		{
+			name:        "normal_stream_is_not_a_decode_error",
+			decoder:     sseDecoder("text/event-stream", sseRoleChunk, sseTokenChunk, sseStopChunk, sseDone),
+			wantBody:    sseRoleChunk + sseTokenChunk + sseStopChunk + sseDone,
+			wantDecodeE: 0,
+		},
+		{
+			name:        "error_event_after_role_chunk",
+			decoder:     sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone),
+			wantBody:    sseRoleChunk + sseErrorEvent + sseDone,
+			wantDecodeE: 1,
+		},
+		{
+			name:        "error_event_after_generated_tokens_charset_parameter",
+			decoder:     sseDecoder("text/event-stream; charset=utf-8", sseRoleChunk, sseTokenChunk, sseErrorEvent, sseDone),
+			wantBody:    sseRoleChunk + sseTokenChunk + sseErrorEvent + sseDone,
+			wantDecodeE: 1,
+		},
+		{
+			name:        "error_event_split_across_writes",
+			decoder:     sseDecoder("text/event-stream", sseRoleChunk, errorEventSplit, sseErrorEvent[17:], sseDone),
+			wantBody:    sseRoleChunk + sseErrorEvent + sseDone,
+			wantDecodeE: 1,
+		},
+		{
+			name: "crlf_line_endings",
+			decoder: sseDecoder("text/event-stream",
+				strings.ReplaceAll(sseRoleChunk, "\n", "\r\n"), strings.ReplaceAll(sseErrorEvent, "\n", "\r\n")),
+			wantBody:    strings.ReplaceAll(sseRoleChunk+sseErrorEvent, "\n", "\r\n"),
+			wantDecodeE: 1,
+		},
+		{
+			name:        "two_error_events_count_once",
+			decoder:     sseDecoder("text/event-stream", sseErrorEvent, sseErrorEvent, sseDone),
+			wantBody:    sseErrorEvent + sseErrorEvent + sseDone,
+			wantDecodeE: 1,
+		},
+		{
+			// The same error bytes under another content type are not scanned.
+			name:        "sse_error_bytes_without_event_stream_content_type",
+			decoder:     sseDecoder("application/json", sseRoleChunk, sseErrorEvent, sseDone),
+			wantBody:    sseRoleChunk + sseErrorEvent + sseDone,
+			wantDecodeE: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: prefillURL})
+			s.logger = log.Log
+			s.decoderProxy = tt.decoder
+
+			body := textChatBody()
+			body["stream"] = true
+			spans := recordSpans(t)
+			before := snapshotStageMetrics(t)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, chatRequest(t, body), prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, http.StatusOK, rw.Code)
+			assert.Equal(t, tt.wantBody, rw.Body.String(), "client bytes must pass through unchanged")
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: tt.wantDecodeE},
+				snapshotStageMetrics(t).delta(before))
+			assertDecodeSpanFailed(t, spans.Ended(), tt.wantDecodeE == 1)
+		})
+	}
+}
+
+func assertDecodeSpanFailed(t *testing.T, spans []sdktrace.ReadOnlySpan, want bool) {
+	t.Helper()
+	decode := newSpanTree(t, spans).span(t, "decode")
+	assert.Equal(t, want, decode.Status().Code == codes.Error, "decode span status: %v", decode.Status())
+}
+
+// newStreamErrorProxy returns a proxy whose decoder streams an error event
+// after 200, with a prefill server that answers prefillBody.
+func newStreamErrorProxy(t *testing.T, prefillBody string) (*Server, string) {
+	t.Helper()
+	prefill := httptest.NewServer(statusHandler(http.StatusOK, prefillBody))
+	t.Cleanup(prefill.Close)
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+	s := NewProxy(Config{Port: "0", DecoderURL: prefillURL})
+	s.logger = log.Log
+	s.decoderProxy = sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone)
+	return s, prefillURL.Host
+}
+
+func streamingChatRequest(t *testing.T) *http.Request {
+	t.Helper()
+	body := textChatBody()
+	body["stream"] = true
+	return chatRequest(t, body)
+}
+
+// Each serial HTTP decode path counts an error event after 200 as a decode error.
+func TestStreamedDecodeErrorEventSerialDecodePaths(t *testing.T) {
+	wantDelta := stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}
+
+	t.Run("p2p_serial", func(t *testing.T) {
+		spans := recordSpans(t)
+		s, host := newStreamErrorProxy(t, `{"kv_transfer_params":{}}`)
+		before := snapshotStageMetrics(t)
+		rw := httptest.NewRecorder()
+		s.handleP2P(rw, streamingChatRequest(t), host,
+			p2pRouting{prefill: &p2pPeer{host: "127.0.0.1", port: p2pConnectorPort}}, reqcommon.APITypeChatCompletions)
+
+		assert.Equal(t, http.StatusOK, rw.Code)
+		assert.Equal(t, sseRoleChunk+sseErrorEvent+sseDone, rw.Body.String())
+		assert.Equal(t, wantDelta, snapshotStageMetrics(t).delta(before))
+		assertDecodeSpanFailed(t, spans.Ended(), true)
+	})
+
+	// This path has no decode span.
+	t.Run("shared_storage_serial", func(t *testing.T) {
+		s, host := newStreamErrorProxy(t, chatResponse("", "length", 1, 1))
+		before := snapshotStageMetrics(t)
+		rw := httptest.NewRecorder()
+		s.handleSharedStorage(rw, streamingChatRequest(t), host, reqcommon.APITypeChatCompletions)
+
+		assert.Equal(t, http.StatusOK, rw.Code)
+		assert.Equal(t, sseRoleChunk+sseErrorEvent+sseDone, rw.Body.String())
+		assert.Equal(t, wantDelta, snapshotStageMetrics(t).delta(before))
+	})
+}

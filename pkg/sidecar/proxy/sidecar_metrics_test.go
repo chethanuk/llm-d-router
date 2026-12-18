@@ -293,7 +293,9 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 		body          func() map[string]any
 		encoderStatus int
 		decoderStatus int
+		decoder       http.Handler
 		wantCode      int
+		wantBody      string
 		wantDecoder   bool
 		wantDelta     stageMetrics
 	}{
@@ -332,6 +334,16 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 			wantDecoder:   true,
 			wantDelta:     stageMetrics{encodeCount: 1, decodeCount: 1, decodeErrors: 1},
 		},
+		{
+			name:          "decoder error event after 200 records decode error",
+			body:          imageBody,
+			encoderStatus: http.StatusOK,
+			decoder:       sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone),
+			wantCode:      http.StatusOK,
+			wantBody:      sseRoleChunk + sseErrorEvent + sseDone,
+			wantDecoder:   true,
+			wantDelta:     stageMetrics{encodeCount: 1, decodeCount: 1, decodeErrors: 1},
+		},
 	}
 
 	for _, c := range connectors {
@@ -347,8 +359,12 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 				s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "10.0.0.9"})
 				s.logger = log.Log
 				decoderCalled := false
-				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					decoderCalled = true
+					if o.decoder != nil {
+						o.decoder.ServeHTTP(w, r)
+						return
+					}
 					w.WriteHeader(o.decoderStatus)
 				})
 
@@ -359,6 +375,9 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 				c.handle(s)(rw, req, "", []string{encoderURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
 
 				assert.Equal(t, o.wantCode, rw.Code)
+				if o.wantBody != "" {
+					assert.Equal(t, o.wantBody, rw.Body.String())
+				}
 				assert.Equal(t, o.wantDecoder, decoderCalled)
 				assert.Equal(t, o.wantDelta, snapshotStageMetrics(t).delta(before))
 			})

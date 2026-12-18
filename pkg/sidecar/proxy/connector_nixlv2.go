@@ -490,7 +490,7 @@ retryLoop:
 	if trace := logger.V(logging.TRACE); trace.Enabled() {
 		trace.Info("sending request to decoder", logBodyBytesKey, dbodyLen)
 	}
-	statusWriter, decodeStatus := captureResponseStatus(w)
+	statusWriter, decodeStatus := captureStreamStatus(w)
 	decodeWriter, finalizeDecodeWriter := wrapDecodeWriter(statusWriter, pCachedTokens, pCreatedCacheTokens, streamingEnabled)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
@@ -519,7 +519,7 @@ retryLoop:
 
 	decodeDuration := time.Since(decodeStart)
 	observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
-	if decodeStatus.failed() {
+	if decodeStatus.failed() || decodeStatus.streamFailed() {
 		observeStageError(r.Context(), routing.StageDecode)
 		decodeSpan.SetStatus(codes.Error, "decode request failed")
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/felixge/httpsnoop"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
@@ -97,6 +98,17 @@ type responseStatus struct {
 	statusCode   int
 	bytesWritten int64
 	writeFailed  bool
+	// observeStream turns on the event-stream scan; see captureStreamStatus.
+	observeStream bool
+	// streamErrored records that an event-stream body carried an error event
+	// after the status was committed, the way vLLM and SGLang report a
+	// failure once a streamed response has started.
+	streamErrored bool
+	// sseCarry holds the partial last line of an event-stream body, so an
+	// error event split across writes is still seen whole. sseSkip drops a
+	// line longer than reqcommon.MaxSSELineBytes up to its newline.
+	sseCarry []byte
+	sseSkip  bool
 }
 
 // captureResponseStatus wraps w so writes pass straight through while being
@@ -125,11 +137,18 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 				if err != nil {
 					s.writeFailed = true
 				}
+				s.observeEventStream(b[:n])
 				return n, err
 			}
 		},
 		ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 			return func(src io.Reader) (int64, error) {
+				if s.observeStream {
+					src = io.TeeReader(src, writerFunc(func(b []byte) (int, error) {
+						s.observeEventStream(b)
+						return len(b), nil
+					}))
+				}
 				s.implicitOK()
 				n, err := next(src)
 				s.bytesWritten += n
@@ -141,6 +160,69 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 		},
 	})
 	return writer, s
+}
+
+// captureStreamStatus is captureResponseStatus that also scans an
+// event-stream body for an error event, reported by streamFailed. Only the
+// serial decode stages use it; other callers keep the plain status capture.
+func captureStreamStatus(w http.ResponseWriter) (http.ResponseWriter, *responseStatus) {
+	writer, s := captureResponseStatus(w)
+	s.observeStream = true
+	return writer, s
+}
+
+// writerFunc adapts a function to io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+// observeEventStream scans the bytes of an event-stream body for an error
+// payload, one physical line at a time, with the classifier the EPP uses. Like
+// the EPP it does not join a multi-line data: field.
+func (s *responseStatus) observeEventStream(b []byte) {
+	if !s.observeStream || s.streamErrored || len(b) == 0 || !reqcommon.IsEventStream(s.header.Get("Content-Type")) {
+		return
+	}
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			// Check the cap before appending, so an oversized line is never copied.
+			if s.sseSkip || len(b) > reqcommon.MaxSSELineBytes-len(s.sseCarry) {
+				s.sseCarry, s.sseSkip = nil, true
+			} else {
+				s.sseCarry = append(s.sseCarry, b...)
+			}
+			return
+		}
+		line := b[:i+1]
+		b = b[i+1:]
+		if s.sseSkip {
+			s.sseSkip = false
+			continue
+		}
+		// Like the EPP, drop a line over the cap however the writes split it.
+		if len(s.sseCarry)+i > reqcommon.MaxSSELineBytes {
+			s.sseCarry = nil
+			continue
+		}
+		if len(s.sseCarry) > 0 {
+			line = append(s.sseCarry, line...)
+			s.sseCarry = nil
+		}
+		if reqcommon.SSEChunkErrorStatus(line) != 0 {
+			s.streamErrored, s.sseCarry = true, nil
+			return
+		}
+	}
+}
+
+// streamFailed reports whether an event-stream body carried an error event,
+// including one on a last line the server did not terminate.
+func (s *responseStatus) streamFailed() bool {
+	if !s.streamErrored && len(s.sseCarry) > 0 && reqcommon.SSEChunkErrorStatus(s.sseCarry) != 0 {
+		s.streamErrored, s.sseCarry = true, nil
+	}
+	return s.streamErrored
 }
 
 func (s *responseStatus) implicitOK() {

@@ -203,12 +203,8 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
 }
 
-// maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
-// because response.completed repeats the request's instructions and tools plus all output.
-const maxSSELineBytes = 4 << 20
-
 // completeSSELines returns only whole lines, carrying a partial last line to the next chunk.
-// A line longer than maxSSELineBytes is dropped up to its newline, its usage salvaged.
+// A line longer than reqcommon.MaxSSELineBytes is dropped up to its newline, its usage salvaged.
 func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte, endOfStream bool) []byte {
 	if reqCtx.sseLineDiscarding {
 		lineEnd := bytes.IndexByte(chunk, '\n')
@@ -222,7 +218,7 @@ func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte,
 	}
 	lineEnd := bytes.LastIndexByte(chunk, '\n')
 	if lineEnd < 0 {
-		if len(reqCtx.sseLineCarry)+len(chunk) > maxSSELineBytes {
+		if len(reqCtx.sseLineCarry)+len(chunk) > reqcommon.MaxSSELineBytes {
 			// This chunk has no newline, so every byte still belongs to the
 			// dropped line. The newline that ends it arrives in a later chunk
 			// and finishes the salvage there.
@@ -253,7 +249,7 @@ func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte,
 	// scan and losing both usages.
 	kept := dropOversizedLines(ctx, reqCtx, data)
 	switch {
-	case len(tail) > maxSSELineBytes:
+	case len(tail) > reqcommon.MaxSSELineBytes:
 		salvageDroppedSSELine(ctx, reqCtx, tail, endOfStream)
 		dropSSELine(ctx, reqCtx, endOfStream)
 	case endOfStream:
@@ -264,10 +260,10 @@ func completeSSELines(ctx context.Context, reqCtx *RequestContext, chunk []byte,
 	return kept
 }
 
-// dropOversizedLines removes the lines of data longer than maxSSELineBytes, copying only when one is dropped.
+// dropOversizedLines removes the lines of data longer than reqcommon.MaxSSELineBytes, copying only when one is dropped.
 // Each dropped line's usage is salvaged first.
 func dropOversizedLines(ctx context.Context, reqCtx *RequestContext, data []byte) []byte {
-	if len(data) <= maxSSELineBytes {
+	if len(data) <= reqcommon.MaxSSELineBytes {
 		return data
 	}
 	var kept []byte
@@ -278,7 +274,7 @@ func dropOversizedLines(ctx context.Context, reqCtx *RequestContext, data []byte
 			end = start + i + 1
 		}
 		line := data[start:end]
-		if len(bytes.TrimSuffix(line, []byte("\n"))) > maxSSELineBytes {
+		if len(bytes.TrimSuffix(line, []byte("\n"))) > reqcommon.MaxSSELineBytes {
 			salvageDroppedSSELine(ctx, reqCtx, line, true)
 			if !dropped {
 				logSSELineDrop(ctx)
@@ -304,7 +300,7 @@ func dropSSELine(ctx context.Context, reqCtx *RequestContext, endOfStream bool) 
 }
 
 func logSSELineDrop(ctx context.Context) {
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized SSE line from response parsing", "limit", maxSSELineBytes)
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized SSE line from response parsing", "limit", reqcommon.MaxSSELineBytes)
 }
 
 // maxUsageFrameBytes caps the partial line held back while a requested usage
@@ -564,7 +560,7 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 // finished in one chunk and sets the completion and total tokens from the sum over
 // every sample seen so far. A sample reported again keeps its latest count.
 // unindexed holds the counts salvaged from final events dropped for exceeding
-// maxSSELineBytes; the salvager reads only meta_info, so those samples have no
+// reqcommon.MaxSSELineBytes; the salvager reads only meta_info, so those samples have no
 // index and are added to the sum rather than lost.
 func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src map[int]int, unindexed int) {
 	if *acc == nil {

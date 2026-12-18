@@ -382,7 +382,7 @@ func (s *Server) runPDPipeline(
 	toolFields, _ := captureInferenceToolCallingRequest(pdRequest, apiType, modifiedBody)
 	defer toolFields.report(r.Context())
 	decodeStart := time.Now()
-	decodeWriter, decodeStatus := captureResponseStatus(w)
+	decodeWriter, decodeStatus := captureStreamStatus(w)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
 	if !s.forwardDataParallel || !s.dataParallelHandler(decodeWriter, pdRequest, func() {
@@ -397,7 +397,7 @@ func (s *Server) runPDPipeline(
 	}
 	decodeReturned = true
 	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
-	if decodeStatus.failed() {
+	if decodeStatus.failed() || decodeStatus.streamFailed() {
 		observeStageError(r.Context(), routing.StageDecode)
 	}
 }

@@ -176,6 +176,28 @@ func TestHandleSharedStorageMetrics(t *testing.T) {
 			wantPrefill:   true,
 			wantDelta:     stageMetrics{prefillCount: 1, decodeCount: 1},
 		},
+		{
+			name:          "streamed decode-first error event after 200 records decode error without prefill",
+			threshold:     true,
+			stream:        true,
+			prefillStatus: http.StatusOK,
+			attempt:       sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone),
+			wantCode:      http.StatusOK,
+			wantBody:      sseRoleChunk + sseErrorEvent + sseDone,
+			wantDelta:     stageMetrics{decodeCount: 1, decodeErrors: 1},
+		},
+		{
+			name:          "streamed decode-first fallback then error event after 200 records one decode error",
+			threshold:     true,
+			stream:        true,
+			prefillStatus: http.StatusOK,
+			attempt:       sseHandler(finishReasonCacheThreshold),
+			final:         sseDecoder("text/event-stream", sseRoleChunk, sseErrorEvent, sseDone),
+			wantCode:      http.StatusOK,
+			wantBody:      sseRoleChunk + sseErrorEvent + sseDone,
+			wantPrefill:   true,
+			wantDelta:     stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1},
+		},
 	}
 
 	for _, tt := range tests {

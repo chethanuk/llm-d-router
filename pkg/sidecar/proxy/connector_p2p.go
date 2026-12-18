@@ -374,7 +374,7 @@ func (s *Server) runSequentialPD(w http.ResponseWriter, r *http.Request, prefill
 	)
 	decodeStart := time.Now()
 
-	decodeWriter, decodeStatus := captureResponseStatus(w)
+	decodeWriter, decodeStatus := captureStreamStatus(w)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
 	leg.serveDecode(decodeCtx, decodeWriter, r, decodeSpan)
@@ -382,7 +382,7 @@ func (s *Server) runSequentialPD(w http.ResponseWriter, r *http.Request, prefill
 
 	decodeDuration := time.Since(decodeStart)
 	observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
-	if decodeStatus.failed() {
+	if decodeStatus.failed() || decodeStatus.streamFailed() {
 		observeStageError(r.Context(), routing.StageDecode)
 		decodeSpan.SetStatus(codes.Error, "decode request failed")
 	}

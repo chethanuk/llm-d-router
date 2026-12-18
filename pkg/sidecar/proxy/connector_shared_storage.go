@@ -54,7 +54,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
 		decodeReq := cloneRequestWithBody(r.Context(), r, original)
 		attemptStart := time.Now()
-		attemptWriter, attemptStatus := captureResponseStatus(w)
+		attemptWriter, attemptStatus := captureStreamStatus(w)
 		attemptReturned := false
 		defer recordDecodeAbort(r.Context(), &attemptReturned, attemptStart)
 		_, _ = toolFields.compareValidatedDispatched(original)
@@ -64,7 +64,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 		// prefill is this request's decode stage.
 		if !needsPrefill {
 			observeStageDuration(r.Context(), routing.StageDecode, time.Since(attemptStart))
-			if err != nil || attemptStatus.failed() {
+			if err != nil || attemptStatus.failed() || attemptStatus.streamFailed() {
 				observeStageError(r.Context(), routing.StageDecode)
 			}
 		}
@@ -72,7 +72,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 			return
 		}
 		if !needsPrefill {
-			logger.V(logging.DEBUG).Info("decode succeeded without prefill")
+			logger.V(logging.DEBUG).Info("decode completed without prefill")
 			return
 		}
 		logger.V(logging.DEBUG).Info("decode failed due to failing to meet the cache hit threshold")
@@ -101,7 +101,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 
 	decodeReq := cloneRequestWithBody(r.Context(), r, decodeRequestBody)
 	decodeStart := time.Now()
-	decodeWriter, decodeStatus := captureResponseStatus(w)
+	decodeWriter, decodeStatus := captureStreamStatus(w)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
 	_, _ = toolFields.compareValidatedDispatched(decodeRequestBody)
@@ -118,7 +118,7 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	}
 	decodeReturned = true
 	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
-	if decodeStatus.failed() {
+	if decodeStatus.failed() || decodeStatus.streamFailed() {
 		observeStageError(r.Context(), routing.StageDecode)
 	}
 }
@@ -242,7 +242,7 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 
 	// No cache_threshold finish reason found, flush buffer and switch to direct mode
 	// to let the rest of the response stream through.
-	logger.V(logging.DEBUG).Info("first response for request shows success without cache_threshold finish reason")
+	logger.V(logging.DEBUG).Info("first response for request has no cache_threshold finish reason")
 	if err := w.flushBufferAndGoDirect(); err != nil {
 		logger.Error(err, "failed to flush buffer to client and switch to direct mode")
 		return false, err

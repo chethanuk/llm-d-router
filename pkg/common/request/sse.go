@@ -24,6 +24,10 @@ import (
 	"strings"
 )
 
+// MaxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
+// because response.completed repeats the request's instructions and tools plus all output.
+const MaxSSELineBytes = 4 << 20
+
 // sseDataField is the SSE data field name. SSEDataPrefix is the wire form
 // servers emit, with the one optional space the spec allows after the colon.
 var sseDataField = []byte(strings.TrimSuffix(SSEDataPrefix, " "))
