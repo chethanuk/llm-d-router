@@ -84,7 +84,8 @@ func (s *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 		return nil
 	}
 	// Parsed so that any spelling of the address matches the one the endpoint stores.
-	host, port := addrPort.Addr().String(), strconv.Itoa(int(addrPort.Port()))
+	// Unmap so an IPv4-mapped IPv6 pin ([::ffff:10.0.3.7]) matches the pod's IPv4 address.
+	host, port := addrPort.Addr().Unmap().String(), strconv.Itoa(int(addrPort.Port()))
 	var pinnedEndpoints []fwksched.Endpoint
 	for _, endpoint := range endpoints {
 		if md := endpoint.GetMetadata(); md != nil && md.GetIPAddress() == host && md.GetPort() == port {
