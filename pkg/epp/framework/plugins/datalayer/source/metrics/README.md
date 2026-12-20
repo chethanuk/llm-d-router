@@ -67,7 +67,8 @@ The plugin config supports:
     endpoint gets the union of all declared families instead, and the families an answer must
     carry come from the engine each reader resolves for that endpoint. Each name is also requested with
     the `_total`, `_bucket`, `_sum` and `_count` suffixes, and a name ending in `_bucket`,
-    `_sum` or `_count` also requests its parent family, because `prometheus_client` filters by
+    `_sum` or `_count` also requests its parent family with that family's `_bucket`, `_sum` and
+    `_count` samples, because `prometheus_client` filters by
     sample name and `client_golang` by family name. The expansion creates no aliases: declare
     a counter by its exposed `_total` name. When the configured path, its own query and the
     encoded query together exceed 8 KiB less the request-line framing, the query is not sent

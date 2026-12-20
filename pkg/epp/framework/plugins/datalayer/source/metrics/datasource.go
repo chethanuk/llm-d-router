@@ -451,7 +451,8 @@ var querySuffixes = []string{"_total", "_bucket", "_sum", "_count"}
 
 // buildNameQueryValues returns the sorted name[] values of names: each name, the name with
 // every querySuffixes suffix, and for a name ending in _bucket, _sum or _count its parent
-// family name. _total is never stripped, since a counter's family keeps it.
+// family name and the parent's _bucket, _sum and _count samples, which a server filtering by
+// sample name would otherwise drop. _total is never stripped, since a counter's family keeps it.
 func buildNameQueryValues(names []string) url.Values {
 	seen := make(map[string]struct{}, len(names)*(len(querySuffixes)+2))
 	var unique []string
@@ -473,6 +474,9 @@ func buildNameQueryValues(names []string) url.Values {
 		for _, s := range sampleSuffixes {
 			if parent, ok := strings.CutSuffix(n, string(s)); ok && parent != "" {
 				add(parent)
+				for _, sibling := range sampleSuffixes {
+					add(parent + string(sibling))
+				}
 			}
 		}
 	}

@@ -27,7 +27,8 @@ import (
 
 // prometheus_client's restricted registry matches name[] against exact sample names and
 // client_golang against family names, so every declared name is sent with each sample suffix,
-// and a name ending in a histogram/summary suffix also sends its parent family name.
+// and a name ending in a histogram/summary suffix also sends its parent family and every sample
+// name of that parent.
 func TestBuildNameQueryValuesExpandsSampleSuffixes(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -48,27 +49,34 @@ func TestBuildNameQueryValuesExpandsSampleSuffixes(t *testing.T) {
 			},
 		},
 		{
-			name:  "count_named_family_is_expanded_and_also_sends_its_parent",
+			name:  "count_named_family_is_expanded_and_also_sends_its_parent_histogram_samples",
 			names: []string{"batch_count"},
-			want:  []string{"batch", "batch_count", "batch_count_bucket", "batch_count_count", "batch_count_sum", "batch_count_total"},
-		},
-		{
-			name:  "sum_named_family_is_expanded_and_also_sends_its_parent",
-			names: []string{"total_sum"},
-			want:  []string{"total", "total_sum", "total_sum_bucket", "total_sum_count", "total_sum_sum", "total_sum_total"},
-		},
-		{
-			name:  "sum_sample_name_sends_the_histogram_parent",
-			names: []string{"request_latency_seconds_sum"},
 			want: []string{
-				"request_latency_seconds", "request_latency_seconds_sum", "request_latency_seconds_sum_bucket",
-				"request_latency_seconds_sum_count", "request_latency_seconds_sum_sum", "request_latency_seconds_sum_total",
+				"batch", "batch_bucket", "batch_count", "batch_count_bucket", "batch_count_count", "batch_count_sum",
+				"batch_count_total", "batch_sum",
 			},
 		},
 		{
-			name:  "bucket_sample_name_sends_the_histogram_parent",
+			name:  "sum_named_family_is_expanded_and_also_sends_its_parent_histogram_samples",
+			names: []string{"total_sum"},
+			want: []string{
+				"total", "total_bucket", "total_count", "total_sum", "total_sum_bucket", "total_sum_count", "total_sum_sum",
+				"total_sum_total",
+			},
+		},
+		{
+			name:  "sum_sample_name_sends_the_whole_histogram",
+			names: []string{"request_latency_seconds_sum"},
+			want: []string{
+				"request_latency_seconds", "request_latency_seconds_bucket", "request_latency_seconds_count",
+				"request_latency_seconds_sum", "request_latency_seconds_sum_bucket", "request_latency_seconds_sum_count",
+				"request_latency_seconds_sum_sum", "request_latency_seconds_sum_total",
+			},
+		},
+		{
+			name:  "bucket_sample_name_sends_the_whole_histogram",
 			names: []string{"h_bucket"},
-			want:  []string{"h", "h_bucket", "h_bucket_bucket", "h_bucket_count", "h_bucket_sum", "h_bucket_total"},
+			want:  []string{"h", "h_bucket", "h_bucket_bucket", "h_bucket_count", "h_bucket_sum", "h_bucket_total", "h_count", "h_sum"},
 		},
 		{
 			name:  "duplicates_blanks_and_whitespace_collapse_to_one_sorted_set",
@@ -169,6 +177,51 @@ func TestBuildEngineQueriesNameQuerySizeBudget(t *testing.T) {
 			assert.Equal(t, wantBig, q.byEngine["big"].encoded)
 			assert.Equal(t, smallEnc, q.byEngine["small"].encoded, "an engine under budget stays filtered")
 			assert.Equal(t, smallEnc, q.defaults.encoded)
+		})
+	}
+}
+
+// restrictLikePrometheusClient mimics prometheus_client's restricted registry: it keeps the
+// sample lines whose exact sample name is in names, and the metadata of a family only when one
+// of its samples is kept.
+func restrictLikePrometheusClient(page string, names []string) string {
+	keep := make(map[string]bool, len(names))
+	for _, n := range names {
+		keep[n] = true
+	}
+	var out, meta strings.Builder
+	for _, line := range strings.SplitAfter(page, "\n") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			meta.WriteString(line)
+			continue
+		}
+		if name, _, _ := strings.Cut(strings.Fields(line)[0], "{"); keep[name] {
+			out.WriteString(meta.String())
+			meta.Reset()
+			out.WriteString(line)
+		}
+	}
+	return out.String()
+}
+
+// A selector naming one sample of a histogram must bring back the whole histogram from a server
+// that filters by exact sample name, or the parsed family loses its sum and count.
+func TestNameQueryKeepsWholeHistogramFromSampleNameFilteringServer(t *testing.T) {
+	const page = "# HELP h latency\n# TYPE h histogram\n" +
+		"h_bucket{le=\"1\"} 2\nh_bucket{le=\"+Inf\"} 3\nh_sum 4.5\nh_count 3\n"
+	for _, selector := range []string{"h_bucket", "h_sum", "h_count"} {
+		t.Run(selector, func(t *testing.T) {
+			body := restrictLikePrometheusClient(page, buildNameQueryValues([]string{selector})["name[]"])
+			got, err := newFamilyFilter([]string{"h"}).parse(strings.NewReader(body))
+			require.NoError(t, err)
+			require.Contains(t, got, "h", "served body:\n%s", body)
+			hist := got["h"].GetMetric()[0].GetHistogram()
+			assert.Equal(t, 4.5, hist.GetSampleSum(), "served body:\n%s", body)
+			assert.Equal(t, uint64(3), hist.GetSampleCount(), "served body:\n%s", body)
+			assert.Len(t, hist.GetBucket(), 2, "served body:\n%s", body)
 		})
 	}
 }
