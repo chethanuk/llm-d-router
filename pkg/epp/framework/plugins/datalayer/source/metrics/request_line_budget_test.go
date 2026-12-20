@@ -44,8 +44,9 @@ func TestFilteredScrapeRequestLineStaysInNginxBuffer(t *testing.T) {
 	)
 	names := namesWithEncodedLen(t, "fam", queryBytes)
 	// padding makes the target exactly targetLen bytes: path + separator + name[] query.
-	pathOf := func(prefix string, targetLen int) string {
-		return prefix + strings.Repeat("p", targetLen-len(prefix)-1-queryBytes)
+	// wirePrefix is the length prefix takes in the request target.
+	pathOf := func(prefix string, wirePrefix, targetLen int) string {
+		return prefix + strings.Repeat("p", targetLen-wirePrefix-1-queryBytes)
 	}
 	atLimit := nginxBuffer - lineOverhead
 
@@ -55,10 +56,16 @@ func TestFilteredScrapeRequestLineStaysInNginxBuffer(t *testing.T) {
 		wantFiltered bool
 	}{
 		{name: "default_path", path: "/metrics", wantFiltered: true},
-		{name: "long_path_at_limit", path: pathOf("/", atLimit), wantFiltered: true},
-		{name: "long_path_one_byte_over", path: pathOf("/", atLimit+1)},
-		{name: "existing_query_at_limit", path: pathOf("/metrics?q=", atLimit), wantFiltered: true},
-		{name: "existing_query_one_byte_over", path: pathOf("/metrics?q=", atLimit+1)},
+		{name: "long_path_at_limit", path: pathOf("/", 1, atLimit), wantFiltered: true},
+		{name: "long_path_one_byte_over", path: pathOf("/", 1, atLimit+1)},
+		{name: "existing_query_at_limit", path: pathOf("/metrics?q=", 11, atLimit), wantFiltered: true},
+		{name: "existing_query_one_byte_over", path: pathOf("/metrics?q=", 11, atLimit+1)},
+		// The client sends a relative path with a leading slash.
+		{name: "relative_path_at_limit", path: pathOf("metrics", 8, atLimit), wantFiltered: true},
+		{name: "relative_path_one_byte_over", path: pathOf("metrics", 8, atLimit+1)},
+		// The client sends a space as %20.
+		{name: "escaped_path_at_limit", path: pathOf("/a b/", 7, atLimit), wantFiltered: true},
+		{name: "escaped_path_one_byte_over", path: pathOf("/a b/", 7, atLimit+1)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

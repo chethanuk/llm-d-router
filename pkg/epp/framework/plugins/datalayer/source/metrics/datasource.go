@@ -166,6 +166,10 @@ func requestTargetBytes(path string, proxied bool) int {
 	if u, err := url.Parse(path); err == nil {
 		path = u.RequestURI()
 	}
+	// The client sends a relative path such as "metrics" with a leading slash.
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
 	n := len(path) + 1
 	if proxied {
 		n += maxProxyAuthorityBytes
