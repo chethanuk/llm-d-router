@@ -170,7 +170,7 @@ func newFilteringServer(t *testing.T, exposition []family, filter func([]string)
 
 // newPipeline binds a core extractor, configured by extractorParams, and extras to a metrics
 // source configured by sourceParams.
-func newPipeline(t *testing.T, sourceParams, extractorParams string, extras ...fwkplugin.Plugin) (*sourcehttp.HTTPDataSource[sourcemetrics.PrometheusMetricMap], *metrics.Extractor) {
+func newPipeline(t testing.TB, sourceParams, extractorParams string, extras ...fwkplugin.Plugin) (*sourcehttp.HTTPDataSource[sourcemetrics.PrometheusMetricMap], *metrics.Extractor) {
 	t.Helper()
 	p, err := sourcemetrics.MetricsDataSourceFactory("metrics", json.NewDecoder(strings.NewReader(sourceParams)), nil)
 	require.NoError(t, err)
