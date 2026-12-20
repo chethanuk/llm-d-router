@@ -19,6 +19,7 @@ package metrics
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -27,6 +28,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -196,5 +199,55 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 				assert.Equal(t, unfiltered, m, "poll %d", poll+1)
 			}
 		})
+	}
+}
+
+// client_golang answers a name[] in the configured path with the histogram's suffixed samples;
+// they are requested, so both polls stay filtered and still carry the scheduling gauges.
+func TestMetricsDataSourcePathHistogramIsNotAnIgnoredFilter(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	latency := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "latency", Help: "latency"})
+	latency.Observe(0.5)
+	gauges := map[string]float64{"vllm:num_requests_waiting": 2, "vllm:num_requests_running": 3, "vllm:kv_cache_usage_perc": 0.25}
+	reg.MustRegister(latency)
+	for name, v := range gauges {
+		g := prometheus.NewGauge(prometheus.GaugeOpts{Name: name, Help: name})
+		g.Set(v)
+		reg.MustRegister(g)
+	}
+	var (
+		mu      sync.Mutex
+		queries [][]string
+	)
+	handler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.Query()["name[]"])
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, nil)
+	p, err := MetricsDataSourceFactory("metrics", json.NewDecoder(strings.NewReader(`{"path":"/metrics?name[]=latency"}`)), nil)
+	require.NoError(t, err)
+	src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+	require.NoError(t, src.AppendExtractor(familyExtractor{name: "ext", families: slices.Sorted(maps.Keys(gauges))}))
+
+	for poll := range 2 {
+		m, err := src.Poll(context.Background(), ep)
+		require.NoError(t, err)
+		for name, v := range gauges {
+			require.Contains(t, m, name, "poll %d", poll+1)
+			assert.InDelta(t, v, m[name].GetMetric()[0].GetGauge().GetValue(), 0, "poll %d", poll+1)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, queries, 2, "one request per poll, no unfiltered retry")
+	for i, q := range queries {
+		assert.Contains(t, q, "latency", "poll %d", i+1)
+		assert.Contains(t, q, "vllm:num_requests_running", "poll %d", i+1)
 	}
 }

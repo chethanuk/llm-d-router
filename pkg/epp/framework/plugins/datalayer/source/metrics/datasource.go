@@ -515,9 +515,10 @@ func buildNameQueryValues(names []string) url.Values {
 var sampleSuffixes = [][]byte{[]byte("_bucket"), []byte("_sum"), []byte("_count")}
 
 // requestedNames returns every name[] value any endpoint can send: those of the declared names,
-// of each engine reader's per-engine families, and the path's own.
+// of each engine reader's per-engine families, and of the path's own, expanded alike because a
+// server filtering by family name answers a path name[] with its suffixed samples.
 func requestedNames(declared, pathNames []string, readers []engineReader) map[string]struct{} {
-	names := slices.Clone(declared)
+	names := slices.Concat(declared, pathNames)
 	for _, r := range readers {
 		names = append(names, r.defaults...)
 		for _, families := range r.byEngine {
@@ -525,7 +526,7 @@ func requestedNames(declared, pathNames []string, readers []engineReader) map[st
 		}
 	}
 	set := map[string]struct{}{}
-	for _, v := range slices.Concat(buildNameQueryValues(names)["name[]"], pathNames) {
+	for _, v := range buildNameQueryValues(names)["name[]"] {
 		set[v] = struct{}{}
 	}
 	return set
