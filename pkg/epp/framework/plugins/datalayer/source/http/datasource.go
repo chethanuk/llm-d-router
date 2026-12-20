@@ -571,7 +571,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	var fallbackNow time.Time
 	if s.rawQueryProvider != nil {
 		extraRawQuery = s.rawQueryProvider(ep.GetMetadata())
-		if extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil {
+		if extraRawQuery != "" {
 			fallbackNow = time.Now()
 		}
 	}
@@ -599,7 +599,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			var baseURLKey string
 			origRawQuery := u.RawQuery
 			applyFilter := extraRawQuery != ""
-			if applyFilter && s.retryUnfilteredOnEmpty != nil {
+			if applyFilter {
 				baseURLKey = u.String()
 				if s.isFilterFallbackActive(baseURLKey, fallbackNow) {
 					applyFilter = false
@@ -624,12 +624,19 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				return res, false, err
 			}
 			res, ignored, err := fetch(u)
+			var status *statusError
 			checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
 			found, complete := 0, true
 			if checked {
 				found, complete = s.retryUnfilteredOnEmpty(ep.GetMetadata(), res)
 			}
 			switch {
+			case applyFilter && errors.As(err, &status) && rejectsQuery(status.code):
+				// A server or proxy refused the query itself; the unfiltered URL may still work.
+				u.RawQuery = origRawQuery
+				if res, _, err = fetch(u); err == nil {
+					s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
+				}
 			case !complete:
 				// Endpoint returned an empty or incomplete 200 payload for a filtered query
 				// (e.g. multiprocess Prometheus without support_collectors_without_names);
@@ -795,6 +802,17 @@ func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bo
 		delete(s.filterFallbackUntil, key)
 	}
 	s.filterFallbackMu.Unlock()
+	return false
+}
+
+// rejectsQuery reports whether status is how servers and proxies refuse a malformed or
+// oversized request line.
+func rejectsQuery(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusRequestURITooLong,
+		http.StatusRequestHeaderFieldsTooLarge:
+		return true
+	}
 	return false
 }
 
