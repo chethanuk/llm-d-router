@@ -57,9 +57,9 @@ The plugin config supports:
     extractor makes the source parse the whole response. A family is named as it appears in
     the `# TYPE` line: a counter by its `_total` name, a histogram or summary by its base name,
     which keeps its `_bucket`, `_sum` and `_count` samples.
--   `filterByQueryParam` (bool, default false): Appends repeated Prometheus `name[]` query
+-   `filterByQueryParam` (bool, default true): Appends repeated Prometheus `name[]` query
     parameters to each scrape URL so supporting endpoints serialize only the requested
-    metrics. Each endpoint's request names the families of its own engine, which
+    metrics. Set it to `false` to always scrape the full response. Each endpoint's request names the families of its own engine, which
     `core-metrics-extractor` resolves from the endpoint's engine label (`engineLabelKey`). An
     endpoint whose label is missing, empty or not a configured engine gets the families of
     `defaultEngine`. The `families` list and the families of other `FamilyReader` extractors
@@ -84,10 +84,11 @@ The plugin config supports:
     families, the source keeps it and scrapes that base URL unfiltered for 5 minutes before
     re-probing; otherwise it keeps the filtered answer. If the unfiltered scrape fails, a filtered
     answer holding some of the families is kept, except when the poll was cancelled or reached
-    its deadline, which fails the poll. `client_golang` releases before 1.24 ignore `name[]` and return the full response.
-    Known server limitations, with results still correct in both cases: vLLM builds that
-    ignore `name[]` on `/metrics` return the full payload, so filtering does not shrink their
-    responses ([vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140)). SGLang
+    its deadline, which fails the poll. A server that ignores `name[]` returns families that
+    were never requested; the source keeps that full answer without a second fetch and scrapes
+    the base URL unfiltered under the same 5-minute memo. Servers known to ignore `name[]` are
+    `client_golang` releases before 1.24 and vLLM builds affected by
+    [vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140). SGLang
     in multiprocess mode returns an empty filtered response and is scraped unfiltered
     ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
 
