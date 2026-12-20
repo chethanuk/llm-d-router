@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 
@@ -73,39 +74,74 @@ func TestUnionModeRetriesPartialAnswerMissingRequiredFamily(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var (
-				mu       sync.Mutex
-				filtered []bool
-			)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hasNameQuery := len(r.URL.Query()["name[]"]) > 0
-				mu.Lock()
-				filtered = append(filtered, hasNameQuery)
-				mu.Unlock()
-				names := tc.served
-				if !hasNameQuery {
-					names = []string{"a_queue", "a_other", "a_default", "b_queue", "b_default"}
-				}
-				for _, n := range names {
-					_, _ = w.Write([]byte("# TYPE " + n + " gauge\n" + n + " 1\n"))
-				}
-			}))
-			defer srv.Close()
-			u, err := url.Parse(srv.URL)
-			require.NoError(t, err)
-
-			p, err := MetricsDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(`{"filterByQueryParam":true}`)), nil)
-			require.NoError(t, err)
-			src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
-			require.NoError(t, src.AppendExtractor(readerA))
-			require.NoError(t, src.AppendExtractor(readerB))
-
-			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host, Labels: tc.labels}, nil)
-			_, err = src.Poll(context.Background(), ep)
-			require.NoError(t, err)
-			mu.Lock()
-			defer mu.Unlock()
-			assert.Equal(t, tc.wantFiltered, filtered, "name[] presence per request, in order")
+			full := []string{"a_queue", "a_other", "a_default", "b_queue", "b_default"}
+			assert.Equal(t, tc.wantFiltered, pollNameQueryPresence(t, tc.labels, tc.served, full, readerA, readerB), "name[] presence per request, in order")
 		})
 	}
+}
+
+// A reader that requests the same families for every engine can still require different
+// families per engine; an endpoint's answer is checked against its own engine's requirement.
+func TestRetriesAgainstPerEngineRequirementWithCommonFamilies(t *testing.T) {
+	reader := engineExtractor{
+		familyExtractor: familyExtractor{name: "r", families: []string{"vllm_queue", "sglang_queue"}},
+		labelKey:        "engine", reqDefaults: []string{"vllm_queue"}, reqByEngine: map[string][]string{"sglang": {"sglang_queue"}},
+	}
+	tests := []struct {
+		name         string
+		labels       map[string]string
+		served       []string
+		wantFiltered []bool
+	}{
+		{name: "sglang_answer_missing_its_requirement", labels: map[string]string{"engine": "sglang"}, served: []string{"vllm_queue"}, wantFiltered: []bool{true, false}},
+		{name: "sglang_answer_with_its_requirement", labels: map[string]string{"engine": "sglang"}, served: []string{"sglang_queue"}, wantFiltered: []bool{true}},
+		{name: "default_answer_missing_its_requirement", labels: nil, served: []string{"sglang_queue"}, wantFiltered: []bool{true, false}},
+		{name: "default_answer_with_its_requirement", labels: nil, served: []string{"vllm_queue"}, wantFiltered: []bool{true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			full := []string{"vllm_queue", "sglang_queue"}
+			assert.Equal(t, tc.wantFiltered, pollNameQueryPresence(t, tc.labels, tc.served, full, reader), "name[] presence per request, in order")
+		})
+	}
+}
+
+// pollNameQueryPresence polls once through a filtering source bound to readers and reports, per
+// request, whether it carried a name[] query. Filtered requests get served, unfiltered ones full.
+func pollNameQueryPresence(t *testing.T, labels map[string]string, served, full []string, readers ...fwkplugin.Plugin) []bool {
+	t.Helper()
+	var (
+		mu       sync.Mutex
+		filtered []bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hasNameQuery := len(r.URL.Query()["name[]"]) > 0
+		mu.Lock()
+		filtered = append(filtered, hasNameQuery)
+		mu.Unlock()
+		names := served
+		if !hasNameQuery {
+			names = full
+		}
+		for _, n := range names {
+			_, _ = w.Write([]byte("# TYPE " + n + " gauge\n" + n + " 1\n"))
+		}
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	p, err := MetricsDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(`{"filterByQueryParam":true}`)), nil)
+	require.NoError(t, err)
+	src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+	for _, r := range readers {
+		require.NoError(t, src.AppendExtractor(r))
+	}
+
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host, Labels: labels}, nil)
+	_, err = src.Poll(context.Background(), ep)
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	return slices.Clone(filtered)
 }

@@ -321,6 +321,9 @@ func buildEngineQueries(declared, extras []string, readers []engineReader, targe
 		for engine := range r.byEngine {
 			engines[engine] = struct{}{}
 		}
+		for engine := range r.requiredByEngine {
+			engines[engine] = struct{}{}
+		}
 	}
 	build := func(engine string) engineQuery {
 		names := slices.Clone(extras)
