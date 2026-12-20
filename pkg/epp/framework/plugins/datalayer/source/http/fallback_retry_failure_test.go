@@ -87,6 +87,8 @@ func TestFilterFallbackRetryFailure(t *testing.T) {
 		{name: "empty_answer_errors_when_retry_fails", filtered: map[string]int{}, retryErr: boom, wantErr: boom, wantMemo: true},
 		{name: "unrelated_answer_errors_when_retry_fails", filtered: map[string]int{"other_histogram": 1}, retryErr: boom, wantErr: boom, wantMemo: true},
 		{name: "cancelled_poll_errors_despite_partial_answer", filtered: map[string]int{"need": 1}, cancel: true, wantErr: context.Canceled},
+		// An empty filtered answer is a definitive probe verdict, whatever happens to the retry.
+		{name: "cancelled_poll_after_empty_answer_errors_and_memoizes", filtered: map[string]int{}, cancel: true, wantErr: context.Canceled, wantMemo: true},
 		{name: "partial_answer_replaced_when_retry_is_complete", filtered: map[string]int{"need": 1}, unfiltered: full, want: full, wantMemo: true},
 		{name: "partial_answer_replaced_when_retry_is_more_complete", filtered: map[string]int{"other": 1}, unfiltered: map[string]int{"need": 1}, want: map[string]int{"need": 1}, wantMemo: true},
 		{name: "partial_answer_kept_when_retry_is_empty", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{}, want: map[string]int{"need": 1}},

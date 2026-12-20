@@ -646,7 +646,11 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				res, _, err = fetch(u)
 				switch {
 				case err != nil && ctx.Err() != nil:
-					// The poll itself was cancelled or timed out: surface it, do not memoize.
+					// The poll itself was cancelled or timed out: surface it, and memoize only a
+					// filtered answer without required families, which settles the probe whatever the retry did.
+					if found == 0 {
+						s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty")
+					}
 				case err != nil && found > 0:
 					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
 					res, err = filtered, nil
