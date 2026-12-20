@@ -59,7 +59,8 @@ The plugin config supports:
     which keeps its `_bucket`, `_sum` and `_count` samples.
 -   `filterByQueryParam` (bool, default true): Appends repeated Prometheus `name[]` query
     parameters to each scrape URL so supporting endpoints serialize only the requested
-    metrics. Set it to `false` to always scrape the full response. Each endpoint's request names the families of its own engine, which
+    metrics. Set it to `false` to always scrape the full response. It applies to
+    `metrics-data-source` only; `multicluster-metrics-data-source` always scrapes unfiltered. Each endpoint's request names the families of its own engine, which
     `core-metrics-extractor` resolves from the endpoint's engine label (`engineLabelKey`). An
     endpoint whose label is missing, empty or not a configured engine gets the families of
     `defaultEngine`. The `families` list and the families of other `FamilyReader` extractors
@@ -80,14 +81,19 @@ The plugin config supports:
     query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
     example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
     or, when an engine reader is bound, lacks a family whose absence fails extraction for the
-    endpoint's engine, the source retries unfiltered. Unless the unfiltered answer holds fewer of those
-    families, the source keeps it and scrapes that base URL unfiltered for 5 minutes before
-    re-probing; otherwise it keeps the filtered answer. If the unfiltered scrape fails, a filtered
-    answer holding some of the families is kept, except when the poll was cancelled or reached
-    its deadline, which fails the poll. A server that ignores `name[]` returns families that
-    were never requested; the source keeps that full answer without a second fetch and scrapes
-    the base URL unfiltered under the same 5-minute memo. Servers known to ignore `name[]` are
-    `client_golang` releases before 1.24 and vLLM builds affected by
+    endpoint's engine (queue, running, KV usage, the configured cache families, or a custom
+    metric not marked `optional`), the source retries unfiltered. Unless the unfiltered answer
+    holds fewer of those families, the source keeps it and scrapes that base URL unfiltered for
+    5 minutes before re-probing; otherwise it keeps the filtered answer. If the unfiltered
+    scrape fails, a filtered answer holding some of the families is kept and the next poll
+    sends `name[]` again, except when the poll was cancelled or reached its deadline, which
+    fails the poll. A server that
+    ignores `name[]` returns samples that were never requested. When that answer carries every
+    required family, the source keeps it without a second fetch and starts the same 5-minute
+    memo; otherwise the incomplete-answer retry applies. A filtered scrape answered with HTTP
+    400, 413, 414 or 431 is retried once without `name[]`, and a successful retry starts the
+    same memo. Servers known to ignore `name[]` are `client_golang` releases before 1.24 and
+    vLLM builds affected by
     [vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140). SGLang
     in multiprocess mode returns an empty filtered response and is scraped unfiltered
     ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
