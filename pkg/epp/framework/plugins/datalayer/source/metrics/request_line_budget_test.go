@@ -85,3 +85,24 @@ func TestFilteredScrapeRequestLineStaysInNginxBuffer(t *testing.T) {
 		})
 	}
 }
+
+// Through an HTTP proxy the request target is absolute-form, so scheme and authority count
+// against the same budget as the path.
+func TestRequestTargetBytesReservesProxyAuthority(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		proxied bool
+		want    int
+	}{
+		{name: "direct", path: "/metrics", want: len("/metrics") + 1},
+		{name: "direct_with_query", path: "/metrics?q=1", want: len("/metrics?q=1") + 1},
+		{name: "proxied", path: "/metrics", proxied: true, want: len("/metrics") + 1 + maxProxyAuthorityBytes},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, requestTargetBytes(tc.path, tc.proxied))
+		})
+	}
+	assert.GreaterOrEqual(t, maxProxyAuthorityBytes, len("https://")+253+len(":65535"))
+}

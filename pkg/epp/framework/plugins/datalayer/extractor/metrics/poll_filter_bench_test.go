@@ -101,10 +101,10 @@ func benchRegistry(b *testing.B, gauges, counters []string, latency, length []st
 // unfiltered across 39 families, the SGLang one is smaller. Values are static, so the
 // server-side cost is rendering and not metric updates.
 //
-// Limitation: real vLLM currently ignores name[] (vllm-project/vllm#53140, fix in
-// vllm-project/vllm#53160), so on vLLM today the "on" rows are a request-line cost with no
-// saving. These numbers show what filtering saves on an exporter that honours name[] (promhttp,
-// plain prometheus_client) and what vLLM gains once the fix ships. Loopback hides network
+// Limitation: vLLM builds that ignore name[] (vllm-project/vllm#53140, fix in
+// vllm-project/vllm#53160) return the full body, so for them the "on" rows are a request-line
+// cost with no saving. The numbers show what filtering saves on an exporter that honours name[]
+// (promhttp, plain prometheus_client) and on vLLM builds with the fix. Loopback hides network
 // transfer time, so ns/op understates the saving on a real network; resp-B/op is the
 // transport-independent figure. Allocation counts are process-wide and include the server.
 func BenchmarkMetricsPollFilter(b *testing.B) {

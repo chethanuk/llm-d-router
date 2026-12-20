@@ -49,6 +49,9 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
+// maxProxyAuthorityBytes reserves the scheme and authority an HTTP proxy receives in an absolute-form request target: "https://" + 253-byte host + ":65535".
+const maxProxyAuthorityBytes = len("https://") + 253 + len(":65535")
+
 // maxRequestTargetBytes caps the request target (path, its query, '?' or '&', and the name[] query) so "GET ", " HTTP/1.1" and CRLF fit NGINX's default 8 KiB large_client_header_buffers.
 const maxRequestTargetBytes = 8<<10 - len("GET  HTTP/1.1\r\n")
 
@@ -93,14 +96,9 @@ type metricsDatasourceParams struct {
 	// must cover the families of extractors that do not declare theirs; when it is empty and
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
-	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters to each scrape
-	// URL: Families, the families of FamilyReader extractors, and for an EngineFamilyReader the
-	// families of the endpoint's engine, each also sent with its _total, _bucket, _sum and
-	// _count sample names. Falls back to no query filter when an opaque extractor without
-	// FamilyReader is bound and Families is empty, and falls back to an unfiltered scrape per
-	// base URL for 5 minutes if an endpoint returns an empty payload for filtered requests or,
-	// when an EngineFamilyReader is bound, lacks a queue, running or KV-cache family the
-	// endpoint's engine requires.
+	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters naming the
+	// families the bound extractors read. See the README for suffix expansion, size budget and
+	// unfiltered fallback.
 	FilterByQueryParam bool `json:"filterByQueryParam,omitempty"`
 }
 
@@ -148,7 +146,7 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path))
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path, cfg.ProxyURL != ""))
 	opts = append(opts, observer)
 	opts = append(opts, queryOpts...)
 
@@ -163,12 +161,16 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 }
 
 // requestTargetBytes is the size of the configured path with its query plus the '?' or '&'
-// that joins the name[] query.
-func requestTargetBytes(path string) int {
+// that joins the name[] query, plus maxProxyAuthorityBytes when a proxy is configured.
+func requestTargetBytes(path string, proxied bool) int {
 	if u, err := url.Parse(path); err == nil {
 		path = u.RequestURI()
 	}
-	return len(path) + 1
+	n := len(path) + 1
+	if proxied {
+		n += maxProxyAuthorityBytes
+	}
+	return n
 }
 
 func defaultDataSourceConfigParams() *metricsDatasourceParams {

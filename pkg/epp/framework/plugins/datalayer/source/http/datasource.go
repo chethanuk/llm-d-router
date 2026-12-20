@@ -755,12 +755,21 @@ func hasContent(res any) bool {
 	return (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) && v.Len() > 0
 }
 
+// redactScrapeURL keeps scheme, host and path: the query and userinfo may carry credentials.
+func redactScrapeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
 func (s *HTTPDataSource[T]) recordFilterFallback(ctx context.Context, key string, now time.Time) {
 	if key == "" {
 		return
 	}
 	log.FromContext(ctx).V(logging.DEFAULT).Info("filtered scrape empty or incomplete, scraping unfiltered",
-		"url", key, "reprobeAfter", filterFallbackReprobeInterval)
+		"url", redactScrapeURL(key), "reprobeAfter", filterFallbackReprobeInterval)
 	s.filterFallbackMu.Lock()
 	defer s.filterFallbackMu.Unlock()
 	if s.filterFallbackUntil == nil {

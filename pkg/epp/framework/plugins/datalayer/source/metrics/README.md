@@ -72,7 +72,8 @@ The plugin config supports:
     a counter by its exposed `_total` name. When the configured path, its own query and the
     encoded query together exceed 8 KiB less the request-line framing, the query is not sent
     and that engine is scraped unfiltered, keeping the request line under NGINX's default
-    8 KiB header buffer. When an opaque extractor without `FamilyReader` is bound and `families` is empty,
+    8 KiB header buffer. With `proxyURL` set, 267 bytes more are reserved for the scheme and
+    authority of the proxy's absolute-form request target. When an opaque extractor without `FamilyReader` is bound and `families` is empty,
     query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
     example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
     or, when an engine reader is bound, lacks a queue, running or KV-cache family the
@@ -80,12 +81,12 @@ The plugin config supports:
     that fallback per base scrape URL for 5 minutes before re-probing. If that unfiltered
     scrape fails after a non-empty but incomplete filtered response, the filtered response is
     kept. `client_golang` releases before 1.24 ignore `name[]` and return the full response.
-    Known server limitations, with results still correct in both cases: vLLM's `/metrics`
-    route ignores `name[]` and returns the full payload, so filtering does not shrink vLLM
-    responses yet ([vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140),
-    fix in [vllm-project/vllm#53160](https://github.com/vllm-project/vllm/pull/53160), both
-    open). SGLang in multiprocess mode returns an empty filtered response and is scraped
-    unfiltered ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
+    Known server limitations, with results still correct in both cases: vLLM builds that
+    ignore `name[]` on `/metrics` return the full payload, so filtering does not shrink their
+    responses ([vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140),
+    fix in [vllm-project/vllm#53160](https://github.com/vllm-project/vllm/pull/53160)). SGLang
+    in multiprocess mode returns an empty filtered response and is scraped unfiltered
+    ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
 
 ### Example Configuration
 
