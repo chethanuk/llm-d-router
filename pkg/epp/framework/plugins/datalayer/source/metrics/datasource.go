@@ -334,15 +334,15 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 			long = append(long, line...)
 			continue
 		}
-		if long != nil {
-			line = append(long, line...)
-			long = nil
-		}
 		// A response that fills the cap may be cut anywhere: inside a sample, after its indent, or
 		// right after a newline. Fail the scrape rather than parse what is left. Checked before
 		// keep, which would drop a line cut inside its name.
 		if err == io.EOF && capped != nil && capped.N == 0 {
 			return nil, fmt.Errorf("metrics response reached the %d-byte cap and may be cut: %w", maxResponseBytes, io.ErrUnexpectedEOF)
+		}
+		if long != nil {
+			line = append(long, line...)
+			long = nil
 		}
 		if f.all || f.keep(line, &excluded) {
 			if f.cache != nil {
