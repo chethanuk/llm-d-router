@@ -58,15 +58,25 @@ The plugin config supports:
     the `# TYPE` line: a counter by its `_total` name, a histogram or summary by its base name,
     which keeps its `_bucket`, `_sum` and `_count` samples.
 -   `filterByQueryParam` (bool, default false): Appends repeated Prometheus `name[]` query
-    parameters derived from bound `FamilyReader` extractors (unioned with `families`) to each
-    scrape URL so supporting endpoints serialize only requested metrics. Note that
-    `prometheus_client` filters by sample name (gauges and `_total` counters match directly;
-    histograms/summaries also need their `_bucket`/`_sum`/`_count` sample names in `families`).
-    When an opaque extractor without `FamilyReader` is bound and `families` is empty, query
-    filtering is disabled automatically. If a filtered scrape returns an empty HTTP 200 payload
-    (for example, multiprocess Prometheus servers without `support_collectors_without_names=True`),
-    the source falls back to an unfiltered scrape and remembers that fallback per base scrape URL
-    for 5 minutes before re-probing.
+    parameters to each scrape URL so supporting endpoints serialize only the requested
+    metrics. Each endpoint's request names the families of its own engine, which
+    `core-metrics-extractor` resolves from the endpoint's engine label (`engineLabelKey`). An
+    endpoint whose label is missing, empty or not a configured engine gets the families of
+    `defaultEngine`. The `families` list and the families of other `FamilyReader` extractors
+    are included for every engine. When extractors read different engine label keys, every
+    endpoint gets the union of all declared families instead. Each name is also requested with
+    the `_total`, `_bucket`, `_sum` and `_count` suffixes, and a name ending in `_bucket`,
+    `_sum` or `_count` also requests its parent family, because `prometheus_client` filters by
+    sample name and `client_golang` by family name. The expansion creates no aliases: declare
+    a counter by its exposed `_total` name. An encoded query over 6 KiB is not sent and that
+    engine is scraped unfiltered, keeping the request line under NGINX's default 8 KiB header
+    buffer. When an opaque extractor without `FamilyReader` is bound and `families` is empty,
+    query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
+    example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
+    or, when an engine reader is bound, lacks a queue, running or KV-cache family the
+    endpoint's engine requires, the source falls back to an unfiltered scrape and remembers
+    that fallback per base scrape URL for 5 minutes before re-probing. `client_golang` releases before 1.24 ignore `name[]` and return
+    the full response.
 
 ### Example Configuration
 

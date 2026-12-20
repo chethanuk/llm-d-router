@@ -32,7 +32,10 @@ import (
 
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
@@ -45,6 +48,10 @@ const (
 	defaultMetricsPath               = "/metrics"
 	defaultMetricsInsecureSkipVerify = true
 )
+
+// maxNameQueryBytes caps an encoded name[] query: 6 KiB of query plus the path and method
+// stays under NGINX's default 8 KiB large_client_header_buffers. A larger query is not sent.
+const maxNameQueryBytes = 6 << 10
 
 // maxResponseBytes caps the metrics payload read from one scrape, so a hostile or broken
 // model server cannot exhaust memory in the parser.
@@ -87,11 +94,14 @@ type metricsDatasourceParams struct {
 	// must cover the families of extractors that do not declare theirs; when it is empty and
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
-	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters derived from
-	// bound FamilyReader extractors (unioned with Families) to each scrape URL.
-	// Falls back to no query filter when an opaque extractor without FamilyReader is bound
-	// and Families is empty, and falls back to an unfiltered scrape per base URL for 5 minutes
-	// if an endpoint returns an empty payload for filtered requests.
+	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters to each scrape
+	// URL: Families, the families of FamilyReader extractors, and for an EngineFamilyReader the
+	// families of the endpoint's engine, each also sent with its _total, _bucket, _sum and
+	// _count sample names. Falls back to no query filter when an opaque extractor without
+	// FamilyReader is bound and Families is empty, and falls back to an unfiltered scrape per
+	// base URL for 5 minutes if an endpoint returns an empty payload for filtered requests or,
+	// when an EngineFamilyReader is bound, lacks a queue, running or KV-cache family the
+	// endpoint's engine requires.
 	FilterByQueryParam bool `json:"filterByQueryParam,omitempty"`
 }
 
@@ -171,6 +181,17 @@ type FamilyReader interface {
 	MetricFamilies() []string
 }
 
+// EngineFamilyReader is a FamilyReader whose families depend on the endpoint's engine. The
+// endpoint label labelKey names the engine. An endpoint whose label is empty, missing, or not a
+// key of byEngine reads defaults; nil defaults means every family of MetricFamilies.
+// EngineRequiredFamilies names, resolved the same way, the families a scrape of that engine
+// must carry; a filtered scrape missing one is retried unfiltered.
+type EngineFamilyReader interface {
+	FamilyReader
+	EngineFamilies() (labelKey string, defaults []string, byEngine map[string][]string)
+	EngineRequiredFamilies() (defaults []string, byEngine map[string][]string)
+}
+
 // newMetricsParser returns the source's parser and the option that feeds it the bound
 // extractors. The parser keeps the configured families and those the bound extractors declare.
 // Without configured families, it parses the whole response while any bound extractor is not a
@@ -180,16 +201,127 @@ func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, 
 	return parser, observer
 }
 
+// engineReader holds the declarations of one bound EngineFamilyReader.
+type engineReader struct {
+	labelKey         string
+	all              []string
+	defaults         []string
+	byEngine         map[string][]string
+	requiredDefaults []string
+	requiredByEngine map[string][]string
+}
+
+// families returns the reader's families for an engine; "" selects its defaults.
+func (r engineReader) families(engine string) []string {
+	if names, ok := r.byEngine[engine]; ok && engine != "" {
+		return names
+	}
+	if r.defaults != nil {
+		return r.defaults
+	}
+	return r.all
+}
+
+// required returns the families a scrape of an engine must carry; "" selects its defaults.
+func (r engineReader) required(engine string) []string {
+	if names, ok := r.requiredByEngine[engine]; ok && engine != "" {
+		return names
+	}
+	return r.requiredDefaults
+}
+
+// engineQuery is the name[] query of one engine and the families its answer must carry.
+type engineQuery struct {
+	// encoded is the encoded name[] query; "" scrapes unfiltered.
+	encoded  string
+	required []string
+}
+
+// engineQueries holds the query of each engine, built once per bound extractor.
+type engineQueries struct {
+	labelKey string
+	byEngine map[string]engineQuery
+	defaults engineQuery
+}
+
+// lookup resolves an endpoint's query as Extract resolves its engine: a non-empty label naming
+// a known engine selects it, anything else the defaults.
+func (q *engineQueries) lookup(meta *fwkdl.EndpointMetadata) engineQuery {
+	if meta != nil && q.labelKey != "" {
+		if engine := meta.Labels[q.labelKey]; engine != "" {
+			if eq, ok := q.byEngine[engine]; ok {
+				return eq
+			}
+		}
+	}
+	return q.defaults
+}
+
+// encodeNameQuery encodes the name[] query of names, or returns "" when it exceeds
+// maxNameQueryBytes so that engine is scraped unfiltered.
+func encodeNameQuery(engine string, names []string) string {
+	enc := buildNameQueryValues(names).Encode()
+	if len(enc) > maxNameQueryBytes {
+		log.Log.V(logutil.DEFAULT).Info("Prometheus name[] query exceeds the size budget, scraping unfiltered",
+			"engine", engine, "bytes", len(enc), "maxBytes", maxNameQueryBytes)
+		return ""
+	}
+	return enc
+}
+
+// buildEngineQueries builds the name[] query of every engine the readers know. Each engine's
+// query holds the extras and the readers' families for that engine. Without engine readers, or
+// when they disagree on the label key, every endpoint gets the union of declared families and
+// only an empty answer is retried unfiltered.
+func buildEngineQueries(declared, extras []string, readers []engineReader) *engineQueries {
+	if len(buildNameQueryValues(declared)) == 0 {
+		return nil
+	}
+	union := &engineQueries{defaults: engineQuery{encoded: encodeNameQuery("", declared)}}
+	if len(readers) == 0 {
+		return union
+	}
+	engines := map[string]struct{}{}
+	for _, r := range readers {
+		// shortcut: readers keyed by different labels share the union query; split per reader if that setup appears.
+		if r.labelKey != readers[0].labelKey {
+			return union
+		}
+		for engine := range r.byEngine {
+			engines[engine] = struct{}{}
+		}
+	}
+	build := func(engine string) engineQuery {
+		names := slices.Clone(extras)
+		var required []string
+		for _, r := range readers {
+			names = append(names, r.families(engine)...)
+			required = append(required, r.required(engine)...)
+		}
+		return engineQuery{encoded: encodeNameQuery(engine, names), required: required}
+	}
+	q := &engineQueries{labelKey: readers[0].labelKey, defaults: build("")}
+	q.byEngine = make(map[string]engineQuery, len(engines))
+	for engine := range engines {
+		if engine != "" {
+			q.byEngine[engine] = build(engine)
+		}
+	}
+	return q
+}
+
 // newMetricsPipeline constructs the streaming family parser, extractor observer,
 // and optional Prometheus `name[]` query parameter options.
 func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
-		filter       atomic.Pointer[familyFilter]
-		encodedQuery atomic.Pointer[string]
-		declared     = slices.Clone(families)
-		opaque       bool
-		cache        = newFamilyCache()
-		whole        = newFamilyFilter(nil)
+		filter   atomic.Pointer[familyFilter]
+		queries  atomic.Pointer[engineQueries]
+		declared = slices.Clone(families)
+		extras   = slices.Clone(families)
+		readers  []engineReader
+		opaque   bool
+		cache    = newFamilyCache()
+		whole    = newFamilyFilter(nil)
 	)
 	whole.all, whole.cache = true, cache
 	newFilter := func(names []string) *familyFilter {
@@ -198,15 +330,10 @@ func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Rea
 		return f
 	}
 	updateQueryParams := func() {
-		var names []string
 		if filterByQueryParam && !opaque {
-			names = declared
-		}
-		if vals := buildNameQueryValues(names); len(vals) > 0 {
-			enc := vals.Encode()
-			encodedQuery.Store(&enc)
+			queries.Store(buildEngineQueries(declared, extras, readers))
 		} else {
-			encodedQuery.Store(nil)
+			queries.Store(nil)
 		}
 	}
 	if len(declared) > 0 {
@@ -232,7 +359,18 @@ func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Rea
 			updateQueryParams()
 			return
 		}
-		declared = append(declared, reader.MetricFamilies()...)
+		all := reader.MetricFamilies()
+		declared = append(declared, all...)
+		if er, ok := reader.(EngineFamilyReader); ok {
+			labelKey, defaults, byEngine := er.EngineFamilies()
+			requiredDefaults, requiredByEngine := er.EngineRequiredFamilies()
+			readers = append(readers, engineReader{
+				labelKey: labelKey, all: all, defaults: defaults, byEngine: byEngine,
+				requiredDefaults: requiredDefaults, requiredByEngine: requiredByEngine,
+			})
+		} else {
+			extras = append(extras, all...)
+		}
 		if !opaque && len(declared) > 0 {
 			filter.Store(newFilter(declared))
 		}
@@ -242,37 +380,70 @@ func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Rea
 	var queryOpts []http.Option
 	if filterByQueryParam {
 		queryOpts = append(queryOpts,
-			http.WithRawQueryProvider(func() string {
-				if v := encodedQuery.Load(); v != nil {
-					return *v
+			http.WithEndpointRawQueryProvider(func(meta *fwkdl.EndpointMetadata) string {
+				if q := queries.Load(); q != nil {
+					return q.lookup(meta).encoded
 				}
 				return ""
 			}),
-			http.WithRetryUnfilteredOnEmpty(func(parsed any) bool {
+			// An empty answer, or one missing a family the endpoint's engine must report, means
+			// the server ignored or mis-applied name[]; the source then scrapes unfiltered.
+			http.WithEndpointRetryUnfiltered(func(meta *fwkdl.EndpointMetadata, parsed any) bool {
 				m, ok := parsed.(PrometheusMetricMap)
-				return ok && len(m) == 0
+				if !ok {
+					return false
+				}
+				if len(m) == 0 {
+					return true
+				}
+				q := queries.Load()
+				if q == nil {
+					return false
+				}
+				for _, name := range q.lookup(meta).required {
+					if _, ok := m[name]; !ok {
+						return true
+					}
+				}
+				return false
 			}),
 		)
 	}
 	return parser, http.WithExtractorObserver(observer), queryOpts
 }
 
+// querySuffixes are the sample-name suffixes sent with each declared name. prometheus_client
+// matches name[] against exact sample names and client_golang against family names, and a
+// declared name alone does not tell a gauge from a counter or histogram, so every declared
+// name is requested with each suffix.
+var querySuffixes = []string{"_total", "_bucket", "_sum", "_count"}
+
+// buildNameQueryValues returns the sorted name[] values of names: each name, the name with
+// every querySuffixes suffix, and for a name ending in _bucket, _sum or _count its parent
+// family name. _total is never stripped, since a counter's family keeps it.
 func buildNameQueryValues(names []string) url.Values {
-	if len(names) == 0 {
-		return nil
+	seen := make(map[string]struct{}, len(names)*(len(querySuffixes)+2))
+	var unique []string
+	add := func(n string) {
+		if _, ok := seen[n]; !ok {
+			seen[n] = struct{}{}
+			unique = append(unique, n)
+		}
 	}
-	seen := make(map[string]struct{}, len(names))
-	unique := make([]string, 0, len(names))
 	for _, n := range names {
 		n = strings.TrimSpace(n)
 		if n == "" {
 			continue
 		}
-		if _, ok := seen[n]; ok {
-			continue
+		add(n)
+		for _, s := range querySuffixes {
+			add(n + s)
 		}
-		seen[n] = struct{}{}
-		unique = append(unique, n)
+		for _, s := range sampleSuffixes {
+			if parent, ok := strings.CutSuffix(n, string(s)); ok && parent != "" {
+				add(parent)
+			}
+		}
 	}
 	if len(unique) == 0 {
 		return nil

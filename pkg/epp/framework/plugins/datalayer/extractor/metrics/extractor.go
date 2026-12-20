@@ -117,18 +117,65 @@ func (ext *Extractor) Produces() map[fwkplugin.DataKey]any {
 	return produced
 }
 
-var _ sourcemetrics.FamilyReader = &Extractor{}
+var _ sourcemetrics.EngineFamilyReader = &Extractor{}
 
-// MetricFamilies lists the families of every registered engine mapping. An endpoint's engine
-// is known only at extraction time.
+// MetricFamilies lists the families of every registered engine mapping.
 func (ext *Extractor) MetricFamilies() []string {
 	var names []string
 	for _, mapping := range ext.registry.Mappings() {
-		names = append(names, mapping.MetricNames()...)
-		for _, spec := range []*Spec{mapping.CacheBlockSize, mapping.CacheNumBlocks, mapping.CacheTotalTokens, mapping.CacheOffloadDetection} {
+		names = append(names, mappingFamilies(mapping)...)
+	}
+	return names
+}
+
+// EngineFamilies lists the families of each registered engine mapping, keyed as Extract
+// resolves an endpoint's engine. The default mapping's families are returned as defaults,
+// non-nil even when that mapping reads nothing.
+func (ext *Extractor) EngineFamilies() (string, []string, map[string][]string) {
+	defaults, byEngine := ext.perEngine(mappingFamilies)
+	return ext.engineLabelKey, defaults, byEngine
+}
+
+// EngineRequiredFamilies lists, per engine as EngineFamilies does, the families of the
+// scheduling values every scrape must carry: queue depth, running requests and KV usage.
+func (ext *Extractor) EngineRequiredFamilies() ([]string, map[string][]string) {
+	return ext.perEngine(func(m *Mapping) []string {
+		var names []string
+		for _, spec := range []*Spec{m.TotalQueuedRequests, m.TotalRunningRequests, m.KVCacheUtilization} {
 			if spec != nil {
 				names = append(names, spec.Name)
 			}
+		}
+		return names
+	})
+}
+
+// perEngine applies names to each registered mapping. The default mapping's result is returned
+// as a non-nil defaults, and nil defaults means no default mapping is registered.
+func (ext *Extractor) perEngine(names func(*Mapping) []string) ([]string, map[string][]string) {
+	var defaults []string
+	engines := ext.registry.ListEngineTypes()
+	byEngine := make(map[string][]string, len(engines))
+	for _, engine := range engines {
+		mapping, ok := ext.registry.Get(engine)
+		if !ok {
+			continue
+		}
+		if engine == DefaultEngineType {
+			defaults = append([]string{}, names(mapping)...)
+			continue
+		}
+		byEngine[engine] = names(mapping)
+	}
+	return defaults, byEngine
+}
+
+// mappingFamilies lists the families one mapping reads.
+func mappingFamilies(mapping *Mapping) []string {
+	names := mapping.MetricNames()
+	for _, spec := range []*Spec{mapping.CacheBlockSize, mapping.CacheNumBlocks, mapping.CacheTotalTokens, mapping.CacheOffloadDetection} {
+		if spec != nil {
+			names = append(names, spec.Name)
 		}
 	}
 	return names
