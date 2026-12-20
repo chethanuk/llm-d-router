@@ -508,9 +508,16 @@ func TestMetricsDataSourceRetriesUnfilteredWhenRequiredFamiliesMissing(t *testin
 		}
 		return out
 	}
+	without := func(fams []family, name string) []family {
+		return slices.DeleteFunc(slices.Clone(fams), func(f family) bool { return f.name == name })
+	}
 	vllmRequired := byName(vllmExposition, "vllm:num_requests_waiting", "vllm:num_requests_running", "vllm:kv_cache_usage_perc")
-	// vllmComplete adds the cache info family, which Extract reads but the retry does not require.
+	// vllmComplete holds every family whose absence fails Extract.
 	vllmComplete := byName(vllmExposition, "vllm:num_requests_waiting", "vllm:num_requests_running", "vllm:kv_cache_usage_perc", "vllm:cache_config_info")
+	vllmLabels := map[string]string{metrics.DefaultEngineTypeLabelKey: "vllm"}
+	sglangLabels := map[string]string{metrics.DefaultEngineTypeLabelKey: "sglang"}
+	vllmWant := scheduling{waiting: 3, running: 5, kv: 0.25}
+	sglangWant := scheduling{waiting: 4, running: 7, kv: 0.5}
 	tests := []struct {
 		name      string
 		labels    map[string]string
@@ -548,6 +555,17 @@ func TestMetricsDataSourceRetriesUnfilteredWhenRequiredFamiliesMissing(t *testin
 			full:     vllmExposition,
 			want:     scheduling{waiting: 3, running: 5, kv: 0.25},
 		},
+		{name: "vllm_answer_missing_the_queue_alone_is_retried", labels: vllmLabels, filtered: without(vllmComplete, "vllm:num_requests_waiting"), full: vllmExposition, wantRetry: true, want: vllmWant},
+		{name: "vllm_answer_missing_running_alone_is_retried", labels: vllmLabels, filtered: without(vllmComplete, "vllm:num_requests_running"), full: vllmExposition, wantRetry: true, want: vllmWant},
+		{name: "vllm_answer_missing_kv_usage_alone_is_retried", labels: vllmLabels, filtered: without(vllmComplete, "vllm:kv_cache_usage_perc"), full: vllmExposition, wantRetry: true, want: vllmWant},
+		{name: "vllm_answer_missing_cache_config_info_is_retried", labels: vllmLabels, filtered: without(vllmComplete, "vllm:cache_config_info"), full: vllmExposition, wantRetry: true, want: vllmWant},
+		{name: "sglang_answer_missing_the_queue_alone_is_retried", labels: sglangLabels, filtered: without(sglangExposition, "sglang:num_queue_reqs"), full: sglangExposition, wantRetry: true, want: sglangWant},
+		{name: "sglang_answer_missing_running_alone_is_retried", labels: sglangLabels, filtered: without(sglangExposition, "sglang:num_running_reqs"), full: sglangExposition, wantRetry: true, want: sglangWant},
+		{name: "sglang_answer_missing_kv_usage_alone_is_retried", labels: sglangLabels, filtered: without(sglangExposition, "sglang:token_usage"), full: sglangExposition, wantRetry: true, want: sglangWant},
+		{name: "sglang_answer_missing_page_size_is_retried", labels: sglangLabels, filtered: without(sglangExposition, "sglang:page_size"), full: sglangExposition, wantRetry: true, want: sglangWant},
+		{name: "sglang_answer_missing_num_pages_is_retried", labels: sglangLabels, filtered: without(sglangExposition, "sglang:num_pages"), full: sglangExposition, wantRetry: true, want: sglangWant},
+		{name: "sglang_answer_without_its_histogram_is_not_retried", labels: sglangLabels, filtered: without(sglangExposition, "sglang:e2e_request_latency_seconds"), full: sglangExposition, want: sglangWant},
+		{name: "unlabeled_endpoint_missing_one_default_engine_family_is_retried", filtered: without(vllmComplete, "vllm:cache_config_info"), full: vllmExposition, wantRetry: true, want: vllmWant},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

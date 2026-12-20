@@ -138,11 +138,12 @@ func (ext *Extractor) EngineFamilies() (string, []string, map[string][]string) {
 }
 
 // EngineRequiredFamilies lists, per engine as EngineFamilies does, the families of the
-// scheduling values every scrape must carry: queue depth, running requests and KV usage.
+// values whose absence fails Extract: queue depth, running requests, KV usage and the
+// configured cache info, block size and block count.
 func (ext *Extractor) EngineRequiredFamilies() ([]string, map[string][]string) {
 	return ext.perEngine(func(m *Mapping) []string {
 		var names []string
-		for _, spec := range []*Spec{m.TotalQueuedRequests, m.TotalRunningRequests, m.KVCacheUtilization} {
+		for _, spec := range []*Spec{m.TotalQueuedRequests, m.TotalRunningRequests, m.KVCacheUtilization, m.CacheInfo, m.CacheBlockSize, m.CacheNumBlocks} {
 			if spec != nil {
 				names = append(names, spec.Name)
 			}
