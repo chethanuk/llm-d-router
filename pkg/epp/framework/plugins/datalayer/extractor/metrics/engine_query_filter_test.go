@@ -19,6 +19,7 @@ package metrics_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -518,8 +519,12 @@ func TestMetricsDataSourceRetriesUnfilteredWhenRequiredFamiliesMissing(t *testin
 	sglangLabels := map[string]string{metrics.DefaultEngineTypeLabelKey: "sglang"}
 	vllmWant := scheduling{waiting: 3, running: 5, kv: 0.25}
 	sglangWant := scheduling{waiting: 4, running: 7, kv: 0.5}
+	customPromptTokens := func(optional bool) string {
+		return fmt.Sprintf(`{"engineConfigs":[{"name":"vllm","queuedRequestsSpec":"vllm:num_requests_waiting","runningRequestsSpec":"vllm:num_requests_running","kvUsageSpec":"vllm:kv_cache_usage_perc","customMetrics":[{"attributeKey":"custom.prompt_tokens","metricSpec":"vllm:prompt_tokens_total","optional":%t}]}]}`, optional)
+	}
 	tests := []struct {
 		name      string
+		extractor string
 		labels    map[string]string
 		filtered  []family
 		full      []family
@@ -548,6 +553,23 @@ func TestMetricsDataSourceRetriesUnfilteredWhenRequiredFamiliesMissing(t *testin
 			filtered: vllmComplete,
 			full:     vllmExposition,
 			want:     scheduling{waiting: 3, running: 5, kv: 0.25},
+		},
+		{
+			name:      "vllm_answer_missing_a_required_custom_metric_is_retried_unfiltered",
+			extractor: customPromptTokens(false),
+			labels:    map[string]string{metrics.DefaultEngineTypeLabelKey: "vllm"},
+			filtered:  vllmRequired,
+			full:      vllmExposition,
+			wantRetry: true,
+			want:      scheduling{waiting: 3, running: 5, kv: 0.25},
+		},
+		{
+			name:      "vllm_answer_missing_an_optional_custom_metric_is_not_retried",
+			extractor: customPromptTokens(true),
+			labels:    map[string]string{metrics.DefaultEngineTypeLabelKey: "vllm"},
+			filtered:  vllmRequired,
+			full:      vllmExposition,
+			want:      scheduling{waiting: 3, running: 5, kv: 0.25},
 		},
 		{
 			name:     "unlabeled_endpoint_checks_the_default_engine_families",
@@ -587,7 +609,7 @@ func TestMetricsDataSourceRetriesUnfilteredWhenRequiredFamiliesMissing(t *testin
 			defer srv.Close()
 			u, err := url.Parse(srv.URL)
 			require.NoError(t, err)
-			src, ext := newPipeline(t, histogramSourceParams, "")
+			src, ext := newPipeline(t, histogramSourceParams, tc.extractor)
 			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host, Labels: tc.labels}, nil)
 			requests := func() []bool {
 				mu.Lock()

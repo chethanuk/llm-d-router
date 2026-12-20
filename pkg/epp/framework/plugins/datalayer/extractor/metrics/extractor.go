@@ -138,14 +138,20 @@ func (ext *Extractor) EngineFamilies() (string, []string, map[string][]string) {
 }
 
 // EngineRequiredFamilies lists, per engine as EngineFamilies does, the families of the
-// values whose absence fails Extract: queue depth, running requests, KV usage and the
-// configured cache info, block size and block count.
+// values whose absence fails Extract: queue depth, running requests, KV usage, the
+// configured cache info, block size and block count, and the custom metrics not marked
+// optional.
 func (ext *Extractor) EngineRequiredFamilies() ([]string, map[string][]string) {
 	return ext.perEngine(func(m *Mapping) []string {
 		var names []string
 		for _, spec := range []*Spec{m.TotalQueuedRequests, m.TotalRunningRequests, m.KVCacheUtilization, m.CacheInfo, m.CacheBlockSize, m.CacheNumBlocks} {
 			if spec != nil {
 				names = append(names, spec.Name)
+			}
+		}
+		for _, custom := range m.CustomMetrics {
+			if custom.Spec != nil && !custom.Optional {
+				names = append(names, custom.Spec.Name)
 			}
 		}
 		return names
