@@ -22,7 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"sync/atomic"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,20 +64,26 @@ func TestUnionModeRetriesPartialAnswerMissingRequiredFamily(t *testing.T) {
 		name         string
 		labels       map[string]string
 		served       []string
-		wantRequests int
+		wantFiltered []bool
 	}{
-		{name: "missing_required_of_reader_a", labels: map[string]string{"key-a": "vllm"}, served: []string{"b_default", "a_other"}, wantRequests: 2},
-		{name: "missing_required_of_reader_b", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue"}, wantRequests: 2},
-		{name: "unresolved_label_requires_defaults", labels: nil, served: []string{"a_other"}, wantRequests: 2},
-		{name: "all_required_present", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue", "b_queue"}, wantRequests: 1},
+		{name: "missing_required_of_reader_a", labels: map[string]string{"key-a": "vllm"}, served: []string{"b_default", "a_other"}, wantFiltered: []bool{true, false}},
+		{name: "missing_required_of_reader_b", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue"}, wantFiltered: []bool{true, false}},
+		{name: "unresolved_label_requires_defaults", labels: nil, served: []string{"a_other"}, wantFiltered: []bool{true, false}},
+		{name: "all_required_present", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue", "b_queue"}, wantFiltered: []bool{true}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var requests atomic.Int32
+			var (
+				mu       sync.Mutex
+				filtered []bool
+			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
+				hasNameQuery := len(r.URL.Query()["name[]"]) > 0
+				mu.Lock()
+				filtered = append(filtered, hasNameQuery)
+				mu.Unlock()
 				names := tc.served
-				if len(r.URL.Query()["name[]"]) == 0 {
+				if !hasNameQuery {
 					names = []string{"a_queue", "a_other", "a_default", "b_queue", "b_default"}
 				}
 				for _, n := range names {
@@ -97,7 +103,9 @@ func TestUnionModeRetriesPartialAnswerMissingRequiredFamily(t *testing.T) {
 			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host, Labels: tc.labels}, nil)
 			_, err = src.Poll(context.Background(), ep)
 			require.NoError(t, err)
-			assert.EqualValues(t, tc.wantRequests, requests.Load())
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tc.wantFiltered, filtered, "name[] presence per request, in order")
 		})
 	}
 }

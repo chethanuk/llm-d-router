@@ -598,10 +598,13 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				u.RawQuery = origRawQuery
 				filtered := res
 				res, err = fetch(u)
-				if err != nil && hasContent(filtered) {
+				switch {
+				case err != nil && ctx.Err() != nil:
+					// The poll itself was cancelled or timed out: surface it, do not memoize.
+				case err != nil && hasContent(filtered):
 					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
 					res, err = filtered, nil
-				} else {
+				default:
 					s.recordFilterFallback(ctx, baseURLKey, time.Now())
 				}
 			}
