@@ -207,21 +207,56 @@ func restrictLikePrometheusClient(page string, names []string) string {
 	return out.String()
 }
 
-// A selector naming one sample of a histogram must bring back the whole histogram from a server
-// that filters by exact sample name, or the parsed family loses its sum and count.
-func TestNameQueryKeepsWholeHistogramFromSampleNameFilteringServer(t *testing.T) {
+// restrictLikeClientGolang mimics client_golang's promhttp: it keeps the families, metadata and
+// samples, whose family name is in names.
+func restrictLikeClientGolang(page string, names []string) string {
+	var out strings.Builder
+	keep := false
+	for _, line := range strings.SplitAfter(page, "\n") {
+		if fields := strings.Fields(line); len(fields) > 2 && fields[0] == "#" {
+			keep = slices.Contains(names, fields[2])
+		}
+		if keep {
+			out.WriteString(line)
+		}
+	}
+	return out.String()
+}
+
+// A family declared by one histogram sample name must come back from servers that filter by
+// exact sample name and by family name. The parser, built from the declared name as in
+// production, keeps those samples as an untyped family of that name.
+func TestNameQueryKeepsDeclaredHistogramSample(t *testing.T) {
 	const page = "# HELP h latency\n# TYPE h histogram\n" +
 		"h_bucket{le=\"1\"} 2\nh_bucket{le=\"+Inf\"} 3\nh_sum 4.5\nh_count 3\n"
-	for _, selector := range []string{"h_bucket", "h_sum", "h_count"} {
-		t.Run(selector, func(t *testing.T) {
-			body := restrictLikePrometheusClient(page, buildNameQueryValues([]string{selector})["name[]"])
-			got, err := newFamilyFilter([]string{"h"}).parse(strings.NewReader(body))
-			require.NoError(t, err)
-			require.Contains(t, got, "h", "served body:\n%s", body)
-			hist := got["h"].GetMetric()[0].GetHistogram()
-			assert.Equal(t, 4.5, hist.GetSampleSum(), "served body:\n%s", body)
-			assert.Equal(t, uint64(3), hist.GetSampleCount(), "served body:\n%s", body)
-			assert.Len(t, hist.GetBucket(), 2, "served body:\n%s", body)
-		})
+	tests := []struct {
+		selector string
+		want     []float64
+	}{
+		{selector: "h_bucket", want: []float64{2, 3}},
+		{selector: "h_sum", want: []float64{4.5}},
+		{selector: "h_count", want: []float64{3}},
+	}
+	servers := []struct {
+		name     string
+		restrict func(page string, names []string) string
+	}{
+		{name: "prometheus_client", restrict: restrictLikePrometheusClient},
+		{name: "client_golang", restrict: restrictLikeClientGolang},
+	}
+	for _, server := range servers {
+		for _, tc := range tests {
+			t.Run(server.name+"_"+tc.selector, func(t *testing.T) {
+				body := server.restrict(page, buildNameQueryValues([]string{tc.selector})["name[]"])
+				got, err := newFamilyFilter([]string{tc.selector}).parse(strings.NewReader(body))
+				require.NoError(t, err)
+				require.Contains(t, got, tc.selector, "served body:\n%s", body)
+				var values []float64
+				for _, m := range got[tc.selector].GetMetric() {
+					values = append(values, m.GetUntyped().GetValue())
+				}
+				assert.Equal(t, tc.want, values, "served body:\n%s", body)
+			})
+		}
 	}
 }
