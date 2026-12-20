@@ -307,16 +307,19 @@ func buildEngineQueries(declared, extras []string, readers []engineReader, targe
 	if len(buildNameQueryValues(declared)) == 0 {
 		return nil
 	}
-	union := &engineQueries{defaults: engineQuery{encoded: encodeNameQuery("", declared, targetBytes)}}
+	union := func() *engineQueries {
+		return &engineQueries{defaults: engineQuery{encoded: encodeNameQuery("", declared, targetBytes)}}
+	}
 	if len(readers) == 0 {
-		return union
+		return union()
 	}
 	engines := map[string]struct{}{}
 	for _, r := range readers {
 		// shortcut: readers keyed by different labels share the union query; split per reader if that setup appears.
 		if r.labelKey != readers[0].labelKey {
-			union.unionReaders = readers
-			return union
+			q := union()
+			q.unionReaders = readers
+			return q
 		}
 		for engine := range r.byEngine {
 			engines[engine] = struct{}{}
