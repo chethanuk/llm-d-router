@@ -634,9 +634,8 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			case applyFilter && errors.As(err, &status) && rejectsQuery(status.code):
 				// A server or proxy refused the query itself; the unfiltered URL may still work.
 				u.RawQuery = origRawQuery
-				if res, _, err = fetch(u); err == nil {
-					s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
-				}
+				res, _, err = fetch(u)
+				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
 			case !complete:
 				// Endpoint returned an empty or incomplete 200 payload for a filtered query
 				// (e.g. multiprocess Prometheus without support_collectors_without_names);
@@ -646,11 +645,9 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				res, _, err = fetch(u)
 				switch {
 				case err != nil && ctx.Err() != nil:
-					// The poll itself was cancelled or timed out: surface it, and memoize only a
-					// filtered answer without required families, which settles the probe whatever the retry did.
-					if found == 0 {
-						s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty")
-					}
+					// The poll itself was cancelled or timed out: surface it. The incomplete filtered
+					// answer settles the probe whatever the retry did.
+					s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 				case err != nil && found > 0:
 					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
 					res, err = filtered, nil

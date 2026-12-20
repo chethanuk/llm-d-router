@@ -87,12 +87,12 @@ The plugin config supports:
     5 minutes before re-probing; otherwise it keeps the filtered answer. If the unfiltered
     scrape fails, a filtered answer holding some of the families is kept and the next poll
     sends `name[]` again, except when the poll was cancelled or reached its deadline, which
-    fails the poll. A server that
+    fails the poll and starts the memo. A server that
     ignores `name[]` returns samples that were never requested. When that answer carries every
     required family, the source keeps it without a second fetch and starts the same 5-minute
     memo; otherwise the incomplete-answer retry applies. A filtered scrape answered with HTTP
-    400, 413, 414 or 431 is retried once without `name[]`, and a successful retry starts the
-    same memo. Servers known to ignore `name[]` are `client_golang` releases before 1.24 and
+    400, 413, 414 or 431 is retried once without `name[]` and starts the same memo whatever the
+    retry returns. Servers known to ignore `name[]` are `client_golang` releases before 1.24 and
     vLLM builds affected by
     [vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140). SGLang
     in multiprocess mode returns an empty filtered response and is scraped unfiltered
