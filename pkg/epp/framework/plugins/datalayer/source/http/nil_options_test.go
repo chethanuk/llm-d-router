@@ -25,7 +25,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-// A nil provider or retry predicate leaves the feature off and Poll does not panic.
+// A nil query provider disables filtering; a nil retry predicate disables fallback retries, and Poll does not panic.
 func TestNilQueryOptionsAreIgnored(t *testing.T) {
 	tests := []struct {
 		name string
