@@ -2167,9 +2167,11 @@ func TestVLLMHTTPGenerate_AcceptsVLLMRenderOutput(t *testing.T) {
 		body                  string
 		wantBypassPrefixCache bool
 		wantStopStrings       []string
+		wantStream            bool
 	}{
 		{name: "v0_31_0_render", body: renderV031(renderSampling(), "null")},
 		{name: "v0_31_0_render_with_token_offsets", body: renderV031(renderSampling(), "[[0,2],[2,5],[5,6],[6,8]]")},
+		{name: "v0_31_0_render_stream", body: strings.Replace(renderV031(renderSampling(), "null"), `"stream":false`, `"stream":true`, 1), wantStream: true},
 		{
 			name:                  "skip_reading_prefix_cache_bypasses_prefix_cache",
 			body:                  renderV031(`{"max_tokens":64,"prompt_logprobs":1,"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":true}`, "null"),
@@ -2190,7 +2192,12 @@ func TestVLLMHTTPGenerate_AcceptsVLLMRenderOutput(t *testing.T) {
 			require.True(t, ok)
 			got := call.Request
 			require.Equal(t, []uint32{151644, 872, 198, 151645}, got.GetTokenIds().GetIds())
-			require.Equal(t, tc.wantBypassPrefixCache, got.GetKv().GetBypassPrefixCache())
+			require.Equal(t, tc.wantStream, call.Stream)
+			if tc.wantBypassPrefixCache {
+				require.True(t, got.GetKv().GetBypassPrefixCache())
+			} else {
+				require.Nil(t, got.GetKv())
+			}
 			if tc.wantStopStrings != nil {
 				require.Equal(t, tc.wantStopStrings, got.GetStopping().GetStopStrings())
 			}
