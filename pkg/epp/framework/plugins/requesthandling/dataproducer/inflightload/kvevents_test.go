@@ -29,6 +29,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -38,6 +40,7 @@ import (
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
@@ -470,11 +473,27 @@ func TestKVEventPrefillCompletion_ClientSessionIDIsTheStamp(t *testing.T) {
 	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
 }
 
-// vLLM's HTTP generate API echoes only the session header, ignoring a body
+// vllm.Inference Generate echoes only GenerateRequest.session_id, and vLLM's
+// HTTP generate API echoes only the session header, ignoring a body
 // session_id.
 func TestKVEventPrefillCompletion_GenerateSessionIDMatchesEngine(t *testing.T) {
 	t.Parallel()
 	prompt := seq(0, 200)
+	session := "client-session"
+	grpcFramed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Model:     "m",
+		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: prompt}},
+		SessionId: &session,
+	})
+	require.NoError(t, err)
+	grpcParsed, err := vllminference.NewVllmInferenceParser().ParseRequest(context.Background(), grpcFramed,
+		map[string]string{":path": vllmpb.Inference_Generate_FullMethodName})
+	require.NoError(t, err)
+	noSessionFramed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: prompt}},
+	})
+	require.NoError(t, err)
 	httpParsed, err := vllmhttp.NewVllmHTTPParser().ParseRequest(context.Background(),
 		[]byte(`{"model":"m","token_ids":[1,2,3],"sampling_params":{"max_tokens":4},"session_id":"client-session"}`),
 		map[string]string{":path": reqcommon.PathVLLMGenerate})
@@ -489,7 +508,12 @@ func TestKVEventPrefillCompletion_GenerateSessionIDMatchesEngine(t *testing.T) {
 		// wantPrefill is the prefill load left after the store event.
 		wantPrefill int64
 	}{
+		{name: "grpc_session_id_field", path: vllmpb.Inference_Generate_FullMethodName, payload: grpcParsed.Body.Payload, engineStamp: session},
+		{name: "grpc_stream_session_id_field", path: vllmpb.Inference_GenerateStream_FullMethodName, payload: grpcParsed.Body.Payload, engineStamp: session},
 		{name: "http_body_session_id_ignored", path: reqcommon.PathVLLMGenerate, payload: httpParsed.Body.Payload, engineStamp: "req-g"},
+		// Without session_id the engine stores with no session, so the request
+		// is not watched and completes at the first response byte instead.
+		{name: "grpc_without_session_id_not_watched", path: vllmpb.Inference_Generate_FullMethodName, payload: fwkrequest.PayloadBytes(noSessionFramed), engineStamp: "", wantPrefill: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -515,6 +539,24 @@ func TestKVEventPrefillCompletion_GenerateSessionIDMatchesEngine(t *testing.T) {
 				"the store event tagged with the id the engine received completes the prefill footprint")
 		})
 	}
+}
+
+func TestSessionStampGenerateWithoutSessionID(t *testing.T) {
+	t.Parallel()
+	framed, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: seq(0, 64)}},
+	})
+	require.NoError(t, err)
+	req := newStampedRequest("req-g", seq(0, 64))
+	req.Headers[":path"] = vllmpb.Inference_Generate_FullMethodName
+	req.Body.Payload = fwkrequest.PayloadBytes(framed)
+	stamp, own, ok := sessionStamp(req, engineadapter.EngineTypeVLLM, true)
+	require.False(t, ok)
+	require.False(t, own)
+	require.Empty(t, stamp, "the engine ignores a session header, so there is no stamp to wait for")
+	_, stamped := req.Headers[sessionIDHeader]
+	require.False(t, stamped, "no header is stamped that the engine would ignore")
 }
 
 func TestSessionStampPrecedence(t *testing.T) {
