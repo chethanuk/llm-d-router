@@ -62,18 +62,18 @@ sglang:prompt_tokens_created 1.7e+09
 
 // nameServer serves blocks keyed by the name[] value that selects them, plus unusedBlock when
 // unfiltered. mode "honour" answers name[] with the selected blocks, "ignore" with the full
-// body, and "empty" with an empty 200. It records, per request, whether name[] was sent.
+// body, and "empty" with an empty 200. It records the name[] values of each request.
 type nameServer struct {
 	mode   string
 	blocks map[string]string
 	mu     sync.Mutex
-	seen   []bool
+	names  [][]string
 }
 
 func (s *nameServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	names := r.URL.Query()["name[]"]
 	s.mu.Lock()
-	s.seen = append(s.seen, len(names) > 0)
+	s.names = append(s.names, names)
 	s.mu.Unlock()
 	switch {
 	case len(names) > 0 && s.mode == "empty":
@@ -92,12 +92,23 @@ func (s *nameServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(unusedBlock))
 }
 
-func (s *nameServer) take() []bool {
+// take returns the name[] values of each request since the last call.
+func (s *nameServer) take() [][]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	seen := s.seen
-	s.seen = nil
-	return seen
+	names := s.names
+	s.names = nil
+	return names
+}
+
+// takeSent returns, per request since the last call, whether it sent name[].
+func (s *nameServer) takeSent() []bool {
+	requests := s.take()
+	sent := make([]bool, 0, len(requests))
+	for _, names := range requests {
+		sent = append(sent, len(names) > 0)
+	}
+	return sent
 }
 
 func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
@@ -112,7 +123,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 		wantName [][]bool
 	}{
 		{
-			name:     "server honouring name[] is scraped filtered every poll",
+			name:     "server_honouring_names_is_scraped_filtered_every_poll",
 			params:   `{}`,
 			mode:     "honour",
 			blocks:   running,
@@ -120,7 +131,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 			wantName: [][]bool{{true}, {true}},
 		},
 		{
-			name:     "server ignoring name[] costs one fetch and is then scraped unfiltered",
+			name:     "server_ignoring_names_costs_one_fetch_then_scrapes_unfiltered",
 			params:   `{}`,
 			mode:     "ignore",
 			blocks:   running,
@@ -128,7 +139,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 			wantName: [][]bool{{true}, {false}},
 		},
 		{
-			name:     "empty filtered answer retries unfiltered and is then scraped unfiltered",
+			name:     "empty_filtered_answer_retries_then_scrapes_unfiltered",
 			params:   `{}`,
 			mode:     "empty",
 			blocks:   running,
@@ -136,7 +147,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 			wantName: [][]bool{{true, false}, {false}},
 		},
 		{
-			name:     "histogram sum and count samples of a declared bucket are not an ignored filter",
+			name:     "histogram_sum_and_count_of_a_declared_bucket_are_not_ignored",
 			params:   `{}`,
 			mode:     "honour",
 			blocks:   map[string]string{"vllm:e2e_latency_seconds": histogramBlock},
@@ -144,7 +155,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 			wantName: [][]bool{{true}, {true}},
 		},
 		{
-			name:     "parent counter metadata sent with a requested created sample is not an ignored filter",
+			name:     "parent_counter_metadata_of_a_created_sample_is_not_ignored",
 			params:   `{}`,
 			mode:     "honour",
 			blocks:   map[string]string{"sglang:prompt_tokens_created": pythonCreatedBlock},
@@ -152,15 +163,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 			wantName: [][]bool{{true}, {true}},
 		},
 		{
-			name:     "family selected by a name[] in the configured path is not an ignored filter",
-			params:   `{"path":"/metrics?name[]=vllm:path_gauge"}`,
-			mode:     "honour",
-			blocks:   map[string]string{"vllm:num_requests_running": runningBlock, "vllm:path_gauge": pathBlock},
-			families: []string{"vllm:num_requests_running"},
-			wantName: [][]bool{{true}, {true}},
-		},
-		{
-			name:     "explicit filterByQueryParam false never sends name[]",
+			name:     "explicit_filter_false_never_sends_names",
 			params:   `{"filterByQueryParam":false}`,
 			mode:     "ignore",
 			blocks:   running,
@@ -189,7 +192,7 @@ func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
 			for poll, want := range tc.wantName {
 				m, err := src.Poll(context.Background(), ep)
 				require.NoError(t, err)
-				assert.Equal(t, want, ns.take(), "poll %d", poll+1)
+				assert.Equal(t, want, ns.takeSent(), "poll %d", poll+1)
 				got = append(got, m)
 			}
 
@@ -250,4 +253,39 @@ func TestMetricsDataSourcePathHistogramIsNotAnIgnoredFilter(t *testing.T) {
 		assert.Contains(t, q, "latency", "poll %d", i+1)
 		assert.Contains(t, q, "vllm:num_requests_running", "poll %d", i+1)
 	}
+}
+
+// A name[] in the configured path is not an ignored filter: both polls send it with the
+// generated selectors and stay filtered. Explicit false drops only the generated selectors.
+func TestMetricsDataSourceConfiguredPathNameIsNotAnIgnoredFilter(t *testing.T) {
+	ns := &nameServer{mode: "honour", blocks: map[string]string{"vllm:num_requests_running": runningBlock, "vllm:path_gauge": pathBlock}}
+	srv := httptest.NewServer(ns)
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, nil)
+	newSource := func(params string) *sourcehttp.HTTPDataSource[PrometheusMetricMap] {
+		p, err := MetricsDataSourceFactory("metrics", json.NewDecoder(strings.NewReader(params)), nil)
+		require.NoError(t, err)
+		src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+		require.NoError(t, src.AppendExtractor(familyExtractor{name: "ext", families: []string{"vllm:num_requests_running"}}))
+		return src
+	}
+
+	src := newSource(`{"path":"/metrics?name[]=vllm:path_gauge"}`)
+	wantNames := []string{
+		"vllm:path_gauge",
+		"vllm:num_requests_running", "vllm:num_requests_running_bucket", "vllm:num_requests_running_count",
+		"vllm:num_requests_running_sum", "vllm:num_requests_running_total",
+	}
+	for poll := range 2 {
+		m, err := src.Poll(context.Background(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{wantNames}, ns.take(), "poll %d", poll+1)
+		require.Contains(t, m, "vllm:num_requests_running", "poll %d", poll+1)
+	}
+
+	_, err = newSource(`{"path":"/metrics?name[]=vllm:path_gauge","filterByQueryParam":false}`).Poll(context.Background(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, [][]string{{"vllm:path_gauge"}}, ns.take())
 }

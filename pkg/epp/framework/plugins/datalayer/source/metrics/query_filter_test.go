@@ -228,7 +228,7 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			},
 		},
 		{
-			name:            "explicit filterByQueryParam false sends no name[] query params",
+			name:            "explicit_filter_false_sends_no_name_query_params",
 			params:          `{"filterByQueryParam":false}`,
 			extractors:      []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
 			wantNameParams:  nil,
