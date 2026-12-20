@@ -121,8 +121,9 @@ var _ sourcemetrics.EngineFamilyReader = &Extractor{}
 
 // MetricFamilies lists the families of every registered engine mapping.
 func (ext *Extractor) MetricFamilies() []string {
-	var names []string
-	for _, mapping := range ext.registry.Mappings() {
+	mappings := ext.registry.Mappings()
+	names := make([]string, 0, len(mappings))
+	for _, mapping := range mappings {
 		names = append(names, mappingFamilies(mapping)...)
 	}
 	return names

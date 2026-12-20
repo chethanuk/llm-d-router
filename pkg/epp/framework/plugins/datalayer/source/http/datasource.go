@@ -221,6 +221,9 @@ func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 // string (without leading '?') to append to each scraped URL while preserving
 // any existing path query string verbatim. Returning "" leaves the URL unchanged.
 func WithRawQueryProvider(fn func() string) Option {
+	if fn == nil {
+		return WithEndpointRawQueryProvider(nil)
+	}
 	return WithEndpointRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return fn() })
 }
 
@@ -233,6 +236,9 @@ func WithEndpointRawQueryProvider(fn func(*fwkdl.EndpointMetadata) string) Optio
 // WithRetryUnfilteredOnEmpty instructs Poll to retry a scrape once without the
 // extra query string when isEmpty(parsed) reports an empty filtered payload.
 func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
+	if isEmpty == nil {
+		return WithEndpointRetryUnfiltered(nil)
+	}
 	return WithEndpointRetryUnfiltered(func(_ *fwkdl.EndpointMetadata, parsed any) bool { return isEmpty(parsed) })
 }
 
@@ -589,9 +595,15 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				// Endpoint returned an empty or incomplete 200 payload for a filtered query
 				// (e.g. multiprocess Prometheus without support_collectors_without_names);
 				// fall back to an unfiltered scrape and memoize per base scrape URL.
-				s.recordFilterFallback(baseURLKey, time.Now())
 				u.RawQuery = origRawQuery
+				filtered := res
 				res, err = fetch(u)
+				if err != nil && hasContent(filtered) {
+					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
+					res, err = filtered, nil
+				} else {
+					s.recordFilterFallback(ctx, baseURLKey, time.Now())
+				}
 			}
 			results[i], errs[i] = res, err
 			if errs[i] != nil && p != nil {
@@ -734,10 +746,18 @@ func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bo
 	return false
 }
 
-func (s *HTTPDataSource[T]) recordFilterFallback(key string, now time.Time) {
+// hasContent reports whether a parsed payload is a non-empty map or slice.
+func hasContent(res any) bool {
+	v := reflect.ValueOf(res)
+	return (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) && v.Len() > 0
+}
+
+func (s *HTTPDataSource[T]) recordFilterFallback(ctx context.Context, key string, now time.Time) {
 	if key == "" {
 		return
 	}
+	log.FromContext(ctx).V(logging.DEFAULT).Info("filtered scrape empty or incomplete, scraping unfiltered",
+		"url", key, "reprobeAfter", filterFallbackReprobeInterval)
 	s.filterFallbackMu.Lock()
 	defer s.filterFallbackMu.Unlock()
 	if s.filterFallbackUntil == nil {

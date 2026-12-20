@@ -126,9 +126,11 @@ func namesWithEncodedLen(t *testing.T, prefix string, n int) []string {
 	return nil
 }
 
-// A name[] query larger than maxNameQueryBytes risks an HTTP 431/414 from proxies, so that
+// A request target larger than maxRequestTargetBytes risks an HTTP 431/414 from proxies, so that
 // query is dropped and the endpoint is scraped unfiltered; queries within budget are kept.
 func TestBuildEngineQueriesNameQuerySizeBudget(t *testing.T) {
+	target := requestTargetBytes("/metrics")
+	budget := maxRequestTargetBytes - target
 	small := []string{"small:gauge"}
 	smallEnc := buildNameQueryValues(small).Encode()
 	tests := []struct {
@@ -137,10 +139,10 @@ func TestBuildEngineQueriesNameQuerySizeBudget(t *testing.T) {
 		engineReader bool
 		wantFiltered bool
 	}{
-		{name: "defaults_query_at_budget_is_kept", size: maxNameQueryBytes, wantFiltered: true},
-		{name: "defaults_query_over_budget_scrapes_unfiltered", size: maxNameQueryBytes + 1},
-		{name: "engine_query_at_budget_is_kept", size: maxNameQueryBytes, engineReader: true, wantFiltered: true},
-		{name: "engine_query_over_budget_scrapes_unfiltered", size: maxNameQueryBytes + 1, engineReader: true},
+		{name: "defaults_query_at_budget_is_kept", size: budget, wantFiltered: true},
+		{name: "defaults_query_over_budget_scrapes_unfiltered", size: budget + 1},
+		{name: "engine_query_at_budget_is_kept", size: budget, engineReader: true, wantFiltered: true},
+		{name: "engine_query_over_budget_scrapes_unfiltered", size: budget + 1, engineReader: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,7 +153,7 @@ func TestBuildEngineQueriesNameQuerySizeBudget(t *testing.T) {
 				require.Len(t, wantBig, tc.size)
 			}
 			if !tc.engineReader {
-				q := buildEngineQueries(big, big, nil)
+				q := buildEngineQueries(big, big, nil, target)
 				require.NotNil(t, q)
 				assert.Equal(t, wantBig, q.defaults.encoded)
 				return
@@ -162,7 +164,7 @@ func TestBuildEngineQueriesNameQuerySizeBudget(t *testing.T) {
 				defaults: small,
 				byEngine: map[string][]string{"big": big, "small": small},
 			}
-			q := buildEngineQueries(reader.all, nil, []engineReader{reader})
+			q := buildEngineQueries(reader.all, nil, []engineReader{reader}, target)
 			require.NotNil(t, q)
 			assert.Equal(t, wantBig, q.byEngine["big"].encoded)
 			assert.Equal(t, smallEnc, q.byEngine["small"].encoded, "an engine under budget stays filtered")

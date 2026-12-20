@@ -65,8 +65,8 @@ var familyOnlyNames = []string{"custom:fr", "custom:fr_total", "custom:fr_bucket
 
 // family is one metric family of an exposition.
 type family struct {
-	name, typ string
-	samples   []string
+	name, metricType string
+	samples          []string
 }
 
 // keepFunc reports whether a sample of a family is served.
@@ -86,7 +86,7 @@ func render(fams []family, keep keepFunc) string {
 		if len(kept) == 0 {
 			continue
 		}
-		b.WriteString("# TYPE " + f.name + " " + f.typ + "\n" + strings.Join(kept, "\n") + "\n")
+		b.WriteString("# TYPE " + f.name + " " + f.metricType + "\n" + strings.Join(kept, "\n") + "\n")
 	}
 	return b.String()
 }

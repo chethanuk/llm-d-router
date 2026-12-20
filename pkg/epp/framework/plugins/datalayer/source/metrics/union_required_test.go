@@ -1,0 +1,103 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package metrics
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
+)
+
+// engineExtractor is an EngineFamilyReader keyed by labelKey that requires reqByEngine[engine].
+type engineExtractor struct {
+	familyExtractor
+	labelKey    string
+	reqDefaults []string
+	reqByEngine map[string][]string
+}
+
+func (e engineExtractor) EngineFamilies() (string, []string, map[string][]string) {
+	return e.labelKey, e.families, nil
+}
+
+func (e engineExtractor) EngineRequiredFamilies() ([]string, map[string][]string) {
+	return e.reqDefaults, e.reqByEngine
+}
+
+// Readers keyed by different labels share one union query, but a filtered answer that lacks a
+// family the endpoint's engines require is still retried unfiltered.
+func TestUnionModeRetriesPartialAnswerMissingRequiredFamily(t *testing.T) {
+	readerA := engineExtractor{
+		familyExtractor: familyExtractor{name: "a", families: []string{"a_queue", "a_other"}},
+		labelKey:        "key-a", reqDefaults: []string{"a_default"}, reqByEngine: map[string][]string{"vllm": {"a_queue"}},
+	}
+	readerB := engineExtractor{
+		familyExtractor: familyExtractor{name: "b", families: []string{"b_queue"}},
+		labelKey:        "key-b", reqDefaults: []string{"b_default"}, reqByEngine: map[string][]string{"sglang": {"b_queue"}},
+	}
+	tests := []struct {
+		name         string
+		labels       map[string]string
+		served       []string
+		wantRequests int
+	}{
+		{name: "missing_required_of_reader_a", labels: map[string]string{"key-a": "vllm"}, served: []string{"b_default", "a_other"}, wantRequests: 2},
+		{name: "missing_required_of_reader_b", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue"}, wantRequests: 2},
+		{name: "unresolved_label_requires_defaults", labels: nil, served: []string{"a_other"}, wantRequests: 2},
+		{name: "all_required_present", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue", "b_queue"}, wantRequests: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				names := tc.served
+				if len(r.URL.Query()["name[]"]) == 0 {
+					names = []string{"a_queue", "a_other", "a_default", "b_queue", "b_default"}
+				}
+				for _, n := range names {
+					_, _ = w.Write([]byte("# TYPE " + n + " gauge\n" + n + " 1\n"))
+				}
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+
+			p, err := MetricsDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(`{"filterByQueryParam":true}`)), nil)
+			require.NoError(t, err)
+			src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+			require.NoError(t, src.AppendExtractor(readerA))
+			require.NoError(t, src.AppendExtractor(readerB))
+
+			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host, Labels: tc.labels}, nil)
+			_, err = src.Poll(context.Background(), ep)
+			require.NoError(t, err)
+			assert.EqualValues(t, tc.wantRequests, requests.Load())
+		})
+	}
+}

@@ -26,9 +26,9 @@ import (
 )
 
 // Without engine readers, or when readers key engines by different labels, every endpoint gets
-// the union query of the declared families and no required families, so only an empty answer
-// is retried unfiltered.
-func TestBuildEngineQueriesUnionModeHasNoRequiredFamilies(t *testing.T) {
+// the union query of the declared families; the required families come per endpoint from the
+// readers (none without readers).
+func TestBuildEngineQueriesUnionModeQueryAndRequiredFamilies(t *testing.T) {
 	reader := func(labelKey string, family string) engineReader {
 		return engineReader{
 			labelKey:         labelKey,
@@ -43,20 +43,23 @@ func TestBuildEngineQueriesUnionModeHasNoRequiredFamilies(t *testing.T) {
 	unionEnc := buildNameQueryValues(declared).Encode()
 
 	tests := []struct {
-		name    string
-		readers []engineReader
+		name         string
+		readers      []engineReader
+		wantRequired []string
 	}{
 		{name: "no_engine_readers", readers: nil},
-		{name: "readers_with_different_label_keys", readers: []engineReader{reader("a", "a_metric"), reader("b", "b_metric")}},
+		{name: "readers_with_different_label_keys", readers: []engineReader{reader("a", "a_metric"), reader("b", "b_metric")}, wantRequired: []string{"a_metric", "b_metric"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			q := buildEngineQueries(declared, nil, tc.readers)
+			q := buildEngineQueries(declared, nil, tc.readers, 0)
 			require.NotNil(t, q)
 			for _, labels := range []map[string]string{nil, {"a": "vllm"}, {"b": "vllm"}, {"a": "vllm", "b": "vllm"}} {
 				got := q.lookup(&fwkdl.EndpointMetadata{Labels: labels})
 				assert.Equal(t, unionEnc, got.encoded, "labels %v", labels)
 				assert.Nil(t, got.required, "labels %v", labels)
+				meta := &fwkdl.EndpointMetadata{Labels: labels}
+				assert.Equal(t, tc.wantRequired, q.requiredFor(meta), "labels %v", labels)
 			}
 		})
 	}

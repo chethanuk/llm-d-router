@@ -49,9 +49,8 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
-// maxNameQueryBytes caps an encoded name[] query: 6 KiB of query plus the path and method
-// stays under NGINX's default 8 KiB large_client_header_buffers. A larger query is not sent.
-const maxNameQueryBytes = 6 << 10
+// maxRequestTargetBytes caps the request target (path, its query, '?' or '&', and the name[] query) so "GET ", " HTTP/1.1" and CRLF fit NGINX's default 8 KiB large_client_header_buffers.
+const maxRequestTargetBytes = 8<<10 - len("GET  HTTP/1.1\r\n")
 
 // maxResponseBytes caps the metrics payload read from one scrape, so a hostile or broken
 // model server cannot exhaust memory in the parser.
@@ -149,7 +148,7 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam)
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path))
 	opts = append(opts, observer)
 	opts = append(opts, queryOpts...)
 
@@ -161,6 +160,15 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
 		MetricsDataSourceType, name, parser, opts...)
+}
+
+// requestTargetBytes is the size of the configured path with its query plus the '?' or '&'
+// that joins the name[] query.
+func requestTargetBytes(path string) int {
+	if u, err := url.Parse(path); err == nil {
+		path = u.RequestURI()
+	}
+	return len(path) + 1
 }
 
 func defaultDataSourceConfigParams() *metricsDatasourceParams {
@@ -197,7 +205,7 @@ type EngineFamilyReader interface {
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
-	parser, observer, _ := newMetricsPipeline(families, false)
+	parser, observer, _ := newMetricsPipeline(families, false, 0)
 	return parser, observer
 }
 
@@ -242,6 +250,25 @@ type engineQueries struct {
 	labelKey string
 	byEngine map[string]engineQuery
 	defaults engineQuery
+	// unionReaders is set when readers keyed by different labels share the union query; each
+	// endpoint's required families then come from the engine each reader resolves for it.
+	unionReaders []engineReader
+}
+
+// requiredFor returns the families an answer for the endpoint must carry.
+func (q *engineQueries) requiredFor(meta *fwkdl.EndpointMetadata) []string {
+	if q.unionReaders == nil {
+		return q.lookup(meta).required
+	}
+	var required []string
+	for _, r := range q.unionReaders {
+		engine := ""
+		if meta != nil {
+			engine = meta.Labels[r.labelKey]
+		}
+		required = append(required, r.required(engine)...)
+	}
+	return required
 }
 
 // lookup resolves an endpoint's query as Extract resolves its engine: a non-empty label naming
@@ -257,13 +284,14 @@ func (q *engineQueries) lookup(meta *fwkdl.EndpointMetadata) engineQuery {
 	return q.defaults
 }
 
-// encodeNameQuery encodes the name[] query of names, or returns "" when it exceeds
-// maxNameQueryBytes so that engine is scraped unfiltered.
-func encodeNameQuery(engine string, names []string) string {
+// encodeNameQuery encodes the name[] query of names, or returns "" when the request target,
+// the configured path and query (targetBytes, separator included) plus the encoded query,
+// exceeds maxRequestTargetBytes so that engine is scraped unfiltered.
+func encodeNameQuery(engine string, names []string, targetBytes int) string {
 	enc := buildNameQueryValues(names).Encode()
-	if len(enc) > maxNameQueryBytes {
-		log.Log.V(logutil.DEFAULT).Info("Prometheus name[] query exceeds the size budget, scraping unfiltered",
-			"engine", engine, "bytes", len(enc), "maxBytes", maxNameQueryBytes)
+	if targetBytes+len(enc) > maxRequestTargetBytes {
+		log.Log.V(logutil.DEFAULT).Info("Prometheus name[] request target exceeds the size budget, scraping unfiltered",
+			"engine", engine, "bytes", targetBytes+len(enc), "maxBytes", maxRequestTargetBytes)
 		return ""
 	}
 	return enc
@@ -271,13 +299,13 @@ func encodeNameQuery(engine string, names []string) string {
 
 // buildEngineQueries builds the name[] query of every engine the readers know. Each engine's
 // query holds the extras and the readers' families for that engine. Without engine readers, or
-// when they disagree on the label key, every endpoint gets the union of declared families and
-// only an empty answer is retried unfiltered.
-func buildEngineQueries(declared, extras []string, readers []engineReader) *engineQueries {
+// when they disagree on the label key, every endpoint gets the union of declared families; the
+// families its answer must carry come from the engine each reader resolves for it.
+func buildEngineQueries(declared, extras []string, readers []engineReader, targetBytes int) *engineQueries {
 	if len(buildNameQueryValues(declared)) == 0 {
 		return nil
 	}
-	union := &engineQueries{defaults: engineQuery{encoded: encodeNameQuery("", declared)}}
+	union := &engineQueries{defaults: engineQuery{encoded: encodeNameQuery("", declared, targetBytes)}}
 	if len(readers) == 0 {
 		return union
 	}
@@ -285,6 +313,7 @@ func buildEngineQueries(declared, extras []string, readers []engineReader) *engi
 	for _, r := range readers {
 		// shortcut: readers keyed by different labels share the union query; split per reader if that setup appears.
 		if r.labelKey != readers[0].labelKey {
+			union.unionReaders = readers
 			return union
 		}
 		for engine := range r.byEngine {
@@ -293,12 +322,12 @@ func buildEngineQueries(declared, extras []string, readers []engineReader) *engi
 	}
 	build := func(engine string) engineQuery {
 		names := slices.Clone(extras)
-		var required []string
+		required := make([]string, 0, len(readers))
 		for _, r := range readers {
 			names = append(names, r.families(engine)...)
 			required = append(required, r.required(engine)...)
 		}
-		return engineQuery{encoded: encodeNameQuery(engine, names), required: required}
+		return engineQuery{encoded: encodeNameQuery(engine, names, targetBytes), required: required}
 	}
 	q := &engineQueries{labelKey: readers[0].labelKey, defaults: build("")}
 	q.byEngine = make(map[string]engineQuery, len(engines))
@@ -312,7 +341,7 @@ func buildEngineQueries(declared, extras []string, readers []engineReader) *engi
 
 // newMetricsPipeline constructs the streaming family parser, extractor observer,
 // and optional Prometheus `name[]` query parameter options.
-func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
+func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes int) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
 		filter   atomic.Pointer[familyFilter]
 		queries  atomic.Pointer[engineQueries]
@@ -331,7 +360,7 @@ func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Rea
 	}
 	updateQueryParams := func() {
 		if filterByQueryParam && !opaque {
-			queries.Store(buildEngineQueries(declared, extras, readers))
+			queries.Store(buildEngineQueries(declared, extras, readers, targetBytes))
 		} else {
 			queries.Store(nil)
 		}
@@ -387,7 +416,7 @@ func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Rea
 				return ""
 			}),
 			// An empty answer, or one missing a family the endpoint's engine must report, means
-			// the server ignored or mis-applied name[]; the source then scrapes unfiltered.
+			// the server ignored name[] or applied it incorrectly; the source then scrapes unfiltered.
 			http.WithEndpointRetryUnfiltered(func(meta *fwkdl.EndpointMetadata, parsed any) bool {
 				m, ok := parsed.(PrometheusMetricMap)
 				if !ok {
@@ -400,7 +429,7 @@ func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Rea
 				if q == nil {
 					return false
 				}
-				for _, name := range q.lookup(meta).required {
+				for _, name := range q.requiredFor(meta) {
 					if _, ok := m[name]; !ok {
 						return true
 					}
