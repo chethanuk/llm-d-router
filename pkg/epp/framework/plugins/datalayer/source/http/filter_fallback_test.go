@@ -257,6 +257,30 @@ func TestFilterFallback_IgnoredFilterAnswerStaysWithItsEngine(t *testing.T) {
 	})
 }
 
+// A server that ignores name[] already sent its full response, so an answer missing a
+// required family is kept and memoized without an unfiltered retry.
+func TestFilterFallback_IgnoredFilterAnswerMissingAFamilyIsNotRetried(t *testing.T) {
+	cl := &parsingTestClient{}
+	ds := newFilterTestDS(cl,
+		WithRawQueryProvider(func() string { return "name%5B%5D=need" }),
+		WithEndpointRetryUnfiltered(requiredOf("need", "also")),
+		WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+			body, err := io.ReadAll(r)
+			return map[string]int{"need": 1}, strings.Contains(string(body), "name"), err
+		}),
+	)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+	for poll := range 2 {
+		got, err := ds.Poll(t.Context(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"need": 1}, got)
+		cl.mu.Lock()
+		assert.Len(t, cl.seen, 1, "requests on poll %d", poll+1)
+		cl.seen = nil
+		cl.mu.Unlock()
+	}
+}
+
 func TestFilterFallback_EndpointPathsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{

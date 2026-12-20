@@ -638,6 +638,10 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				u.RawQuery = origRawQuery
 				res, _, err = fetch(u)
 				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
+			case checked && ignored:
+				// The server sent the full response, so an unfiltered retry cannot add a family:
+				// keep it and skip the filter until the re-probe.
+				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server ignored the filter query")
 			case !complete:
 				// Endpoint returned an empty or incomplete 200 payload for a filtered query
 				// (e.g. multiprocess Prometheus without support_collectors_without_names);
@@ -663,9 +667,6 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 						res = filtered
 					}
 				}
-			case checked && ignored:
-				// The server sent the full response: keep it, and skip the filter until the re-probe.
-				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server ignored the filter query")
 			}
 			results[i], errs[i] = res, err
 			if errs[i] != nil && p != nil {
