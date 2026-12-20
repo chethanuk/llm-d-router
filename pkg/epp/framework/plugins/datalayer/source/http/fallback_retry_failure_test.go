@@ -30,9 +30,10 @@ import (
 )
 
 // scriptedClient answers a filtered request with filtered and an unfiltered one with
-// unfilteredErr, or with the full payload when that is nil.
+// unfilteredErr, or with unfiltered.
 type scriptedClient struct {
 	filtered      map[string]int
+	unfiltered    map[string]int
 	unfilteredErr error
 	// cancelPoll, when set, cancels the poll context as the unfiltered request arrives.
 	cancelPoll context.CancelFunc
@@ -49,46 +50,68 @@ func (c scriptedClient) Get(ctx context.Context, target *url.URL, _ Addressable,
 	if c.unfilteredErr != nil {
 		return nil, c.unfilteredErr
 	}
-	return map[string]int{"need": 1, "other": 1}, nil
+	return c.unfiltered, nil
 }
 
-// A failed unfiltered retry must not discard a usable filtered answer, only an empty one.
+// requiredOf counts the families of required a payload holds.
+func requiredOf(required ...string) func(*fwkdl.EndpointMetadata, any) (int, bool) {
+	return func(_ *fwkdl.EndpointMetadata, v any) (int, bool) {
+		m, _ := v.(map[string]int)
+		found := 0
+		for _, name := range required {
+			if _, ok := m[name]; ok {
+				found++
+			}
+		}
+		return found, len(m) > 0 && found == len(required)
+	}
+}
+
+// The unfiltered retry replaces a filtered answer only when it holds more required families,
+// and a failed retry keeps the filtered answer only when it holds at least one of them.
 func TestFilterFallbackRetryFailure(t *testing.T) {
 	boom := errors.New("500")
+	full := map[string]int{"need": 1, "also": 1, "other": 1}
 	tests := []struct {
-		name     string
-		filtered map[string]int
-		retryErr error
-		cancel   bool // the poll context is cancelled while the retry is in flight
-		want     map[string]int
-		wantErr  error
+		name       string
+		filtered   map[string]int
+		unfiltered map[string]int
+		retryErr   error
+		cancel     bool // the poll context is cancelled while the retry is in flight
+		want       map[string]int
+		wantErr    error
+		wantMemo   bool
 	}{
-		{name: "partial_answer_kept_when_retry_fails", filtered: map[string]int{"other": 1}, retryErr: boom, want: map[string]int{"other": 1}},
-		{name: "empty_answer_errors_when_retry_fails", filtered: map[string]int{}, retryErr: boom, wantErr: boom},
-		{name: "cancelled_poll_errors_despite_partial_answer", filtered: map[string]int{"other": 1}, cancel: true, wantErr: context.Canceled},
-		{name: "partial_answer_replaced_when_retry_succeeds", filtered: map[string]int{"other": 1}, want: map[string]int{"need": 1, "other": 1}},
+		{name: "partial_answer_kept_when_retry_fails", filtered: map[string]int{"need": 1}, retryErr: boom, want: map[string]int{"need": 1}},
+		{name: "empty_answer_errors_when_retry_fails", filtered: map[string]int{}, retryErr: boom, wantErr: boom, wantMemo: true},
+		{name: "unrelated_answer_errors_when_retry_fails", filtered: map[string]int{"other_histogram": 1}, retryErr: boom, wantErr: boom, wantMemo: true},
+		{name: "cancelled_poll_errors_despite_partial_answer", filtered: map[string]int{"need": 1}, cancel: true, wantErr: context.Canceled},
+		{name: "partial_answer_replaced_when_retry_is_complete", filtered: map[string]int{"need": 1}, unfiltered: full, want: full, wantMemo: true},
+		{name: "partial_answer_replaced_when_retry_is_more_complete", filtered: map[string]int{"other": 1}, unfiltered: map[string]int{"need": 1}, want: map[string]int{"need": 1}, wantMemo: true},
+		{name: "partial_answer_kept_when_retry_is_empty", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{}, want: map[string]int{"need": 1}},
+		{name: "partial_answer_kept_when_retry_is_less_complete", filtered: map[string]int{"need": 1, "other": 1}, unfiltered: map[string]int{"other": 1, "more": 1}, want: map[string]int{"need": 1, "other": 1}},
+		{name: "partial_answer_kept_when_retry_is_equally_incomplete", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{"need": 1, "other": 1}, want: map[string]int{"need": 1}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			cl := scriptedClient{filtered: tc.filtered, unfilteredErr: tc.retryErr}
+			cl := scriptedClient{filtered: tc.filtered, unfiltered: tc.unfiltered, unfilteredErr: tc.retryErr}
 			if tc.cancel {
 				cl.cancelPoll = cancel
 			}
 			ds := newFilterTestDS(cl,
 				WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-				WithRetryUnfilteredOnEmpty(func(v any) bool { _, ok := v.(map[string]int)["need"]; return !ok }),
+				WithEndpointRetryUnfiltered(requiredOf("need", "also")),
 			)
 			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
 			got, err := ds.Poll(ctx, ep)
+			ds.filterFallbackMu.RLock()
+			memoized := len(ds.filterFallbackUntil) > 0
+			ds.filterFallbackMu.RUnlock()
+			assert.Equal(t, tc.wantMemo, memoized, "fallback memoized")
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
-				if tc.cancel {
-					ds.filterFallbackMu.RLock()
-					assert.Empty(t, ds.filterFallbackUntil, "a cancelled retry must not memoize the fallback")
-					ds.filterFallbackMu.RUnlock()
-				}
 				return
 			}
 			require.NoError(t, err)

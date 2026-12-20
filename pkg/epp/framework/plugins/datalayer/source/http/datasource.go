@@ -93,8 +93,9 @@ type HTTPDataSource[T any] struct {
 	// endpoint's parsed response as incomplete (e.g. legacy multiprocess Prometheus
 	// endpoints that return an empty 200 body for ?name[]=) and memoizes the
 	// fallback per base scrape URL for filterFallbackReprobeInterval so subsequent
-	// ticks do not double-fetch.
-	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) bool
+	// ticks do not double-fetch. It returns how many required families the response
+	// holds and whether it holds all of them.
+	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) (int, bool)
 	filterFallbackMu       sync.RWMutex
 	filterFallbackUntil    map[string]time.Time
 	filterFallbackSweepAt  time.Time
@@ -150,7 +151,7 @@ type options struct {
 	proxyURL               *url.URL
 	onExtractor            func(fwkplugin.Plugin)
 	rawQueryProvider       func(*fwkdl.EndpointMetadata) string
-	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) bool
+	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) (int, bool)
 	pathsLabel             string
 	merge                  func(parts []any, paths []string) any
 	sharedScrapeTTL        time.Duration
@@ -239,14 +240,16 @@ func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
 	if isEmpty == nil {
 		return WithEndpointRetryUnfiltered(nil)
 	}
-	return WithEndpointRetryUnfiltered(func(_ *fwkdl.EndpointMetadata, parsed any) bool { return isEmpty(parsed) })
+	return WithEndpointRetryUnfiltered(func(_ *fwkdl.EndpointMetadata, parsed any) (int, bool) { return 0, !isEmpty(parsed) })
 }
 
-// WithEndpointRetryUnfiltered is WithRetryUnfilteredOnEmpty with a predicate that
-// also gets the endpoint's metadata, so it can judge whether the filtered payload
-// holds what that endpoint needs.
-func WithEndpointRetryUnfiltered(incomplete func(*fwkdl.EndpointMetadata, any) bool) Option {
-	return func(o *options) { o.retryUnfilteredOnEmpty = incomplete }
+// WithEndpointRetryUnfiltered retries a filtered scrape once without the extra query
+// string when required reports that the parsed payload lacks a family the endpoint
+// needs. required returns how many of the endpoint's required families the payload
+// holds and whether it holds all of them. Poll keeps the more complete of the two
+// answers and memoizes the fallback only when the unfiltered one is more complete.
+func WithEndpointRetryUnfiltered(required func(*fwkdl.EndpointMetadata, any) (found int, complete bool)) Option {
+	return func(o *options) { o.retryUnfilteredOnEmpty = required }
 }
 
 // WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
@@ -591,7 +594,14 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				return get(ctx)
 			}
 			res, err := fetch(u)
-			if err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil && s.retryUnfilteredOnEmpty(ep.GetMetadata(), res) {
+			var found int
+			retry := false
+			if err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil {
+				var complete bool
+				found, complete = s.retryUnfilteredOnEmpty(ep.GetMetadata(), res)
+				retry = !complete
+			}
+			if retry {
 				// Endpoint returned an empty or incomplete 200 payload for a filtered query
 				// (e.g. multiprocess Prometheus without support_collectors_without_names);
 				// fall back to an unfiltered scrape and memoize per base scrape URL.
@@ -601,11 +611,18 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				switch {
 				case err != nil && ctx.Err() != nil:
 					// The poll itself was cancelled or timed out: surface it, do not memoize.
-				case err != nil && hasContent(filtered):
+				case err != nil && found > 0:
 					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
 					res, err = filtered, nil
-				default:
+				case err != nil:
 					s.recordFilterFallback(ctx, baseURLKey, time.Now())
+				default:
+					if retryFound, retryComplete := s.retryUnfilteredOnEmpty(ep.GetMetadata(), res); retryComplete || retryFound > found {
+						s.recordFilterFallback(ctx, baseURLKey, time.Now())
+					} else {
+						// The filter did not lose anything the full response has.
+						res = filtered
+					}
 				}
 			}
 			results[i], errs[i] = res, err
@@ -747,12 +764,6 @@ func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bo
 	}
 	s.filterFallbackMu.Unlock()
 	return false
-}
-
-// hasContent reports whether a parsed payload is a non-empty map or slice.
-func hasContent(res any) bool {
-	v := reflect.ValueOf(res)
-	return (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) && v.Len() > 0
 }
 
 // redactScrapeURL keeps scheme, host and path: the query and userinfo may carry credentials.
