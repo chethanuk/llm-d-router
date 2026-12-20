@@ -25,8 +25,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-// A nil provider or retry predicate leaves the feature off, as it did before the per-endpoint
-// variants existed, rather than panicking on the first Poll.
+// A nil provider or retry predicate leaves the feature off and Poll does not panic.
 func TestNilQueryOptionsAreIgnored(t *testing.T) {
 	tests := []struct {
 		name string

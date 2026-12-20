@@ -252,6 +252,8 @@ func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
 // needs. required returns how many of the endpoint's required families the payload
 // holds and whether it holds all of them. Poll keeps the unfiltered answer and memoizes
 // the fallback unless it holds fewer required families than the filtered one.
+// A filtered request rejected with HTTP 400, 413, 414 or 431 is also retried once
+// unfiltered and memoized.
 func WithEndpointRetryUnfiltered(required func(*fwkdl.EndpointMetadata, any) (found int, complete bool)) Option {
 	return func(o *options) { o.retryUnfilteredOnEmpty = required }
 }

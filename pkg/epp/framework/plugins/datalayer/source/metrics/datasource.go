@@ -97,7 +97,7 @@ type metricsDatasourceParams struct {
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
 	// FilterByQueryParam (default true) appends Prometheus `name[]` query parameters naming the
-	// families the bound extractors read; set it to false to always scrape the full response.
+	// families the bound extractors read; false sends only the `name[]` values in Path.
 	// See the README for suffix expansion, size budget and unfiltered fallback.
 	FilterByQueryParam bool `json:"filterByQueryParam"`
 }

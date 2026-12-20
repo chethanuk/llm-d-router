@@ -59,7 +59,8 @@ The plugin config supports:
     which keeps its `_bucket`, `_sum` and `_count` samples.
 -   `filterByQueryParam` (bool, default true): Appends repeated Prometheus `name[]` query
     parameters to each scrape URL so supporting endpoints serialize only the requested
-    metrics. Set it to `false` to always scrape the full response. It applies to
+    metrics. Set it to `false` to stop sending the generated `name[]` values; `name[]`
+    values in the configured `path` are still sent. It applies to
     `metrics-data-source` only; `multicluster-metrics-data-source` always scrapes unfiltered. Each endpoint's request names the families of its own engine, which
     `core-metrics-extractor` resolves from the endpoint's engine label (`engineLabelKey`). An
     endpoint whose label is missing, empty or not a configured engine gets the families of
