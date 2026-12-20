@@ -631,7 +631,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				found, complete = s.retryUnfilteredOnEmpty(ep.GetMetadata(), res)
 			}
 			switch {
-			case applyFilter && errors.As(err, &status) && rejectsQuery(status.code):
+			case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
 				// A server or proxy refused the query itself; the unfiltered URL may still work.
 				u.RawQuery = origRawQuery
 				res, _, err = fetch(u)

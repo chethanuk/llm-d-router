@@ -98,23 +98,26 @@ func TestPollScrapesUnfilteredWhenServerRejectsNameQuery(t *testing.T) {
 	}
 }
 
-// The rejection is memoized for a source that filters without an empty-answer check too.
-func TestPollMemoizesRejectedNameQueryWithoutEmptyAnswerCheck(t *testing.T) {
+// A source that sets only a raw query provider returns the rejection: the unfiltered retry
+// belongs to sources that opt into it.
+func TestPollReturnsRejectedNameQueryWithoutRetryOption(t *testing.T) {
 	src, ep, filtered, plain := filteredRejectingSource(t, http.StatusRequestURITooLong)
 	for range 2 {
-		got, err := src.Poll(context.Background(), ep)
-		require.NoError(t, err)
-		assert.Equal(t, "full", got)
+		_, err := src.Poll(context.Background(), ep)
+		require.ErrorContains(t, err, "unexpected status code")
 	}
-	assert.Equal(t, int32(1), filtered.Load(), "the second poll sends no filtered request")
-	assert.Equal(t, int32(2), plain.Load())
+	assert.Equal(t, int32(2), filtered.Load())
+	assert.Zero(t, plain.Load())
 }
 
-// The rejection memo of a source without an empty-answer check expires like any other.
+// The rejection memo expires like any other.
 func TestPollReprobesRejectedNameQueryAfterTheMemoWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &filterTestClient{errWhenFiltered: map[string]error{"/metrics": &statusError{code: http.StatusRequestURITooLong}}}
-		ds := newFilterTestDS(cl, WithRawQueryProvider(func() string { return "name%5B%5D=m" }))
+		ds := newFilterTestDS(cl,
+			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(func(any) bool { return false }),
+		)
 		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
 		filtered, plain := "http://10.0.0.1:30000/metrics?name%5B%5D=m", "http://10.0.0.1:30000/metrics"
 
