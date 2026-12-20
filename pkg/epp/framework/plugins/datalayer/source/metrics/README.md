@@ -80,9 +80,9 @@ The plugin config supports:
     query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
     example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
     or, when an engine reader is bound, lacks a family whose absence fails extraction for the
-    endpoint's engine, the source retries unfiltered and keeps the answer holding more of those
-    families. When the unfiltered answer holds more, the source scrapes that base URL
-    unfiltered for 5 minutes before re-probing. If the unfiltered scrape fails, a filtered
+    endpoint's engine, the source retries unfiltered. Unless the unfiltered answer holds fewer of those
+    families, the source keeps it and scrapes that base URL unfiltered for 5 minutes before
+    re-probing; otherwise it keeps the filtered answer. If the unfiltered scrape fails, a filtered
     answer holding some of the families is kept, except when the poll was cancelled or reached
     its deadline, which fails the poll. `client_golang` releases before 1.24 ignore `name[]` and return the full response.
     Known server limitations, with results still correct in both cases: vLLM builds that

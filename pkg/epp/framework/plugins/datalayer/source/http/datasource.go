@@ -246,8 +246,8 @@ func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
 // WithEndpointRetryUnfiltered retries a filtered scrape once without the extra query
 // string when required reports that the parsed payload lacks a family the endpoint
 // needs. required returns how many of the endpoint's required families the payload
-// holds and whether it holds all of them. Poll keeps the more complete of the two
-// answers and memoizes the fallback only when the unfiltered one is more complete.
+// holds and whether it holds all of them. Poll keeps the unfiltered answer and memoizes
+// the fallback unless it holds fewer required families than the filtered one.
 func WithEndpointRetryUnfiltered(required func(*fwkdl.EndpointMetadata, any) (found int, complete bool)) Option {
 	return func(o *options) { o.retryUnfilteredOnEmpty = required }
 }
@@ -617,10 +617,10 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				case err != nil:
 					s.recordFilterFallback(ctx, baseURLKey, time.Now())
 				default:
-					if retryFound, retryComplete := s.retryUnfilteredOnEmpty(ep.GetMetadata(), res); retryComplete || retryFound > found {
+					if retryFound, retryComplete := s.retryUnfilteredOnEmpty(ep.GetMetadata(), res); retryComplete || retryFound >= found {
 						s.recordFilterFallback(ctx, baseURLKey, time.Now())
 					} else {
-						// The filter did not lose anything the full response has.
+						// The full response holds fewer required families than the filtered one.
 						res = filtered
 					}
 				}

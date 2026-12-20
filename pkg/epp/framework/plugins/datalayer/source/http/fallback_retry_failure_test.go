@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,8 +68,8 @@ func requiredOf(required ...string) func(*fwkdl.EndpointMetadata, any) (int, boo
 	}
 }
 
-// The unfiltered retry replaces a filtered answer only when it holds more required families,
-// and a failed retry keeps the filtered answer only when it holds at least one of them.
+// The unfiltered retry replaces a filtered answer and is memoized when it holds at least as
+// many required families, and a failed retry keeps the filtered answer only when it holds at least one of them.
 func TestFilterFallbackRetryFailure(t *testing.T) {
 	boom := errors.New("500")
 	full := map[string]int{"need": 1, "also": 1, "other": 1}
@@ -90,7 +91,8 @@ func TestFilterFallbackRetryFailure(t *testing.T) {
 		{name: "partial_answer_replaced_when_retry_is_more_complete", filtered: map[string]int{"other": 1}, unfiltered: map[string]int{"need": 1}, want: map[string]int{"need": 1}, wantMemo: true},
 		{name: "partial_answer_kept_when_retry_is_empty", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{}, want: map[string]int{"need": 1}},
 		{name: "partial_answer_kept_when_retry_is_less_complete", filtered: map[string]int{"need": 1, "other": 1}, unfiltered: map[string]int{"other": 1, "more": 1}, want: map[string]int{"need": 1, "other": 1}},
-		{name: "partial_answer_kept_when_retry_is_equally_incomplete", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{"need": 1, "other": 1}, want: map[string]int{"need": 1}},
+		{name: "partial_answer_replaced_when_retry_is_equally_incomplete", filtered: map[string]int{"need": 1}, unfiltered: map[string]int{"need": 1, "other": 1}, want: map[string]int{"need": 1, "other": 1}, wantMemo: true},
+		{name: "empty_answer_memoized_when_retry_is_empty", filtered: map[string]int{}, unfiltered: map[string]int{}, want: map[string]int{}, wantMemo: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,4 +120,42 @@ func TestFilterFallbackRetryFailure(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// With the legacy empty-payload predicate, an endpoint whose filtered and unfiltered answers
+// are both empty is scraped unfiltered once per poll after the first.
+func TestFilterFallbackMemoizedWhenBothAnswersAreEmpty(t *testing.T) {
+	cl := &countedScriptedClient{scriptedClient: scriptedClient{filtered: map[string]int{}, unfiltered: map[string]int{}}}
+	ds := newFilterTestDS(cl,
+		WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
+		WithRetryUnfilteredOnEmpty(func(v any) bool { return len(v.(map[string]int)) == 0 }),
+	)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+	for poll, want := range []int{2, 1} {
+		_, err := ds.Poll(t.Context(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, want, cl.take(), "requests on poll %d", poll+1)
+	}
+}
+
+// countedScriptedClient counts the requests it answers.
+type countedScriptedClient struct {
+	scriptedClient
+	mu sync.Mutex
+	n  int
+}
+
+func (c *countedScriptedClient) Get(ctx context.Context, target *url.URL, a Addressable, parse func(io.Reader) (any, error)) (any, error) {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return c.scriptedClient.Get(ctx, target, a, parse)
+}
+
+func (c *countedScriptedClient) take() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.n
+	c.n = 0
+	return n
 }
