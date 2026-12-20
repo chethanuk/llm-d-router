@@ -141,6 +141,9 @@ epp:
     # port overrides the model server port scraped for metrics (for example 8000 when inference uses gRPC on 50051).
     # Unset scrapes each endpoint's inference target port. Do not set on multi-port data-parallel pools.
     # port: 8000
+    # filterByQueryParam sends name[] query parameters so the model server returns only the metric families the EPP reads.
+    # Unset keeps the EPP default (true). Set false for a server or proxy that mishandles name[].
+    # filterByQueryParam: false
     # insecureSkipVerify disables TLS certificate verification when scheme is https.
     insecureSkipVerify: true
 

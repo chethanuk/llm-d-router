@@ -91,6 +91,9 @@ grpcAllowedMethods:
         {{- end }}
         port: {{ $metricsPort }}
         {{- end }}
+        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+        {{- end }}
         {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
         insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
     - type: core-metrics-extractor
