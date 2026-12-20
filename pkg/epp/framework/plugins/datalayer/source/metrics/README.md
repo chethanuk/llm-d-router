@@ -79,15 +79,15 @@ The plugin config supports:
     When an opaque extractor without `FamilyReader` is bound and `families` is empty,
     query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
     example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
-    or, when an engine reader is bound, lacks a queue, running or KV-cache family the
-    endpoint's engine requires, the source falls back to an unfiltered scrape and remembers
-    that fallback per base scrape URL for 5 minutes before re-probing. If that unfiltered
-    scrape fails after a non-empty but incomplete filtered response, the filtered response is
-    kept. `client_golang` releases before 1.24 ignore `name[]` and return the full response.
+    or, when an engine reader is bound, lacks a family whose absence fails extraction for the
+    endpoint's engine, the source retries unfiltered and keeps the answer holding more of those
+    families. When the unfiltered answer holds more, the source scrapes that base URL
+    unfiltered for 5 minutes before re-probing. If the unfiltered scrape fails, a filtered
+    answer holding some of the families is kept, except when the poll was cancelled or reached
+    its deadline, which fails the poll. `client_golang` releases before 1.24 ignore `name[]` and return the full response.
     Known server limitations, with results still correct in both cases: vLLM builds that
     ignore `name[]` on `/metrics` return the full payload, so filtering does not shrink their
-    responses ([vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140),
-    fix in [vllm-project/vllm#53160](https://github.com/vllm-project/vllm/pull/53160)). SGLang
+    responses ([vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140)). SGLang
     in multiprocess mode returns an empty filtered response and is scraped unfiltered
     ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
 
