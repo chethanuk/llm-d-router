@@ -146,7 +146,11 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path, cfg.Scheme, cfg.ProxyURL))
+	var pathNames []string
+	if u, err := url.Parse(cfg.Path); err == nil {
+		pathNames = u.Query()["name[]"]
+	}
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, pathNames, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path, cfg.Scheme, cfg.ProxyURL))
 	opts = append(opts, observer)
 	opts = append(opts, queryOpts...)
 
@@ -213,7 +217,7 @@ type EngineFamilyReader interface {
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
-	parser, observer, _ := newMetricsPipeline(families, false, 0)
+	parser, observer, _ := newMetricsPipeline(families, nil, false, 0)
 	return parser, observer
 }
 
@@ -354,8 +358,9 @@ func buildEngineQueries(declared, extras []string, readers []engineReader, targe
 }
 
 // newMetricsPipeline constructs the streaming family parser, extractor observer,
-// and optional Prometheus `name[]` query parameter options.
-func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes int) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
+// and optional Prometheus `name[]` query parameter options. pathNames are the name[]
+// values the configured path already sends.
+func newMetricsPipeline(families, pathNames []string, filterByQueryParam bool, targetBytes int) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
 		filter   atomic.Pointer[familyFilter]
 		queries  atomic.Pointer[engineQueries]
@@ -370,6 +375,9 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes 
 	newFilter := func(names []string) *familyFilter {
 		f := newFamilyFilter(names)
 		f.cache = cache
+		if filterByQueryParam {
+			f.requested = requestedNames(names, pathNames, readers)
+		}
 		return f
 	}
 	updateQueryParams := func() {
@@ -384,12 +392,16 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes 
 	}
 	updateQueryParams()
 
-	parser := func(data io.Reader) (PrometheusMetricMap, error) {
+	parseScrape := func(data io.Reader) (PrometheusMetricMap, bool, error) {
 		data = io.LimitReader(data, maxResponseBytes)
 		if f := filter.Load(); f != nil {
 			return f.parse(data)
 		}
 		return whole.parse(data)
+	}
+	parser := func(data io.Reader) (PrometheusMetricMap, error) {
+		m, _, err := parseScrape(data)
+		return m, err
 	}
 	// AppendExtractor serializes the observer calls.
 	observer := func(ext fwkplugin.Plugin) {
@@ -423,6 +435,7 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes 
 	var queryOpts []http.Option
 	if filterByQueryParam {
 		queryOpts = append(queryOpts,
+			http.WithFilterIgnoredParser(func(data io.Reader) (any, bool, error) { return parseScrape(data) }),
 			http.WithEndpointRawQueryProvider(func(meta *fwkdl.EndpointMetadata) string {
 				if q := queries.Load(); q != nil {
 					return q.lookup(meta).encoded
@@ -501,6 +514,23 @@ func buildNameQueryValues(names []string) url.Values {
 // under the base family. Counters are declared under their _total name and need no suffix.
 var sampleSuffixes = [][]byte{[]byte("_bucket"), []byte("_sum"), []byte("_count")}
 
+// requestedNames returns every name[] value any endpoint can send: those of the declared names,
+// of each engine reader's per-engine families, and the path's own.
+func requestedNames(declared, pathNames []string, readers []engineReader) map[string]struct{} {
+	names := slices.Clone(declared)
+	for _, r := range readers {
+		names = append(names, r.defaults...)
+		for _, families := range r.byEngine {
+			names = append(names, families...)
+		}
+	}
+	set := map[string]struct{}{}
+	for _, v := range slices.Concat(buildNameQueryValues(names)["name[]"], pathNames) {
+		set[v] = struct{}{}
+	}
+	return set
+}
+
 // maxPooledBufferBytes is the largest kept-lines buffer returned to the pool, so a buffer grown by a
 // large response is not held between scrapes.
 const maxPooledBufferBytes = 1 << 20
@@ -509,10 +539,12 @@ const maxPooledBufferBytes = 1 << 20
 // set. With a cache, it reuses the parsed families of unchanged high-label lines.
 type familyFilter struct {
 	families map[string]struct{}
-	all      bool
-	cache    *familyCache
-	readers  sync.Pool
-	buffers  sync.Pool
+	// requested, when set, holds every name[] value sent; parse flags a dropped sample outside it.
+	requested map[string]struct{}
+	all       bool
+	cache     *familyCache
+	readers   sync.Pool
+	buffers   sync.Pool
 }
 
 func newFamilyFilter(families []string) *familyFilter {
@@ -525,7 +557,9 @@ func newFamilyFilter(families []string) *familyFilter {
 	return f
 }
 
-func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
+// parse also reports whether it dropped a line no name[] value asked for, which means the server
+// ignored name[]. The flag is local because parse runs concurrently.
+func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, bool, error) {
 	r := f.readers.Get().(*bufio.Reader)
 	r.Reset(data)
 	defer func() {
@@ -544,6 +578,7 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 	var long []byte // a line longer than the reader's buffer, assembled across reads
 	var excluded map[string]struct{}
 	var runs familyRuns
+	ignored := false
 	for {
 		line, err := r.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -558,7 +593,7 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 		// right after a newline. Fail the scrape rather than parse what is left. Checked before
 		// keep, which would drop a line cut inside its name.
 		if err == io.EOF && capped != nil && capped.N == 0 {
-			return nil, fmt.Errorf("metrics response reached the %d-byte cap and may be cut: %w", maxResponseBytes, io.ErrUnexpectedEOF)
+			return nil, false, fmt.Errorf("metrics response reached the %d-byte cap and may be cut: %w", maxResponseBytes, io.ErrUnexpectedEOF)
 		}
 		if f.all || f.keep(line, &excluded) {
 			if f.cache != nil {
@@ -569,18 +604,29 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 			if !f.all && len(line) > 0 && line[len(line)-1] != '\n' {
 				kept.WriteByte('\n')
 			}
+		} else if !ignored && f.requested != nil {
+			// Only samples count: prometheus_client keeps the metadata of a requested sample's family.
+			// The request already carries each declared name with every sample suffix.
+			if kind, name, _ := lineHead(line); kind == lineSample {
+				_, requested := f.requested[string(name)]
+				ignored = !requested
+			}
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
+	var m PrometheusMetricMap
+	var err error
 	if f.cache == nil {
-		return parseMetrics(kept)
+		m, err = parseMetrics(kept)
+	} else {
+		m, err = f.cache.parse(kept.Bytes(), runs.finish(kept.Len()))
 	}
-	return f.cache.parse(kept.Bytes(), runs.finish(kept.Len()))
+	return m, ignored, err
 }
 
 // keep reports whether a text-format line belongs to a listed family. A declared, unlisted

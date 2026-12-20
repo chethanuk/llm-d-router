@@ -1,0 +1,200 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package metrics
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
+)
+
+const (
+	runningBlock = "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 3\n"
+	unusedBlock  = "# TYPE vllm:unused_gauge gauge\nvllm:unused_gauge 9\n"
+	// A client_golang histogram: name[] matches the family name, samples carry suffixes.
+	histogramBlock = `# HELP vllm:e2e_latency_seconds latency
+# TYPE vllm:e2e_latency_seconds histogram
+vllm:e2e_latency_seconds_bucket{le="1"} 1
+vllm:e2e_latency_seconds_bucket{le="+Inf"} 2
+vllm:e2e_latency_seconds_sum 3
+vllm:e2e_latency_seconds_count 2
+`
+	// prometheus_client's restricted registry answering name[]=sglang:prompt_tokens_created: it
+	// sends only the requested sample but keeps the metadata of the counter it belongs to.
+	pythonCreatedBlock = `# HELP sglang:prompt_tokens_total tokens
+# TYPE sglang:prompt_tokens_total counter
+# HELP sglang:prompt_tokens_created tokens
+# TYPE sglang:prompt_tokens_created gauge
+sglang:prompt_tokens_created 1.7e+09
+`
+	// A family selected by a name[] in the configured path, not by any declared family.
+	pathBlock = "# TYPE vllm:path_gauge gauge\nvllm:path_gauge 4\n"
+)
+
+// nameServer serves blocks keyed by the name[] value that selects them, plus unusedBlock when
+// unfiltered. mode "honour" answers name[] with the selected blocks, "ignore" with the full
+// body, and "empty" with an empty 200. It records, per request, whether name[] was sent.
+type nameServer struct {
+	mode   string
+	blocks map[string]string
+	mu     sync.Mutex
+	seen   []bool
+}
+
+func (s *nameServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	names := r.URL.Query()["name[]"]
+	s.mu.Lock()
+	s.seen = append(s.seen, len(names) > 0)
+	s.mu.Unlock()
+	switch {
+	case len(names) > 0 && s.mode == "empty":
+		return
+	case len(names) > 0 && s.mode == "honour":
+		for key, block := range s.blocks {
+			if slices.Contains(names, key) {
+				_, _ = w.Write([]byte(block))
+			}
+		}
+		return
+	}
+	for _, block := range s.blocks {
+		_, _ = w.Write([]byte(block))
+	}
+	_, _ = w.Write([]byte(unusedBlock))
+}
+
+func (s *nameServer) take() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := s.seen
+	s.seen = nil
+	return seen
+}
+
+func TestMetricsDataSourceIgnoredNameFilter(t *testing.T) {
+	running := map[string]string{"vllm:num_requests_running": runningBlock}
+	tests := []struct {
+		name     string
+		params   string
+		mode     string
+		blocks   map[string]string
+		families []string
+		// wantName lists, per poll, whether each request it made sent name[].
+		wantName [][]bool
+	}{
+		{
+			name:     "server honouring name[] is scraped filtered every poll",
+			params:   `{}`,
+			mode:     "honour",
+			blocks:   running,
+			families: []string{"vllm:num_requests_running"},
+			wantName: [][]bool{{true}, {true}},
+		},
+		{
+			name:     "server ignoring name[] costs one fetch and is then scraped unfiltered",
+			params:   `{}`,
+			mode:     "ignore",
+			blocks:   running,
+			families: []string{"vllm:num_requests_running"},
+			wantName: [][]bool{{true}, {false}},
+		},
+		{
+			name:     "empty filtered answer retries unfiltered and is then scraped unfiltered",
+			params:   `{}`,
+			mode:     "empty",
+			blocks:   running,
+			families: []string{"vllm:num_requests_running"},
+			wantName: [][]bool{{true, false}, {false}},
+		},
+		{
+			name:     "histogram sum and count samples of a declared bucket are not an ignored filter",
+			params:   `{}`,
+			mode:     "honour",
+			blocks:   map[string]string{"vllm:e2e_latency_seconds": histogramBlock},
+			families: []string{"vllm:e2e_latency_seconds_bucket"},
+			wantName: [][]bool{{true}, {true}},
+		},
+		{
+			name:     "parent counter metadata sent with a requested created sample is not an ignored filter",
+			params:   `{}`,
+			mode:     "honour",
+			blocks:   map[string]string{"sglang:prompt_tokens_created": pythonCreatedBlock},
+			families: []string{"sglang:prompt_tokens_created"},
+			wantName: [][]bool{{true}, {true}},
+		},
+		{
+			name:     "family selected by a name[] in the configured path is not an ignored filter",
+			params:   `{"path":"/metrics?name[]=vllm:path_gauge"}`,
+			mode:     "honour",
+			blocks:   map[string]string{"vllm:num_requests_running": runningBlock, "vllm:path_gauge": pathBlock},
+			families: []string{"vllm:num_requests_running"},
+			wantName: [][]bool{{true}, {true}},
+		},
+		{
+			name:     "explicit filterByQueryParam false never sends name[]",
+			params:   `{"filterByQueryParam":false}`,
+			mode:     "ignore",
+			blocks:   running,
+			families: []string{"vllm:num_requests_running"},
+			wantName: [][]bool{{false}, {false}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := &nameServer{mode: tc.mode, blocks: tc.blocks}
+			srv := httptest.NewServer(ns)
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, nil)
+			newSource := func(params string) *sourcehttp.HTTPDataSource[PrometheusMetricMap] {
+				p, err := MetricsDataSourceFactory("metrics", json.NewDecoder(strings.NewReader(params)), nil)
+				require.NoError(t, err)
+				src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
+				require.NoError(t, src.AppendExtractor(familyExtractor{name: "ext", families: tc.families}))
+				return src
+			}
+
+			src := newSource(tc.params)
+			var got []PrometheusMetricMap
+			for poll, want := range tc.wantName {
+				m, err := src.Poll(context.Background(), ep)
+				require.NoError(t, err)
+				assert.Equal(t, want, ns.take(), "poll %d", poll+1)
+				got = append(got, m)
+			}
+
+			unfiltered, err := newSource(`{"filterByQueryParam":false}`).Poll(context.Background(), ep)
+			require.NoError(t, err)
+			for poll, m := range got {
+				assert.Equal(t, unfiltered, m, "poll %d", poll+1)
+			}
+		})
+	}
+}

@@ -96,9 +96,12 @@ type HTTPDataSource[T any] struct {
 	// ticks do not double-fetch. It returns how many required families the response
 	// holds and whether it holds all of them.
 	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) (int, bool)
-	filterFallbackMu       sync.RWMutex
-	filterFallbackUntil    map[string]time.Time
-	filterFallbackSweepAt  time.Time
+	// filterIgnoredParser, when set, replaces parser and also reports whether a response
+	// carried families the filter did not ask for (see WithFilterIgnoredParser).
+	filterIgnoredParser   func(io.Reader) (any, bool, error)
+	filterFallbackMu      sync.RWMutex
+	filterFallbackUntil   map[string]time.Time
+	filterFallbackSweepAt time.Time
 
 	client Client
 	// parser converts the response body to T. MUST NOT return (zero, nil) for nilable T;
@@ -152,6 +155,7 @@ type options struct {
 	onExtractor            func(fwkplugin.Plugin)
 	rawQueryProvider       func(*fwkdl.EndpointMetadata) string
 	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) (int, bool)
+	filterIgnoredParser    func(io.Reader) (any, bool, error)
 	pathsLabel             string
 	merge                  func(parts []any, paths []string) any
 	sharedScrapeTTL        time.Duration
@@ -250,6 +254,14 @@ func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
 // the fallback unless it holds fewer required families than the filtered one.
 func WithEndpointRetryUnfiltered(required func(*fwkdl.EndpointMetadata, any) (found int, complete bool)) Option {
 	return func(o *options) { o.retryUnfilteredOnEmpty = required }
+}
+
+// WithFilterIgnoredParser replaces the source's parser with parse, which also reports
+// whether the server ignored the extra query and sent the full response. With
+// WithEndpointRetryUnfiltered set, Poll keeps such a response instead of fetching it
+// again unfiltered, and memoizes the fallback per base scrape URL.
+func WithFilterIgnoredParser(parse func(io.Reader) (any, bool, error)) Option {
+	return func(o *options) { o.filterIgnoredParser = parse }
 }
 
 // WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
@@ -400,6 +412,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		onExtractor:            cfg.onExtractor,
 		rawQueryProvider:       cfg.rawQueryProvider,
 		retryUnfilteredOnEmpty: cfg.retryUnfilteredOnEmpty,
+		filterIgnoredParser:    cfg.filterIgnoredParser,
 		client:                 cl,
 		parser:                 parser,
 		certWatcher:            watcher,
@@ -563,6 +576,16 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		}
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
+	if s.filterIgnoredParser != nil {
+		// The flag travels with the result so endpoints sharing a scrape all see it.
+		parse = func(r io.Reader) (any, error) {
+			res, ignored, err := s.filterIgnoredParser(r)
+			if err != nil {
+				return res, err
+			}
+			return ignoredFilterResult{res: res, ignored: ignored}, nil
+		}
+	}
 	results, errs := make([]any, len(paths)), make([]error, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
@@ -585,29 +608,35 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			if applyFilter {
 				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
 			}
-			fetch := func(reqURL url.URL) (any, error) {
+			fetch := func(reqURL url.URL) (any, bool, error) {
 				reqCopy := reqURL
 				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parse) }
+				var res any
+				var err error
 				if s.shared != nil {
-					return s.shared.get(ctx, reqCopy.String(), get)
+					res, err = s.shared.get(ctx, reqCopy.String(), get)
+				} else {
+					res, err = get(ctx)
 				}
-				return get(ctx)
+				if r, ok := res.(ignoredFilterResult); ok {
+					return r.res, r.ignored, err
+				}
+				return res, false, err
 			}
-			res, err := fetch(u)
-			var found int
-			retry := false
-			if err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil {
-				var complete bool
+			res, ignored, err := fetch(u)
+			checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
+			found, complete := 0, true
+			if checked {
 				found, complete = s.retryUnfilteredOnEmpty(ep.GetMetadata(), res)
-				retry = !complete
 			}
-			if retry {
+			switch {
+			case !complete:
 				// Endpoint returned an empty or incomplete 200 payload for a filtered query
 				// (e.g. multiprocess Prometheus without support_collectors_without_names);
 				// fall back to an unfiltered scrape and memoize per base scrape URL.
 				u.RawQuery = origRawQuery
 				filtered := res
-				res, err = fetch(u)
+				res, _, err = fetch(u)
 				switch {
 				case err != nil && ctx.Err() != nil:
 					// The poll itself was cancelled or timed out: surface it, do not memoize.
@@ -615,15 +644,18 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
 					res, err = filtered, nil
 				case err != nil:
-					s.recordFilterFallback(ctx, baseURLKey, time.Now())
+					s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 				default:
 					if retryFound, retryComplete := s.retryUnfilteredOnEmpty(ep.GetMetadata(), res); retryComplete || retryFound >= found {
-						s.recordFilterFallback(ctx, baseURLKey, time.Now())
+						s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 					} else {
 						// The full response holds fewer required families than the filtered one.
 						res = filtered
 					}
 				}
+			case checked && ignored:
+				// The server sent the full response: keep it, and skip the filter until the re-probe.
+				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server ignored the filter query")
 			}
 			results[i], errs[i] = res, err
 			if errs[i] != nil && p != nil {
@@ -766,6 +798,12 @@ func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bo
 	return false
 }
 
+// ignoredFilterResult is a parsed response and whether the server ignored the filter query.
+type ignoredFilterResult struct {
+	res     any
+	ignored bool
+}
+
 // redactScrapeURL keeps scheme, host and path: the query and userinfo may carry credentials.
 func redactScrapeURL(raw string) string {
 	u, err := url.Parse(raw)
@@ -775,11 +813,11 @@ func redactScrapeURL(raw string) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
-func (s *HTTPDataSource[T]) recordFilterFallback(ctx context.Context, key string, now time.Time) {
+func (s *HTTPDataSource[T]) recordFilterFallback(ctx context.Context, key string, now time.Time, reason string) {
 	if key == "" {
 		return
 	}
-	log.FromContext(ctx).V(logging.DEFAULT).Info("filtered scrape empty or incomplete, scraping unfiltered",
+	log.FromContext(ctx).V(logging.DEFAULT).Info("scraping unfiltered", "reason", reason,
 		"url", redactScrapeURL(key), "reprobeAfter", filterFallbackReprobeInterval)
 	s.filterFallbackMu.Lock()
 	defer s.filterFallbackMu.Unlock()
