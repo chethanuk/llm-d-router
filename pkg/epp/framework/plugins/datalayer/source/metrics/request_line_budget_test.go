@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -69,10 +70,15 @@ func TestFilteredScrapeRequestLineStaysInNginxBuffer(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var gotURI string
-			var gotNames []string
+			var (
+				mu       sync.Mutex
+				gotURI   string
+				gotNames []string
+			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
 				gotURI, gotNames = r.RequestURI, r.URL.Query()["name[]"]
+				mu.Unlock()
 				_, _ = w.Write([]byte("# TYPE " + names[0] + " gauge\n" + names[0] + " 1\n"))
 			}))
 			defer srv.Close()
@@ -87,6 +93,8 @@ func TestFilteredScrapeRequestLineStaysInNginxBuffer(t *testing.T) {
 			_, err = p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap]).Poll(context.Background(), ep)
 			require.NoError(t, err)
 
+			mu.Lock()
+			defer mu.Unlock()
 			assert.Equal(t, tc.wantFiltered, len(gotNames) > 0, "name[] sent")
 			assert.LessOrEqual(t, len(gotURI)+lineOverhead, nginxBuffer, "request line bytes")
 		})

@@ -54,11 +54,11 @@ func (e engineExtractor) EngineRequiredFamilies() ([]string, map[string][]string
 // family the endpoint's engines require is still retried unfiltered.
 func TestUnionModeRetriesPartialAnswerMissingRequiredFamily(t *testing.T) {
 	readerA := engineExtractor{
-		familyExtractor: familyExtractor{name: "a", families: []string{"a_queue", "a_other"}},
+		familyExtractor: familyExtractor{name: "a", families: []string{"a_queue", "a_other", "a_default"}},
 		labelKey:        "key-a", reqDefaults: []string{"a_default"}, reqByEngine: map[string][]string{"vllm": {"a_queue"}},
 	}
 	readerB := engineExtractor{
-		familyExtractor: familyExtractor{name: "b", families: []string{"b_queue"}},
+		familyExtractor: familyExtractor{name: "b", families: []string{"b_queue", "b_default"}},
 		labelKey:        "key-b", reqDefaults: []string{"b_default"}, reqByEngine: map[string][]string{"sglang": {"b_queue"}},
 	}
 	tests := []struct {
@@ -67,9 +67,9 @@ func TestUnionModeRetriesPartialAnswerMissingRequiredFamily(t *testing.T) {
 		served       []string
 		wantFiltered []bool
 	}{
-		{name: "missing_required_of_reader_a", labels: map[string]string{"key-a": "vllm"}, served: []string{"b_default", "a_other"}, wantFiltered: []bool{true, false}},
-		{name: "missing_required_of_reader_b", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue"}, wantFiltered: []bool{true, false}},
-		{name: "unresolved_label_requires_defaults", labels: nil, served: []string{"a_other"}, wantFiltered: []bool{true, false}},
+		{name: "missing_required_of_reader_a", labels: map[string]string{"key-a": "vllm"}, served: []string{"b_default", "b_queue", "a_other", "a_default"}, wantFiltered: []bool{true, false}},
+		{name: "missing_required_of_reader_b", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue", "a_default", "b_default"}, wantFiltered: []bool{true, false}},
+		{name: "unresolved_label_requires_defaults", labels: nil, served: []string{"a_other", "b_default"}, wantFiltered: []bool{true, false}},
 		{name: "all_required_present", labels: map[string]string{"key-a": "vllm", "key-b": "sglang"}, served: []string{"a_queue", "b_queue"}, wantFiltered: []bool{true}},
 	}
 	for _, tc := range tests {

@@ -149,17 +149,23 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 		{"vllm", benchRegistry(b, vllmGauges, vllmCounters, vllmLatency, vllmLength)},
 		{"sglang", benchRegistry(b, sglangGauges, sglangCounters, sglangLatency, nil)},
 	}
-	filters := []struct{ name, sourceParams string }{
-		{"off", `{}`},
-		{"on", `{"filterByQueryParam":true}`},
+	filters := []struct {
+		name, sourceParams string
+		filtered           bool
+	}{
+		{"off", `{}`, false},
+		{"on", `{"filterByQueryParam":true}`, true},
 	}
 	for _, e := range engines {
 		for _, f := range filters {
 			b.Run(fmt.Sprintf("engine=%s/filter=%s", e.name, f.name), func(b *testing.B) {
-				var written, requests atomic.Int64
+				var written, requests, filtered atomic.Int64
 				h := promhttp.HandlerFor(e.reg, promhttp.HandlerOpts{DisableCompression: true})
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					requests.Add(1)
+					if len(r.URL.Query()["name[]"]) > 0 {
+						filtered.Add(1)
+					}
 					h.ServeHTTP(benchCountingWriter{w, &written}, r)
 				}))
 				b.Cleanup(srv.Close)
@@ -175,6 +181,16 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 				for range benchWarmupPolls {
 					require.NoError(b, src.Dispatch(ctx, ep))
 				}
+				wantFiltered := int64(0)
+				if f.filtered {
+					wantFiltered = benchWarmupPolls
+				}
+				require.Equal(b, int64(benchWarmupPolls), requests.Load(), "warm-up requests")
+				require.Equal(b, wantFiltered, filtered.Load(), "warm-up filtered requests")
+				m := ep.GetMetrics()
+				require.NotZero(b, m.WaitingQueueSize, "extracted queue")
+				require.NotZero(b, m.RunningRequestsSize, "extracted running")
+				require.NotZero(b, m.KVCacheUsagePercent, "extracted KV usage")
 				written.Store(0)
 				requests.Store(0)
 

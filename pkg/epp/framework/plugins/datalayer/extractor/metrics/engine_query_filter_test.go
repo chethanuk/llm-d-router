@@ -461,7 +461,7 @@ func TestMetricsDataSourceFilteredScrapeFeedsExtractPerServerKind(t *testing.T) 
 	}
 	for _, server := range servers {
 		for _, e := range engines {
-			t.Run(server.name+"/"+e.engine, func(t *testing.T) {
+			t.Run(server.name+"_"+e.engine, func(t *testing.T) {
 				var (
 					mu       sync.Mutex
 					requests []url.Values
