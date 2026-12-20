@@ -101,22 +101,26 @@ func TestFilteredScrapeRequestLineStaysInNginxBuffer(t *testing.T) {
 	}
 }
 
-// Through an HTTP proxy the request target is absolute-form, so scheme and authority count
-// against the same budget as the path.
+// An http scrape through a proxy sends an absolute-form request target, so scheme and
+// authority count against the same budget as the path. An https scrape tunnels through
+// CONNECT and sends an origin-form target.
 func TestRequestTargetBytesReservesProxyAuthority(t *testing.T) {
 	tests := []struct {
-		name    string
-		path    string
-		proxied bool
-		want    int
+		name     string
+		path     string
+		scheme   string
+		proxyURL string
+		want     int
 	}{
-		{name: "direct", path: "/metrics", want: len("/metrics") + 1},
-		{name: "direct_with_query", path: "/metrics?q=1", want: len("/metrics?q=1") + 1},
-		{name: "proxied", path: "/metrics", proxied: true, want: len("/metrics") + 1 + maxProxyAuthorityBytes},
+		{name: "http_direct", path: "/metrics", scheme: "http", want: len("/metrics") + 1},
+		{name: "http_direct_with_query", path: "/metrics?q=1", scheme: "http", want: len("/metrics?q=1") + 1},
+		{name: "https_direct", path: "/metrics", scheme: "https", want: len("/metrics") + 1},
+		{name: "http_proxy", path: "/metrics", scheme: "http", proxyURL: "http://proxy:3128", want: len("/metrics") + 1 + maxProxyAuthorityBytes},
+		{name: "https_proxy", path: "/metrics", scheme: "https", proxyURL: "http://proxy:3128", want: len("/metrics") + 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, requestTargetBytes(tc.path, tc.proxied))
+			assert.Equal(t, tc.want, requestTargetBytes(tc.path, tc.scheme, tc.proxyURL))
 		})
 	}
 	assert.GreaterOrEqual(t, maxProxyAuthorityBytes, len("https://")+253+len(":65535"))

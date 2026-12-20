@@ -137,7 +137,7 @@ func namesWithEncodedLen(t *testing.T, prefix string, n int) []string {
 // A request target larger than maxRequestTargetBytes risks an HTTP 431/414 from proxies, so that
 // query is dropped and the endpoint is scraped unfiltered; queries within budget are kept.
 func TestBuildEngineQueriesNameQuerySizeBudget(t *testing.T) {
-	target := requestTargetBytes("/metrics", false)
+	target := requestTargetBytes("/metrics", "http", "")
 	budget := maxRequestTargetBytes - target
 	small := []string{"small:gauge"}
 	smallEnc := buildNameQueryValues(small).Encode()

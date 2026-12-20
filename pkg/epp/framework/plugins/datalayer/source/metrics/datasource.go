@@ -49,7 +49,7 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
-// maxProxyAuthorityBytes reserves the scheme and authority of a proxy's absolute-form request target: "https://" + 253-byte host + ":65535". Only http scrapes use that form; https tunnels through CONNECT, so the reserve is an upper bound.
+// maxProxyAuthorityBytes reserves the scheme and authority of a proxy's absolute-form request target: "https://" + 253-byte host + ":65535". Only http scrapes use that form; https tunnels through CONNECT.
 const maxProxyAuthorityBytes = len("https://") + 253 + len(":65535")
 
 // maxRequestTargetBytes caps the request target (path, its query, '?' or '&', and the name[] query) so "GET ", " HTTP/1.1" and CRLF fit NGINX's default 8 KiB large_client_header_buffers.
@@ -146,7 +146,7 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path, cfg.ProxyURL != ""))
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, requestTargetBytes(cfg.Path, cfg.Scheme, cfg.ProxyURL))
 	opts = append(opts, observer)
 	opts = append(opts, queryOpts...)
 
@@ -161,8 +161,9 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 }
 
 // requestTargetBytes is the size of the configured path with its query plus the '?' or '&'
-// that joins the name[] query, plus maxProxyAuthorityBytes when a proxy is configured.
-func requestTargetBytes(path string, proxied bool) int {
+// that joins the name[] query, plus maxProxyAuthorityBytes for an http scrape through a proxy.
+func requestTargetBytes(path, scheme, proxyURL string) int {
+	proxied := proxyURL != "" && scheme == "http"
 	if u, err := url.Parse(path); err == nil {
 		path = u.RequestURI()
 	}
