@@ -49,7 +49,7 @@ const (
 	defaultMetricsInsecureSkipVerify = true
 )
 
-// maxProxyAuthorityBytes reserves the scheme and authority an HTTP proxy receives in an absolute-form request target: "https://" + 253-byte host + ":65535".
+// maxProxyAuthorityBytes reserves the scheme and authority of a proxy's absolute-form request target: "https://" + 253-byte host + ":65535". Only http scrapes use that form; https tunnels through CONNECT, so the reserve is an upper bound.
 const maxProxyAuthorityBytes = len("https://") + 253 + len(":65535")
 
 // maxRequestTargetBytes caps the request target (path, its query, '?' or '&', and the name[] query) so "GET ", " HTTP/1.1" and CRLF fit NGINX's default 8 KiB large_client_header_buffers.

@@ -73,7 +73,9 @@ The plugin config supports:
     encoded query together exceed 8 KiB less the request-line framing, the query is not sent
     and that engine is scraped unfiltered, keeping the request line under NGINX's default
     8 KiB header buffer. With `proxyURL` set, 267 bytes more are reserved for the scheme and
-    authority of the proxy's absolute-form request target. When an opaque extractor without `FamilyReader` is bound and `families` is empty,
+    authority that an `http` scrape's absolute-form request target carries to the proxy. An
+    `https` scrape tunnels through `CONNECT` and does not need them.
+    When an opaque extractor without `FamilyReader` is bound and `families` is empty,
     query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
     example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
     or, when an engine reader is bound, lacks a queue, running or KV-cache family the
