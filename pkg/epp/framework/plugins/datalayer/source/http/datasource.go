@@ -667,7 +667,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			}
 			results[i], errs[i] = res, err
 			if errs[i] != nil && p != nil {
-				errs[i] = fmt.Errorf("%s: %w", p, errs[i])
+				errs[i] = fmt.Errorf("%s: %w", p.EscapedPath(), errs[i])
 			}
 		}()
 	}

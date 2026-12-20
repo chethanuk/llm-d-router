@@ -18,6 +18,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/url"
 	"strings"
@@ -340,4 +341,21 @@ func TestFilterFallback_DoesNotTriggerOnFetchError(t *testing.T) {
 	ds.filterFallbackMu.RLock()
 	assert.Empty(t, ds.filterFallbackUntil, "fetch errors must not record a fallback entry")
 	ds.filterFallbackMu.RUnlock()
+}
+
+// The error of a failing path names the path without its query, which may carry credentials.
+func TestPollErrorOmitsPathQuery(t *testing.T) {
+	cl := &filterTestClient{errWhenFiltered: map[string]error{"/metrics/prefill": errors.New("connection refused")}}
+	ds := newFilterTestDS(cl,
+		WithEndpointPaths("metricsPaths", func(parts []any, _ []string) any { return parts[0] }),
+		WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
+	)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		MetricsHost: "10.0.0.9:30000",
+		Labels:      map[string]string{"metricsPaths": "/metrics/prefill?token=s3cret,/metrics/decode"},
+	}, fwkdl.NewMetrics())
+
+	_, err := ds.Poll(t.Context(), ep)
+	require.ErrorContains(t, err, "/metrics/prefill: connection refused")
+	assert.NotContains(t, err.Error(), "s3cret")
 }
