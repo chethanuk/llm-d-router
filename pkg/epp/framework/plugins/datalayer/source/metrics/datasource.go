@@ -96,10 +96,10 @@ type metricsDatasourceParams struct {
 	// must cover the families of extractors that do not declare theirs; when it is empty and
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
-	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters naming the
-	// families the bound extractors read. See the README for suffix expansion, size budget and
-	// unfiltered fallback.
-	FilterByQueryParam bool `json:"filterByQueryParam,omitempty"`
+	// FilterByQueryParam (default true) appends Prometheus `name[]` query parameters naming the
+	// families the bound extractors read; set it to false to always scrape the full response.
+	// See the README for suffix expansion, size budget and unfiltered fallback.
+	FilterByQueryParam bool `json:"filterByQueryParam"`
 }
 
 // NewHTTPMetricsDataSource constructs a MetricsDataSource with the given scheme and path.
@@ -183,6 +183,7 @@ func defaultDataSourceConfigParams() *metricsDatasourceParams {
 		Scheme:             defaultMetricsScheme,
 		Path:               defaultMetricsPath,
 		InsecureSkipVerify: defaultMetricsInsecureSkipVerify,
+		FilterByQueryParam: true,
 	}
 }
 

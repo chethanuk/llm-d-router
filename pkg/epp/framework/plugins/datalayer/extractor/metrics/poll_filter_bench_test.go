@@ -152,8 +152,8 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 		name, sourceParams string
 		filtered           bool
 	}{
-		{"off", `{}`, false},
-		{"on", `{"filterByQueryParam":true}`, true},
+		{"off", `{"filterByQueryParam":false}`, false},
+		{"on", `{}`, true},
 	}
 	for _, e := range engines {
 		for _, f := range filters {
