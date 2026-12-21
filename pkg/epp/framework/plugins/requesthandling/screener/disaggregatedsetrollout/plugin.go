@@ -328,8 +328,12 @@ func (c *Screener) rebuildDistributionLocked() {
 	}
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
-	classes := make(map[string]string)
 	split := c.split
+	// Allocated only when a split is configured; nil reads as no class.
+	var classes map[string]string
+	if split != nil {
+		classes = make(map[string]string)
+	}
 	for _, pod := range c.pods {
 		// NotReady Pods announce a rollout before the new revision can receive traffic.
 		observedRevisions[pod.revision] = struct{}{}
