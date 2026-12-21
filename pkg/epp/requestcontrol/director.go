@@ -73,6 +73,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
 const (
@@ -531,6 +532,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		return reqCtx, nil
 	}
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
+		return reqCtx, err
+	}
+	if err := d.dataParallelRankRewriteIfNeeded(reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 	if err := d.repackage(ctx, reqCtx, inferenceRequestBody); err != nil {
@@ -1058,6 +1062,10 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	if !d.requestControlPlugins.propagatePriority {
 		return nil
 	}
+	// EPP owns priority here. vLLM reads this header ahead of the body field,
+	// so a client copy would override it, including on routes where the parser
+	// leaves the body unchanged.
+	delete(reqCtx.Request.Headers, requtil.VllmPriorityHeader)
 	rewriter, ok := reqCtx.Parser.(fwkrh.PriorityRewriter)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("parser does not implement PriorityRewriter, skipping priority rewrite")
@@ -1078,6 +1086,33 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	if mutated {
 		// Store the result back so repackage serializes the mutated payload.
 		inferenceRequestBody.Payload = mutatedPayload
+		inferenceRequestBody.Mutated = true
+	}
+	return nil
+}
+
+// dataParallelRankRewriteIfNeeded writes the rank of a data-parallel rank
+// endpoint into a body whose model server reads the rank only from the body.
+// The P/D sidecar sets the rank on each leg itself, so a request through its
+// prefill or encode stage is not rewritten.
+func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+	if reqCtx.TargetPod == nil || !reqCtx.TargetPod.RankByHeader || sidecarRouted(reqCtx.Request.Headers) {
+		return nil
+	}
+	rewriter, ok := reqCtx.Parser.(fwkrh.DataParallelRankRewriter)
+	if !ok {
+		return nil
+	}
+	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		return nil
+	}
+	rewritten, mutated, err := rewriter.RewriteDataParallelRank(payload, reqCtx.TargetPod.RankIndex)
+	if err != nil {
+		return err
+	}
+	if mutated {
+		inferenceRequestBody.Payload = rewritten
 		inferenceRequestBody.Mutated = true
 	}
 	return nil
@@ -1321,7 +1356,17 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 				}
 			}
 		}
-		reqCtx.Request.Headers[routing.DataParallelRankHeader] = strconv.Itoa(reqCtx.TargetPod.RankIndex)
+		rank := strconv.Itoa(reqCtx.TargetPod.RankIndex)
+		reqCtx.Request.Headers[routing.DataParallelRankHeader] = rank
+		// SGLang's native /generate reads only the override, not
+		// x-data-parallel-rank. The P/D sidecar writes the rank into each leg's
+		// body, and a sidecar that copies the override onto the prefill request
+		// would send it the decode rank.
+		if sidecarRouted(reqCtx.Request.Headers) {
+			delete(reqCtx.Request.Headers, reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
+		} else {
+			reqCtx.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
+		}
 	}
 
 	// Default-deny for "Prefer: if-available" when no PreRequest plugin
@@ -1343,7 +1388,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		}
 	}
 
-	if d.requestEvictor != nil {
+	if d.requestEvictor != nil && !reqCtx.SkipResponseProcessing {
 		// A tracking failure only costs evictability, so the request still proceeds.
 		if err := d.requestEvictor.PreRequest(ctx, reqCtx.SchedulingRequest, result); err != nil {
 			log.FromContext(ctx).Error(err, "Failed to track request for in-flight eviction")
@@ -1351,6 +1396,21 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 	}
 
 	return reqCtx, nil
+}
+
+// sidecarStageHeaders are the headers that send a request through the P/D
+// sidecar's prefill or encode stage.
+var sidecarStageHeaders = routing.HeaderNames(routing.PrefillEndpointHeader, routing.EncoderEndpointsHeader)
+
+// sidecarRouted reports whether headers send the request through the P/D
+// sidecar's prefill or encode stage.
+func sidecarRouted(headers map[string]string) bool {
+	for _, name := range sidecarStageHeaders {
+		if headers[name] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // SetRequestEvictor wires the in-flight eviction tracker into the request lifecycle.
@@ -1404,8 +1464,8 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 
 	// The eviction tracker must observe stream termination even when no streaming plugins are
 	// registered, so this runs before the early return below. It does not track an answered
-	// request.
-	if endOfStream && d.requestEvictor != nil && !reqCtx.HasAnswer() {
+	// or skipped-response request.
+	if endOfStream && d.requestEvictor != nil && !reqCtx.HasAnswer() && !reqCtx.SkipResponseProcessing {
 		d.requestEvictor.ResponseBody(ctx, reqCtx.SchedulingRequest, &fwkrh.Response{
 			RequestID:        reqCtx.Request.ID,
 			EndOfStream:      true,

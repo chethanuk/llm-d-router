@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -60,6 +61,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -1223,7 +1225,7 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 			errcommon.RetryAfterHeaderKey:   "5",
 		}
 
-		mut := sess.buildResponseHeaderMutations(nil, nil)
+		mut := sess.buildResponseHeaderMutations(nil, nil, "")
 		assert.Contains(t, mut.Set, "x-backend-server")
 		assert.Contains(t, mut.Set, "x-went-into-resp-headers")
 		assert.NotContains(t, mut.Set, metadata.ObjectiveKey)
@@ -1255,7 +1257,7 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 				sess.FlowControlQueueDuration = tc.duration
 				sess.Response.Headers = map[string]string{}
 
-				mut := sess.buildResponseHeaderMutations(nil, nil)
+				mut := sess.buildResponseHeaderMutations(nil, nil, "")
 				if tc.wantEmit {
 					assert.Equal(t, tc.wantValue, mut.Set[metadata.FlowQueueDurationHeaderKey])
 				} else {
@@ -1272,14 +1274,14 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 			routing.FailedStageHeader: routing.StagePrefill,
 			"content-type":            "application/json",
 		}
-		mut := withMarker.buildResponseHeaderMutations(nil, nil)
+		mut := withMarker.buildResponseHeaderMutations(nil, nil, "")
 		require.Equal(t, []string{routing.FailedStageHeader}, mut.Remove)
 		assert.NotContains(t, mut.Set, routing.FailedStageHeader)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 
 		withoutMarker := NewSession(t.Context(), SessionDeps{})
 		withoutMarker.Response.Headers = map[string]string{"content-type": "application/json"}
-		mut = withoutMarker.buildResponseHeaderMutations(nil, nil)
+		mut = withoutMarker.buildResponseHeaderMutations(nil, nil, "")
 		assert.Empty(t, mut.Remove)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 	})
@@ -1402,17 +1404,112 @@ func TestSessionUsageFinalEventWins(t *testing.T) {
 	assert.Equal(t, 8, sess.Usage.TotalTokens)
 }
 
-func TestSessionLifecycleAccessors(t *testing.T) {
+// The session records when the request arrived, when the first response bytes
+// arrived and when the response completed.
+func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 	t.Parallel()
-	first := time.Unix(100, 0)
-	complete := time.Unix(105, 0)
-	sess := NewSession(t.Context(), SessionDeps{})
-	sess.FirstTokenTimestamp = first
-	sess.ResponseCompleteTimestamp = complete
-	sess.ModelServerStreaming = true
-	assert.Equal(t, first, sess.FirstTokenTimestamp)
-	assert.Equal(t, complete, sess.ResponseCompleteTimestamp)
-	assert.True(t, sess.ModelServerStreaming)
+	for _, tt := range []struct {
+		name        string
+		parser      fwkrh.Parser
+		stream      bool
+		contentType string
+		// chunks is the response body. With no chunks the response ends at its
+		// headers.
+		chunks []string
+		// wantFirstChunk is the index of the chunk whose arrival is the first
+		// token time, or -1 when no first token time is recorded.
+		wantFirstChunk int
+	}{
+		{
+			name:           "streamed_response",
+			parser:         openai.NewOpenAIParser(),
+			stream:         true,
+			contentType:    reqcommon.MediaTypeEventStream,
+			chunks:         []string{"", "data: {}\n\n", "data: {}\n\n", "data: [DONE]\n\n"},
+			wantFirstChunk: 1,
+		},
+		{
+			// A buffered response is handled as a whole when its last chunk
+			// arrives, so its first token time is its completion time.
+			name:           "buffered_response",
+			parser:         openai.NewOpenAIParser(),
+			contentType:    "application/json",
+			chunks:         []string{`{"choices":`, `[]`, `}`},
+			wantFirstChunk: 2,
+		},
+		{
+			name:           "opaque_response",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			chunks:         []string{"", "raw", "bytes"},
+			wantFirstChunk: 1,
+		},
+		{
+			name:           "opaque_response_ending_at_headers",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			wantFirstChunk: -1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := logutil.NewTestLoggerIntoContext(t.Context())
+				sess := NewSession(ctx, SessionDeps{
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tt.parser}, logr.Discard()),
+					Director:       &noopDirector{},
+				})
+				defer sess.Close(ctx)
+
+				requestReceived := time.Now()
+				_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+					Method:  http.MethodPost,
+					Path:    reqcommon.PathCompletions,
+					Headers: map[string]string{reqcommon.HeaderContentType: "application/json"},
+					HasBody: true,
+				})
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+				_, err = sess.OnRequestBody(ctx, fmt.Appendf(nil, `{"model":"m","prompt":"hi","stream":%t}`, tt.stream), nil)
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+				wantComplete := time.Now()
+				sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+					StatusCode:  http.StatusOK,
+					Headers:     map[string]string{reqcommon.HeaderContentType: tt.contentType},
+					EndOfStream: len(tt.chunks) == 0,
+				})
+				assert.Equal(t, tt.stream, sess.ModelServerStreaming)
+
+				var wantFirst time.Time
+				for i, chunk := range tt.chunks {
+					time.Sleep(time.Second)
+					if i == tt.wantFirstChunk {
+						wantFirst = time.Now()
+					}
+					last := i == len(tt.chunks)-1
+					if last {
+						wantComplete = time.Now()
+					}
+					sess.OnResponseBodyChunk(ctx, []byte(chunk), last)
+					if i < tt.wantFirstChunk {
+						assert.True(t, sess.FirstTokenTimestamp.IsZero(), "first token time after chunk %d", i)
+					}
+					if !last {
+						assert.True(t, sess.ResponseCompleteTimestamp.IsZero(), "completion time after chunk %d", i)
+					}
+				}
+
+				assert.WithinDuration(t, requestReceived, sess.RequestReceivedTimestamp, 0)
+				if tt.wantFirstChunk < 0 {
+					assert.True(t, sess.FirstTokenTimestamp.IsZero())
+				} else {
+					assert.WithinDuration(t, wantFirst, sess.FirstTokenTimestamp, 0)
+				}
+				assert.WithinDuration(t, wantComplete, sess.ResponseCompleteTimestamp, 0)
+			})
+		})
+	}
 }
 
 func TestSessionHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
@@ -1533,6 +1630,43 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 			"x-llm-d-peer-topology":    "host=node12",
 		}, action.Mutations.Set)
 		assert.Equal(t, []string{routing.FailedStageHeader}, action.Mutations.Remove)
+	})
+
+	t.Run("synthesized_status_not_emitted_unless_rewritten", func(t *testing.T) {
+		t.Parallel()
+		inbound := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+		sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
+		action := sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
+			StatusCode: http.StatusOK,
+			Headers:    inbound,
+		})
+		assert.Equal(t, "200", sess.Response.Headers[reqcommon.PseudoHeaderStatus])
+		assert.NotContains(t, action.Mutations.Set, reqcommon.PseudoHeaderStatus)
+		assert.Equal(t, map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}, inbound)
+
+		rewritingDirector := &responseMutatingDirector{
+			mutate: func(headers map[string]string) {
+				headers[reqcommon.PseudoHeaderStatus] = "201"
+			},
+		}
+		rewritingSess := NewSession(t.Context(), SessionDeps{Director: rewritingDirector})
+		rewritten := rewritingSess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
+			StatusCode: http.StatusOK,
+		})
+		assert.Equal(t, "201", rewritten.Mutations.Set[reqcommon.PseudoHeaderStatus])
+
+		// A prior frame's synthesized status must not suppress an explicit write on the next frame.
+		secondDirector := &responseMutatingDirector{}
+		multiSess := NewSession(t.Context(), SessionDeps{Director: secondDirector})
+		first := multiSess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
+			StatusCode: http.StatusContinue,
+		})
+		assert.NotContains(t, first.Mutations.Set, reqcommon.PseudoHeaderStatus)
+		secondDirector.mutate = func(headers map[string]string) {
+			headers[reqcommon.PseudoHeaderStatus] = "100"
+		}
+		second := multiSess.OnResponseHeaders(t.Context(), ResponseHeadersInput{})
+		assert.Equal(t, "100", second.Mutations.Set[reqcommon.PseudoHeaderStatus])
 	})
 
 	t.Run("duplicate_inbound_header_reemitted_and_repopulate_clears_stale", func(t *testing.T) {
@@ -1879,7 +2013,7 @@ func TestSessionBuildResponseHeaderMutations_ConstantAllocsForUnchangedHeaders(t
 		headers := buildBenchSessionResponseHeaders(count)
 		sess.Response.Headers = headers
 		return testing.AllocsPerRun(50, func() {
-			_ = sess.buildResponseHeaderMutations(headers, nil)
+			_ = sess.buildResponseHeaderMutations(headers, nil, "")
 		})
 	}
 

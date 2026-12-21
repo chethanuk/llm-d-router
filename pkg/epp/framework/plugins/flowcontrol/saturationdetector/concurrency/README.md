@@ -23,7 +23,7 @@ Hybrid mode is the exception: rather than one aggregate fraction, it evaluates e
 
 Each evaluation records the aggregate capacity in the `flow_control_detector_capacity` gauge, labeled by the detector name, the pipeline stage and the unit, so consumers of `flow_control_pool_saturation` can read the denominator instead of mirroring the configuration. Only the unit(s) the mode evaluates are exported: `requests` in requests mode, `tokens` in tokens mode, both in hybrid mode. In hybrid mode the gauge is the denominator of the two aggregate terms only: when the per-endpoint average is the largest term, in-flight load over the gauge does not reproduce the saturation (with capacities 10, full, and 30, idle, saturation is 0.5 and in-flight over capacity is 0.25). The gauge is defined only when flow control is enabled; without it the detector is evaluated once per sheddable request against that request's candidate endpoints and the series holds the capacity of whichever subset was evaluated last.
 
-The detector also implements `EndpointCapacityReporter`. The flow-control processor records the pool's live intake capacity each dispatch cycle as the `flow_control_pool_capacity_requests` and `flow_control_pool_capacity_tokens` gauges, labeled by the inference pool and `capacity_source` (`override`, `engine`, `config`, `default`): each series sums the resolved capacity of the endpoints whose limit came from that source. The `engine` bucket appears on the request gauge only, because the token limit never resolves from the engine. A nonzero `config` or `default` series means some endpoints resolved without engine data. The reported request capacity also feeds the queue capacity limits left unset in the flow-control configuration.
+The detector also implements `EndpointCapacityReporter`. The flow-control processor records the pool's live intake capacity as the `flow_control_pool_capacity_requests` and `flow_control_pool_capacity_tokens` gauges, labeled by the inference pool and `capacity_source` (`override`, `engine`, `config`, `default`). Each series sums the resolved capacity of the endpoints whose limit came from that source. The `engine` bucket is always zero for tokens because the token limit never resolves from the engine. A nonzero `config` or `default` series means some endpoints resolved without engine data. The reported request capacity also feeds the queue capacity limits left unset in the flow-control configuration.
 
 ### Role in Scheduling (The Traffic Shaper)
 The detector implements the `Filter` interface to protect individual endpoints. It removes endpoints from candidate lists if their local inflight count exceeds the safety limit:
@@ -73,6 +73,41 @@ The plugin accepts JSON parameters decoding to the following fields:
         maxConcurrency: 96
         maxTokenConcurrency: 1200000
   ```
+- `dynamicBudget` (`bool`): Divide each endpoint's request capacity across the live EPP replicas and compare the share against this replica's own in-flight requests. See [Dynamic budget](#dynamic-budget). (Default: `false`)
+- `budgetOversubscription` (`float64`): Multiplier on each replica's share when `dynamicBudget` is set. Must be > 0. (Default: `1.0`)
+- `expectedReplicas` (`int`): Replica count `dynamicBudget` divides by before the cross-replica syncer reports one. Must be >= 0; `0` keeps the full capacity until a count is known. (Default: `0`)
+
+## Dynamic budget
+
+With N active EPP replicas each enforcing the full `maxConcurrency`, a burst that reaches every replica before the cross-replica sync shows it the others' requests can put up to N times `maxConcurrency` on an endpoint. With `dynamicBudget: true` each replica enforces a share of each endpoint's request capacity (`maxConcurrency`, or the matching `endpointOverrides` value):
+
+    Share = ceil(Capacity / LiveReplicas * budgetOversubscription)
+
+and compares it against its own in-flight requests, read through `LocalInFlightLoad` from the producer named by `inFlightLoadProducerName`, instead of the `InFlightLoad` attribute, which holds the aggregate across replicas when cross-replica sync is on. The shares add up to at least the capacity, so total admission stays within it independent of sync lag. Requests that peer replicas dispatched and have not placed yet do not count as reservations, because they are not part of this replica's share. Pool saturation, the filter limit and `flow_control_detector_capacity` all use the share. Token capacity and token load are unchanged. Routing scorers keep reading the aggregate attribute.
+
+A replica stops at its share even while another replica is idle, so traffic spread unevenly across replicas queues while the pool has spare capacity. `budgetOversubscription` above `1.0` trades part of the bound for that headroom.
+
+`LiveReplicas` comes from the `dataLayer.crossReplica.syncerPluginRef` syncer when it implements `ReplicaCounter`, as `redis-syncer` does: this replica plus each peer that published within `stateTTL`.
+
+- Before the syncer reports a count, the capacity is divided by `expectedReplicas`. When `expectedReplicas` is `0`, the detector keeps the full limit and the aggregate in-flight load (the same comparison as `dynamicBudget: false`) until a count is known, and logs once.
+- When the syncer stops reporting a count, the last reported count is kept.
+- A producer that does not implement `LocalInFlightLoadReader` leaves the detector on the attribute, and the detector logs this once.
+- Syncers that do not implement `ReplicaCounter`, such as `p2p-syncer`, never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
+
+> [!WARNING]
+> A replica that is shutting down keeps publishing until it exits, and its state stays in the syncer for up to `stateTTL` afterwards, so during a rolling update every replica divides by more replicas than serve traffic and admits less than the capacity. Do not enable `dynamicBudget` on Deployments that roll replicas while serving until drain handling lands ([#4965](https://github.com/llm-d/llm-d-router/issues/4965)).
+>
+> Standby replicas in an active-passive deployment also publish, so they count toward `LiveReplicas`. With one active and one standby, the active replica would only use half the capacity. Prefer active-active for `dynamicBudget`, or set `expectedReplicas` to the number of replicas that take traffic.
+
+```yaml
+- type: concurrency-detector
+  parameters:
+    maxConcurrency: 64   # per endpoint, across all EPP replicas
+    dynamicBudget: true
+    expectedReplicas: 2
+```
+
+With `dynamicBudget: true` the detector reports `flow_control_effective_request_budget` (the share of the pool-level `maxConcurrency`), `flow_control_budget_replicas` and `flow_control_local_inflight_requests`; see [metrics](../../../../../../../docs/metrics.md).
 
 ## Trade-offs
 

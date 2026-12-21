@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -646,5 +647,95 @@ func TestApplyTrafficSplitPercentsSummingTo100AreExact(t *testing.T) {
 		if got := applyTrafficSplit(shares, classes, split)["u"]; got != 0 {
 			t.Fatalf("unlisted share = %v, want exactly 0", got)
 		}
+	}
+}
+
+func TestRevisionClassesFollowTheSplit(t *testing.T) {
+	disabled := func() Config {
+		config := validConfig()
+		config.RevisionGating.Mode = GatingModeMaxRole
+		return config
+	}
+	tests := []struct {
+		name   string
+		config Config
+		pods   []*corev1.Pod
+		want   map[string]string
+	}{
+		{"no_split_records_no_classes", disabled(), []*corev1.Pod{
+			classPod("a", "v1", "prefill", "stable"),
+		}, nil},
+		{"split_maps_revision_to_class", splitConfig(map[string]float64{"canary": 10}), []*corev1.Pod{
+			classPod("a", "v1", "prefill", "stable"),
+			classPod("b", "v2", "prefill", "canary"),
+		}, map[string]string{"v1": "stable", "v2": "canary"}},
+		{"smallest_class_wins_within_a_revision", splitConfig(map[string]float64{"canary": 10}), []*corev1.Pod{
+			classPod("a", "v1", "prefill", "stable"),
+			classPod("b", "v1", "decode", "canary"),
+		}, map[string]string{"v1": "canary"}},
+		{"unlabeled_and_not_ready_pods_have_no_class", splitConfig(map[string]float64{"canary": 10}), []*corev1.Pod{
+			classPod("a", "v1", "prefill", ""),
+			notReadyPod("b", "v2", "prefill"),
+		}, map[string]string{}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			screener := newTestScreener(test.config)
+			seedPods(t, screener, test.pods...)
+			got := screener.distributionSnapshot().classes
+			if (test.want == nil) != (got == nil) || len(got) != len(test.want) {
+				t.Fatalf("classes = %v, want %v", got, test.want)
+			}
+			for revision, class := range test.want {
+				if got[revision] != class {
+					t.Fatalf("classes = %v, want %v", got, test.want)
+				}
+			}
+		})
+	}
+}
+
+func TestReconfigureRebuildsClasses(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.Mode = GatingModeMaxRole
+	screener := newTestScreener(config)
+	seedSplitPods(t, screener, 2, 1)
+	if got := screener.distributionSnapshot().classes; got != nil {
+		t.Fatalf("no split: classes = %v, want none", got)
+	}
+	apply, err := screener.PrepareReconfigure(reconfigureParams(t, splitConfig(map[string]float64{"canary": 10})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	if got := screener.distributionSnapshot().classes; got["stable-rev"] != "stable" || got["canary-rev"] != "canary" {
+		t.Fatalf("after enabling the split: classes = %v", got)
+	}
+	apply, err = screener.PrepareReconfigure(reconfigureParams(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	if got := screener.distributionSnapshot().classes; got != nil {
+		t.Fatalf("after disabling the split: classes = %v, want none", got)
+	}
+}
+
+func BenchmarkRebuildDistributionNoSplit16Pods(b *testing.B) {
+	config := validConfig()
+	config.RevisionGating.Mode = GatingModeMaxRole
+	screener := newTestScreener(config)
+	for i := range 16 {
+		role := []string{"prefill", "decode"}[i%2]
+		pod := classPod(fmt.Sprintf("p-%d", i), fmt.Sprintf("rev-%d", i%2), role, "stable")
+		screener.pods[types.NamespacedName{Namespace: testNS, Name: pod.Name}] = podInfo{
+			revision: pod.Labels[testRevLabel], role: role, labels: pod.Labels, ready: true,
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		screener.mu.Lock()
+		screener.rebuildDistributionLocked()
+		screener.mu.Unlock()
 	}
 }

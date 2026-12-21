@@ -315,6 +315,9 @@
           volumeMounts:
             - name: plugins-config-volume
               mountPath: "/config"
+        {{- with include "llm-d-router.callerAuth.volumeMount" . }}
+        {{- . | nindent 12 }}
+        {{- end }}
         {{- if .Values.router.epp.volumeMounts }}
         {{- toYaml .Values.router.epp.volumeMounts | nindent 12 }}
         {{- end }}
@@ -396,6 +399,9 @@
         - name: plugins-config-volume
           configMap:
             name: {{ include "llm-d-router.name" . }}
+      {{- with include "llm-d-router.callerAuth.volume" . }}
+      {{- . | nindent 8 }}
+      {{- end }}
       {{- include "llm-d-router.latencyPredictor.volumes" . | nindent 8 }}
       {{- with .Values.router.epp.nodeSelector }}
       nodeSelector:
@@ -429,6 +435,16 @@ metadata:
     {{- include "llm-d-router.modeLabels" . | nindent 4 }}
 spec:
   replicas: {{ $stsReplicas | int }}
+  {{- $eppMinReadySeconds := .Values.router.epp.minReadySeconds }}
+  {{- if not (kindIs "invalid" $eppMinReadySeconds) }}
+  {{- $seconds := toJson $eppMinReadySeconds | trimAll `"` }}
+  {{- if or (not (regexMatch "^(0|[1-9][0-9]{0,9})$" $seconds)) (gt (int64 $seconds) 2147483647) }}
+  {{- fail "router.epp.minReadySeconds must be a non-negative int32 for a StatefulSet" }}
+  {{- end }}
+  minReadySeconds: {{ $seconds }}
+  {{- else if $isPriorityRouting }}
+  minReadySeconds: 10
+  {{- end }}
   serviceName: {{ if $isPriorityRouting }}{{ printf "%s-headless" (include "llm-d-router.name" .) }}{{ else }}{{ include "llm-d-router.name" . }}{{ end }}
   podManagementPolicy: Parallel
   selector:

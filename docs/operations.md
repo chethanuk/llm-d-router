@@ -415,6 +415,8 @@ spec:
 
 Adjust the selectors for Gateway data-plane pods, external load-balancer health-check CIDR blocks, or sidecar proxy ports if your topology differs. A `NetworkPolicy` takes effect only when the cluster network plugin enforces it.
 
+The listener also closes any connection whose source IP is not a discovered peer's address. This check does not authenticate the sender. If the listener sees a different source address, for example behind an Istio sidecar in REDIRECT mode or on a network that masquerades pod traffic, set `acceptAnyAddress: true` on every replica; the `NetworkPolicy` is then the only access control.
+
 See [Scaling Modes (Active-Active vs. Active-Passive)](#scaling-modes-active-active-vs-active-passive) for throughput scaling factors, flow control scope, and plugin compatibility requirements.
 
 ### Priority Routing (Standalone Service Mode)
@@ -425,11 +427,14 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
 
 #### Architecture and Failover Mechanics
 
-1. **Deterministic Endpoint Discovery**: EPP pods run as a StatefulSet with a headless Service (`publishNotReadyAddresses: true`). Envoy targets individual pod DNS entries (`<release>-epp-0`, `<release>-epp-1`, etc.) mapped to distinct priority levels.
+1. **Deterministic Endpoint Discovery**: Envoy resolves primary pods through the StatefulSet headless Service so it can health-check each new primary IP separately. Each standby has a ClusterIP Service (`<release>-epp-standby-<ordinal>`) that selects one pod by `statefulset.kubernetes.io/pod-name`. When Kubernetes replaces the standby, the Service keeps its address, so Envoy can reach the replacement even if DNS still returns the old pod IP for the ordinal. Failover still depends on Service endpoint propagation and a passing health check.
 2. **Active Health Probing**: Envoy actively probes each EPP pod's gRPC health port (`router.epp.grpcHealthPort`, 9003 by default) via gRPC health check (`grpc.health.v1.Health`), in plaintext even when ext_proc uses TLS. Unlike the ext_proc port 9002, this port reports `NOT_SERVING` while EPP drains, until its datastore is synced, and until the ext_proc server is serving. The same applies in sidecar mode and in all-active service mode; ClusterIP service mode (single-EPP or leader-elected) keeps probing port 9002 because the EPP Service exposes only that port. There the Kubernetes readiness probe only stops new connections to a draining pod; Envoy's existing HTTP/2 connection stays on it until EPP exits.
 3. **Outlier Detection Failover**: When priority routing is enabled, if a primary pod fails or crashes, Envoy's passive Outlier Detection (`connectTimeout: 0.250s`, `consecutive_local_origin_failure: 1`) detects TCP connection failure and ejects the primary host, shifting traffic to warm Priority 1 standbys in **sub-second time** (`< 1s`, `0.00s-0.08s` fail window in `1P1S` benchmarks) without lease expiration delays.
+
+   Envoy tracks outlier state by standby Service address, so a replacement can inherit an ejection. By default, successful active health checks can [end the ejection early](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/outlier) once the host meets `healthCheckHealthyThreshold`.
+
 4. **Graceful Pod Termination**: EPP pods include a native `lifecycle.preStop.sleep` hook (5 seconds) during planned deletion or rollout on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. EPP starts draining at SIGTERM: its gRPC health port reports `NOT_SERVING` while ext_proc keeps serving for `--drain-timeout`. That drain window is what Envoy uses to detect the drain and move new streams to standby endpoints, which takes up to `healthCheckInterval` x `healthCheckUnhealthyThreshold` (10s by default). Wherever Envoy health-checks the gRPC health port, the chart sets `--drain-timeout=45s` unless `router.epp.flags.drain-timeout` is set; raise it if you raise those health check values. In all-active service mode a terminating pod also leaves the headless discovery Service, and Envoy removes it at the first DNS refresh (1s) that no longer returns it, without waiting for those health checks.
-5. **Safe Failback**: When a replacement primary pod is rescheduled, the health check `healthy_threshold` requires consecutive passing health probes before Envoy restores traffic to Priority 0, ensuring the new EPP pod has finished syncing model server state and inference pools.
+5. **Rolling updates and failback**: With `podManagementPolicy: Parallel`, the [Kubernetes 1.31 controller](https://github.com/kubernetes/kubernetes/blob/v1.31.12/pkg/controller/statefulset/stateful_set_control.go#L621-L650) can replace the primary as soon as the standby is Ready, before it counts as available under `router.epp.minReadySeconds`. The standby Service keeps its address, so an endpoint change does not trigger an immediate Envoy probe. With traffic, Envoy schedules the next probe `healthCheckInterval` (5s by default) after a failed check completes. The five-second `preStop` sleep may end before the Service update and health check reach every proxy. If Envoy has no healthy EPP and `router.proxy.failOpen` is false, panic mode can send requests to a draining primary until the standby becomes healthy in Envoy.
 
 #### Helm Configuration
 
@@ -450,7 +455,7 @@ router:
 | `router.proxy.priorityRouting.primaryReplicas` | `1` | Number of active EPP pod ordinals in Priority 0. |
 | `router.proxy.priorityRouting.standbyReplicas` | `1` | Number of warm standby EPP pod ordinals in Priority 1. |
 | `router.proxy.priorityRouting.healthyPanicThreshold` | `10.0` | Threshold percentage to prevent panic routing during primary ejection. |
-| `router.proxy.priorityRouting.dnsRefreshRate` | `5s` | DNS resolution refresh rate for headless EPP endpoints. |
+| `router.proxy.priorityRouting.dnsRefreshRate` | `5s` | DNS refresh interval for primary pod names and standby Service names. |
 | `router.proxy.priorityRouting.connectTimeout` | `0.250s` | Connection timeout to detect unreachable primary pods. |
 | `router.proxy.healthCheckInterval` | `5s` | Active gRPC health check probe interval. |
 | `router.proxy.healthCheckTimeout` | `2s` | Health check probe timeout. |
