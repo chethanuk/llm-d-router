@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,8 +128,13 @@ type responseBodyWork struct {
 }
 
 type scopedResponseStreamingPlugin struct {
+	name            fwkplugin.TypedName
 	request         *fwksched.InferenceRequest
 	latencyObserver prometheus.Observer
+	// panicked limits logging to one panic per plugin per request. The queue
+	// worker and the final chunk never touch it concurrently: closeAndWait
+	// joins the worker before the final chunk runs.
+	panicked bool
 }
 
 // responseBodyQueue is a per-request async queue for processing response body plugin calls.
@@ -1869,6 +1875,7 @@ func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *f
 		name := plugin.TypedName()
 		scopedReq, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseStreamingExtensionPoint, plugin, request)
 		scoped[i] = scopedResponseStreamingPlugin{
+			name:            name,
 			request:         scopedReq,
 			latencyObserver: metrics.PluginProcessingLatencyObserver(fwkrh.ResponseStreamingExtensionPoint, name.Type, name.Name),
 		}
@@ -1883,29 +1890,58 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedRe
 	traceEnabled := loggerTrace.Enabled()
 	if !response.EndOfStream {
 		for _, i := range d.requestControlPlugins.perChunkResponseStreamingIdx {
-			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], scoped[i], response, targetEndpoint)
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], &scoped[i], response, targetEndpoint)
 		}
 		return
 	}
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, scoped[i], response, targetEndpoint)
+		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, &scoped[i], response, targetEndpoint)
 	}
 }
 
 func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.Logger, traceEnabled bool,
-	plugin fwkrh.ResponseBodyProcessor, scoped scopedResponseStreamingPlugin,
+	plugin fwkrh.ResponseBodyProcessor, scoped *scopedResponseStreamingPlugin,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
-	var name fwkplugin.TypedName
 	if traceEnabled {
-		name = plugin.TypedName()
-		loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
+		loggerTrace.Info("Running ResponseStreaming plugin", "plugin", scoped.name)
 	}
 	before := time.Now()
-	plugin.ResponseBody(ctx, scoped.request, response, targetEndpoint)
+	if !callResponseBody(ctx, plugin, scoped, response, targetEndpoint) {
+		return
+	}
 	scoped.latencyObserver.Observe(time.Since(before).Seconds())
 	if traceEnabled {
-		loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
+		loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", scoped.name)
 	}
+}
+
+// callResponseBody runs the plugin's ResponseBody and reports whether it
+// returned normally. An unrecovered panic here would end the process and every
+// in-flight stream with it. A plugin that panics while holding its own lock
+// still blocks its later calls; recovery cannot release it.
+func callResponseBody(ctx context.Context, plugin fwkrh.ResponseBodyProcessor, scoped *scopedResponseStreamingPlugin,
+	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil && !scoped.panicked {
+			scoped.panicked = true
+			log.FromContext(ctx).Error(panicValueError(r), "ResponseStreaming plugin panicked",
+				"plugin", scoped.name, "stack", string(debug.Stack()))
+		}
+	}()
+	plugin.ResponseBody(ctx, scoped.request, response, targetEndpoint)
+	return true
+}
+
+// panicValueError formats a recovered panic value. Formatting can call the
+// value's own Error or String method, which can panic again; fall back to the
+// type so the recovery path cannot crash.
+func panicValueError(v any) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("panic value of type %T", v)
+		}
+	}()
+	return fmt.Errorf("%v", v)
 }
 
 // processResponseBodyQueue reads work items from the queue channel and runs response body
