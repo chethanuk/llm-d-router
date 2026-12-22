@@ -2059,9 +2059,27 @@ expect_keepalive_warning yes standalone --set router.epp.image.tag=v1.0.0 --set 
 expect_keepalive_warning yes standalone --set router.epp.image.tag=v1.0.0 --set router.epp.flags.secure-serving=false
 expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set "router.epp.image.digest=sha256:$(printf 'a%.0s' {1..64})"
 expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.enabled=false
-expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false
-expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set-string \
-  'router.proxy.configMap.data.envoy\.yaml=static_resources: {clusters: [{name: ext_proc\, http2_protocol_options: {connection_keepalive: {interval: 30s}}}\, {name: other\, http2_protocol_options: {connection_keepalive: {interval: 15s}}}]}'
+# User-supplied envoy.yaml: only the HTTP/2 keepalive of the ext_proc cluster counts, and a malformed config still renders.
+expect_envoy_yaml_warning() {
+  local want="$1" clusters="$2"
+  shift 2
+  printf '%s\n' "static_resources: ${clusters}" > "${TEMP_DIR}/notes-envoy.yaml"
+  expect_keepalive_warning "${want}" standalone --set router.epp.image.tag=v1.0.0 \
+    --set-file "router.proxy.configMap.data.envoy\.yaml=${TEMP_DIR}/notes-envoy.yaml" "$@"
+}
+agentgateway=(--set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false)
+ext_proc_15s='{clusters: [{name: ext_proc, http2_protocol_options: {connection_keepalive: {interval: 15s}}}]}'
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 "${agentgateway[@]}"
+expect_envoy_yaml_warning no "${ext_proc_15s}" "${agentgateway[@]}"
+expect_envoy_yaml_warning yes "${ext_proc_15s}"
+expect_envoy_yaml_warning yes "${ext_proc_15s/15s/15.000s}"
+expect_envoy_yaml_warning no "${ext_proc_15s/15s/15.001s}"
+expect_envoy_yaml_warning no "${ext_proc_15s/15s/30s}"
+expect_envoy_yaml_warning no "${ext_proc_15s/ext_proc/other}"
+expect_envoy_yaml_warning no '{clusters: [{name: ext_proc, metadata: {filter_metadata: {x: {connection_keepalive: {interval: 15s}}}}}]}'
+for malformed in disabled '{clusters: disabled}' '{clusters: [null]}'; do
+  expect_envoy_yaml_warning no "${malformed}"
+done
 
 echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
 for protocol in http grpc; do
