@@ -104,11 +104,16 @@ func ConfigFromEnv() *Config {
 
 	// Prediction URLs (comma-separated list for load balancing)
 	if urls := os.Getenv("PREDICTION_SERVER_URL"); urls != "" {
-		predictionURLs := strings.Split(urls, ",")
-		for i, url := range predictionURLs {
-			predictionURLs[i] = strings.TrimSpace(url)
+		var predictionURLs []string
+		for _, url := range strings.Split(urls, ",") {
+			// Skip empty entries (double/trailing commas) so they never become request URLs.
+			if url = strings.TrimSpace(url); url != "" {
+				predictionURLs = append(predictionURLs, url)
+			}
 		}
-		cfg.PredictionURLs = predictionURLs
+		if len(predictionURLs) > 0 {
+			cfg.PredictionURLs = predictionURLs
+		}
 	}
 
 	if sizeStr := os.Getenv("LATENCY_MAX_SAMPLE_SIZE"); sizeStr != "" {
