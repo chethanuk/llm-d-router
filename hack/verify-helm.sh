@@ -2029,6 +2029,40 @@ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_outpu
   fi
 done
 
+echo "Verifying the NOTES.txt warning for EPP images without keepalive support..."
+# helm template does not print NOTES.txt, so a copy of each chart renders it into a manifest.
+for chart in standalone gateway; do
+  cp -r "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" "${TEMP_DIR}/notes-${chart}"
+  cp "${TEMP_DIR}/notes-${chart}/templates/NOTES.txt" "${TEMP_DIR}/notes-${chart}/notes.txt"
+  echo 'notes: {{ tpl (.Files.Get "notes.txt") . | toJson }}' > "${TEMP_DIR}/notes-${chart}/templates/notes.yaml"
+done
+expect_keepalive_warning() {
+  local want="$1" chart="$2" got=no
+  shift 2
+  "${HELM}" template "${TEMP_DIR}/notes-${chart}" --show-only templates/notes.yaml \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway "$@" > "${TEMP_DIR}/notes.out" || exit 1
+  if grep -q "WARNING: router.epp.image.tag .* is older than v1.1.0" "${TEMP_DIR}/notes.out"; then got=yes; fi
+  if [ "${got}" != "${want}" ]; then
+    echo "NOTES.txt keepalive warning for ${chart} $*: got ${got}, want ${want}"
+    exit 1
+  fi
+}
+for tag in v1.0.0 1.0.0 v0.11.0 0.9.0 v1.0.0-rc.2; do
+  expect_keepalive_warning yes standalone --set-string "router.epp.image.tag=${tag}"
+  expect_keepalive_warning no gateway --set-string "router.epp.image.tag=${tag}"
+done
+# v1.1.0-rc.1 already supports the keepalive.
+for tag in v1.1.0 1.1.0 v1.1.0-rc.1 v1.10.0 v2.0.0 main latest 1.0 1.0.0.1 v1.0.0-rc.01 2956a2b342967bf85fe7e5a889c1c64b1b1d56fc; do
+  expect_keepalive_warning no standalone --set-string "router.epp.image.tag=${tag}"
+done
+expect_keepalive_warning yes standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.mode=service
+expect_keepalive_warning yes standalone --set router.epp.image.tag=v1.0.0 --set router.epp.flags.secure-serving=false
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set "router.epp.image.digest=sha256:$(printf 'a%.0s' {1..64})"
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.enabled=false
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false
+expect_keepalive_warning no standalone --set router.epp.image.tag=v1.0.0 --set-string \
+  'router.proxy.configMap.data.envoy\.yaml=static_resources: {clusters: [{name: ext_proc\, http2_protocol_options: {connection_keepalive: {interval: 30s}}}\, {name: other\, http2_protocol_options: {connection_keepalive: {interval: 15s}}}]}'
+
 echo "Verifying Envoy upstreamIdleTimeout and extraRoutes..."
 for protocol in http grpc; do
   envoy_opts_output="${TEMP_DIR}/llm-d-router-standalone-envoy-opts-${protocol}.yaml"

@@ -1,1 +1,17 @@
 {{- include "llm-d-router.crossReplica.notes" . -}}
+{{- $image := .Values.router.epp.image -}}
+{{- $tag := toString $image.tag -}}
+{{- /* Semver 0.x.y or 1.0.x. A regex, because semverCompare fails the render on a non-semver tag.
+       v1.1.0 release candidates support the keepalive, so they do not match. */ -}}
+{{- $preV110 := "^v?(0\\.(0|[1-9][0-9]*)|1\\.0)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$" -}}
+{{- if and (include "llm-d-router.proxy" . | fromYaml).enabled (not $image.digest) (regexMatch $preV110 $tag) -}}
+{{- $envoy := index (include "llm-d-router.proxyConfigMapData" . | fromYaml) "envoy.yaml" | default "" | fromYaml -}}
+{{- range ($envoy.static_resources).clusters -}}
+{{- if and (eq (toString .name) "ext_proc") (regexMatch "\"connection_keepalive\":{[^}]*\"interval\":\"15s\"" (toJson .)) }}
+WARNING: router.epp.image.tag {{ $tag }} is older than v1.1.0. EPP images before v1.1.0
+do not support the 15s HTTP/2 keepalive that Envoy sends on the ext_proc connection.
+They can close the connection with GOAWAY too_many_pings, which fails in-flight requests.
+Use an EPP image tag of v1.1.0 or later.
+{{- end -}}
+{{- end -}}
+{{- end -}}
