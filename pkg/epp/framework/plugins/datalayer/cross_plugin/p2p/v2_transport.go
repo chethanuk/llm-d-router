@@ -194,6 +194,7 @@ func (s *P2PSyncer) applySnapshotV2(
 		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
 	}
 	s.applyDeletesLocked(key, replica, byEndpoint, deleted)
+	s.evictOverLimitLocked(key, byEndpoint)
 	return true
 }
 

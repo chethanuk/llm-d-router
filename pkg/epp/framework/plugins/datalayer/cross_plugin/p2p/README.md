@@ -114,19 +114,24 @@ rather than removing the entry, so off-path importers observe the empty state
 while preserving already-imported local index entries across primary failover.
 `Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
 
-When a value for one more endpoint exceeds `maxEntriesPerKey`, the EPP evicts
-the endpoints closest to expiry under that state key, with the values of all
-their replicas. The endpoint whose newest value arrived first goes first, and
-the endpoint ID breaks a tie. An eviction pass also frees 1/16 of the limit, so
-a limit below 16 evicts one endpoint at a time. An evicted endpoint behaves as
-an expired one: `Get` returns the local value and `PeerSnapshot` reports an
-empty aggregate with a new version. An evicted endpoint that a peer still
-publishes returns with that peer's next resend and can evict another. Until the
-other replicas resend too, its aggregate misses their values. While the live
-endpoints outnumber the limit, some of them count local state only, and which
-ones can change with every message. Evictions are logged at most once every
-30 s. The limit does not bound the values this EPP publishes itself, which stay
-until `Delete`.
+The EPP applies a whole message and then, if one state key holds more than
+`maxEntriesPerKey` endpoints, evicts those closest to expiry, with the values of
+all their replicas. Until then the key can exceed the limit by the new endpoints
+in that one message, which the message size limit of 1 MiB bounds (about 8700
+endpoints with short IDs). The endpoint whose newest value arrived first goes
+first, and the endpoint ID breaks a tie. The pass leaves the limit minus 1/16 of
+it, so a limit below 16 trims to the limit itself. An evicted endpoint behaves
+as an expired one: `Get` returns the local value and `PeerSnapshot` reports an
+empty aggregate with a new version.
+
+While the live endpoints outnumber the limit, peer load is under-counted. Some
+endpoints count local state only, and which ones can change with every message.
+An evicted endpoint returns with a later message only if it survives that
+message's pass. Peers that keep resending the same endpoints keep the same ones,
+with every peer's value. A retained endpoint can count only some peers when
+peers publish different endpoints or one snapshot spans several messages.
+Evictions are logged at most once every 30 s. The limit does not bound the
+values this EPP publishes itself, which stay until `Delete`.
 
 For an endpoint this EPP has not sent under a state key, `Get` returns the local
 value and `PeerSnapshot` returns `ok=false`.

@@ -811,6 +811,7 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 		s.applyValueLocked(key, env.Replica, ks, byEndpoint, endpointID, raw, now)
 	}
 	s.applyDeletesLocked(key, env.Replica, byEndpoint, env.Deleted)
+	s.evictOverLimitLocked(key, byEndpoint)
 	return true, registered
 }
 
@@ -948,7 +949,6 @@ func (s *P2PSyncer) applyValueLocked(
 		byEndpoint[endpointID] = byReplica
 	}
 	byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
-	s.evictOverLimitLocked(key, byEndpoint)
 	s.refreshAggregateLocked(key, endpointID)
 }
 

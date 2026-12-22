@@ -35,6 +35,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -595,9 +597,9 @@ func TestMaxEntriesPerKeyHoldsForOneMessage(t *testing.T) {
 		}
 	}
 	assert.Len(t, s.received[testStateKey], counted, "only retained endpoints count peer state")
-	// Each pass leaves 30 endpoints, and one value follows the last pass.
-	assert.Equal(t, 31, counted)
-	// All values arrived together, so the highest endpoint IDs outlive every pass.
+	// One pass after the message leaves limit - limit/16 endpoints.
+	assert.Equal(t, 30, counted)
+	// All values arrived together, so the highest endpoint IDs survive.
 	for _, id := range slices.Sorted(maps.Keys(values))[sent-30:] {
 		assert.Equal(t, int64(5), r.requests(id), id)
 	}
@@ -1620,6 +1622,187 @@ func BenchmarkSetToPeerGet(b *testing.B) {
 		src.loads.set(testEndpointID, want)
 		for dst.requests(testEndpointID) != want {
 			src.publish(b)
+		}
+	}
+}
+
+// sendMessage applies one message from a peer, with adds in the given order for v2.
+func sendMessage(s *P2PSyncer, version, from string, adds, deletes []string, raw []byte, now time.Time) {
+	if version == protocolVersionV1 {
+		values := make(map[string][]byte, len(adds))
+		for _, id := range adds {
+			values[id] = raw
+		}
+		s.apply(testStateKey, envelope{Replica: from, Values: values, Deleted: deletes}, now)
+		return
+	}
+	values := make([]*v2pb.EndpointValue, 0, len(adds))
+	for _, id := range adds {
+		values = append(values, &v2pb.EndpointValue{EndpointId: id, Payload: raw})
+	}
+	s.applySnapshotV2(testStateKey, from, from, values, deletes, 0, now)
+}
+
+// limitedReplica publishes x/000 .. x/<local-1> with the given limit.
+func limitedReplica(ctx context.Context, t *testing.T, limit, local int) (*replica, []string) {
+	t.Helper()
+	s := newP2PSyncer(ctx, "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	s.maxEntriesPerKey = limit
+	r := &replica{syncer: s, loads: newLoads()}
+	ids := make([]string, local)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("x/%03d", i)
+		require.NoError(t, s.Set(t.Context(), r.loads.spec(), ids[i]))
+	}
+	return r, ids
+}
+
+// Peers that resend the same full message keep every retained endpoint complete,
+// whatever the order inside the message.
+func TestMaxEntriesPerKeyKeepsAllPeersAcrossResends(t *testing.T) {
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		version string
+		limit   int
+		peers   []string
+		reverse bool
+	}{
+		{"v1 limit 2", protocolVersionV1, 2, []string{"b", "c"}, false},
+		{"v1 limit 32", protocolVersionV1, 32, []string{"b", "c"}, false},
+		{"v1 limit 32 three peers", protocolVersionV1, 32, []string{"b", "c", "d"}, false},
+		{"v2 limit 2", protocolVersionV2, 2, []string{"b", "c"}, false},
+		{"v2 limit 2 reversed", protocolVersionV2, 2, []string{"b", "c"}, true},
+		{"v2 limit 32", protocolVersionV2, 32, []string{"b", "c"}, false},
+		{"v2 limit 32 three peers", protocolVersionV2, 32, []string{"b", "c", "d"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, ids := limitedReplica(t.Context(), t, tt.limit, tt.limit+1)
+			adds := slices.Clone(ids)
+			if tt.reverse {
+				slices.Reverse(adds)
+			}
+			kept := tt.limit - tt.limit/16
+			now := time.Now()
+			for i := range 10 * len(tt.peers) {
+				sendMessage(r.syncer, tt.version, tt.peers[i%len(tt.peers)], adds, nil, raw, now.Add(time.Duration(i)*time.Second))
+				require.Len(t, r.syncer.received[testStateKey], kept)
+				want := int64(5 * min(i+1, len(tt.peers)))
+				for _, id := range ids[len(ids)-kept:] {
+					require.Equal(t, want, r.requests(id), "message %d, %s", i, id)
+				}
+			}
+		})
+	}
+}
+
+// The limit is applied to what a message leaves behind, not to each value in it.
+func TestMaxEntriesPerKeyAppliesToTheWholeMessage(t *testing.T) {
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, limit := range []int{2, 32} {
+			t.Run(fmt.Sprintf("%s limit %d delete and add at the limit", version, limit), func(t *testing.T) {
+				r, ids := limitedReplica(t.Context(), t, limit, limit+1)
+				now := time.Now()
+				for i, id := range ids[:limit] {
+					sendMessage(r.syncer, version, "b", []string{id}, nil, raw, now.Add(time.Duration(i)*time.Millisecond))
+				}
+				sendMessage(r.syncer, version, "b", ids[limit:], ids[:1], raw, now.Add(time.Second))
+				assert.Len(t, r.syncer.received[testStateKey], limit)
+				for _, id := range ids[1:] {
+					assert.Equal(t, int64(5), r.requests(id), id)
+				}
+			})
+		}
+		t.Run(version+" trims after a value that does not decode", func(t *testing.T) {
+			r, ids := limitedReplica(t.Context(), t, 2, 4)
+			values := map[string][]byte{ids[0]: raw, ids[1]: raw, ids[2]: raw, ids[3]: []byte("bad")}
+			if version == protocolVersionV1 {
+				r.syncer.apply(testStateKey, envelope{Replica: "b", Values: values}, time.Now())
+			} else {
+				evs := make([]*v2pb.EndpointValue, 0, len(ids))
+				for _, id := range ids {
+					evs = append(evs, &v2pb.EndpointValue{EndpointId: id, Payload: values[id]})
+				}
+				r.syncer.applySnapshotV2(testStateKey, "b", "b", evs, nil, 0, time.Now())
+			}
+			assert.Len(t, r.syncer.received[testStateKey], 2)
+		})
+		// The documented limitation: an eviction drops every peer's value, so
+		// an endpoint that one peer sends again counts that peer only.
+		t.Run(version+" counts some peers only when they publish different endpoints", func(t *testing.T) {
+			r, ids := limitedReplica(t.Context(), t, 2, 4)
+			now := time.Now()
+			sendMessage(r.syncer, version, "b", ids[:2], nil, raw, now)
+			sendMessage(r.syncer, version, "c", []string{ids[0], ids[2], ids[3]}, nil, raw, now.Add(time.Second))
+			sendMessage(r.syncer, version, "b", ids[:2], nil, raw, now.Add(2*time.Second))
+			assert.Equal(t, int64(5), r.requests(ids[0]), "both peers publish it, one counts")
+		})
+	}
+}
+
+// The map holds the whole message before it is trimmed. The eviction log
+// reports how many endpoints the pass removed, which gives that peak.
+func TestMaxEntriesPerKeyPeaksAtOneMessage(t *testing.T) {
+	const limit, sent = 32, 100
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+		t.Run(version, func(t *testing.T) {
+			var logged []string
+			logger := funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{})
+			r, ids := limitedReplica(logr.NewContext(t.Context(), logger), t, limit, sent)
+			sendMessage(r.syncer, version, "b", ids, nil, raw, time.Now())
+			assert.Contains(t, strings.Join(logged, "\n"), fmt.Sprintf(`"evicted"=%d`, sent-limit+limit/16))
+			assert.Len(t, r.syncer.received[testStateKey], limit-limit/16)
+		})
+	}
+}
+
+// BenchmarkApplyFullMessage measures how long recvMu is held for one full
+// message at the default maxEntriesPerKey.
+func BenchmarkApplyFullMessage(b *testing.B) {
+	const limit = 16384
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(b, err)
+	// Under maxMessageBytes in both protocols.
+	const full = 7800
+	for _, version := range []string{protocolVersionV1, protocolVersionV2} {
+		for _, replicas := range []int{8, 64} {
+			s := newP2PSyncer(b.Context(), "p2p", "a", "", "", time.Hour, time.Second)
+			r := &replica{syncer: s, loads: newLoads()}
+			ids := make([]string, limit+full)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("x/%05d", i)
+				require.NoError(b, s.Set(b.Context(), r.loads.spec(), ids[i]))
+			}
+			now := time.Now()
+			for peer := range replicas {
+				for chunk := range slices.Chunk(ids[:limit], 4096) {
+					sendMessage(s, protocolVersionV2, fmt.Sprint("p", peer), chunk, nil, raw, now)
+				}
+			}
+			stored := s.received[testStateKey]
+			for _, c := range []struct {
+				name string
+				adds []string
+			}{{"held", ids[:full]}, {"new", ids[limit:]}} {
+				b.Run(fmt.Sprintf("%s/replicas=%d/%s", version, replicas, c.name), func(b *testing.B) {
+					for range b.N {
+						b.StopTimer()
+						byEndpoint := make(map[string]map[string]*receivedValue, len(stored))
+						for id, byReplica := range stored {
+							byEndpoint[id] = maps.Clone(byReplica)
+						}
+						s.received[testStateKey] = byEndpoint
+						b.StartTimer()
+						sendMessage(s, version, "p0", c.adds, nil, raw, now.Add(time.Second))
+					}
+				})
+			}
 		}
 	}
 }
