@@ -22,9 +22,12 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime/pprof"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +48,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
 const (
@@ -219,14 +223,18 @@ func TestFactoryConfiguration(t *testing.T) {
 		params               string
 		wantErr              string
 		wantAcceptAnyAddress bool
+		wantMaxEntries       int
 	}{
 		{name: "port required", params: `{}`, wantErr: "'port' parameter is required"},
 		{name: "port out of range", params: `{"port": "70000"}`, wantErr: "port must be in the range"},
 		{name: "unknown field", params: `{"port": "` + freePort + `", "address": "x"}`, wantErr: "invalid parameters"},
 		{name: "invalid stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "soon"}`, wantErr: "invalid stateTTL"},
 		{name: "refresh not shorter than stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "1s", "refreshInterval": "1s"}`, wantErr: "must be shorter than stateTTL"},
-		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`},
-		{name: "accept_any_address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true},
+		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`, wantMaxEntries: defaultMaxEntriesPerKey},
+		{name: "accept_any_address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true, wantMaxEntries: defaultMaxEntriesPerKey},
+		{name: "max_entries_per_key", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "maxEntriesPerKey": 7}`, wantMaxEntries: 7},
+		{name: "zero_max_entries_per_key", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "maxEntriesPerKey": 0}`, wantMaxEntries: defaultMaxEntriesPerKey},
+		{name: "negative_max_entries_per_key", params: `{"port": "` + freePort + `", "maxEntriesPerKey": -1}`, wantErr: "maxEntriesPerKey must not be negative"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -243,6 +251,7 @@ func TestFactoryConfiguration(t *testing.T) {
 			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval)
 			assert.Equal(t, P2PSyncerType, syncer.TypedName().Type)
 			assert.Equal(t, tt.wantAcceptAnyAddress, syncer.acceptAnyAddress)
+			assert.Equal(t, tt.wantMaxEntries, syncer.maxEntriesPerKey)
 		})
 	}
 }
@@ -515,6 +524,111 @@ func TestExpiryUsesTheLongerTTLPerStateKey(t *testing.T) {
 	assert.Zero(t, requests(long))
 	_, expired, _ := s.PeerSnapshot(long, testEndpointID)
 	assert.Greater(t, expired, version)
+}
+
+func TestMaxEntriesPerKeyEvictsTheEndpointClosestToExpiry(t *testing.T) {
+	apply := map[string]func(s *P2PSyncer, replica, endpointID string, raw []byte, now time.Time){
+		protocolVersionV1: func(s *P2PSyncer, replica, endpointID string, raw []byte, now time.Time) {
+			s.apply(testStateKey, envelope{Replica: replica, Values: map[string][]byte{endpointID: raw}}, now)
+		},
+		protocolVersionV2: func(s *P2PSyncer, replica, endpointID string, raw []byte, now time.Time) {
+			s.applySnapshotV2(testStateKey, replica, replica, []*v2pb.EndpointValue{{EndpointId: endpointID, Payload: raw}}, nil, 0, now)
+		},
+	}
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	for version, send := range apply {
+		t.Run(version, func(t *testing.T) {
+			s := newP2PSyncer(t.Context(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+			s.maxEntriesPerKey = 2
+			r := &replica{syncer: s, loads: newLoads()}
+			for _, id := range []string{"x/1", "x/2", "x/3"} {
+				r.loads.set(id, 1)
+				require.NoError(t, s.Set(t.Context(), r.loads.spec(), id))
+			}
+			now := time.Now()
+			at := func(seconds int) time.Time { return now.Add(time.Duration(seconds) * time.Second) }
+
+			send(s, "b", "x/1", raw, at(0))
+			send(s, "b", "x/2", raw, at(1))
+			send(s, "c", "x/1", raw, at(2))
+			require.Equal(t, []int64{11, 6, 1}, []int64{r.requests("x/1"), r.requests("x/2"), r.requests("x/3")},
+				"a second replica's value for an endpoint does not count toward the limit")
+			_, before, _ := s.PeerSnapshot(r.loads.spec(), "x/2")
+
+			// x/1 holds the oldest value, but its newest one outlives x/2.
+			send(s, "b", "x/3", raw, at(3))
+			assert.Len(t, s.received[testStateKey], 2)
+			assert.Equal(t, []int64{11, 1, 6}, []int64{r.requests("x/1"), r.requests("x/2"), r.requests("x/3")})
+			peer, after, ok := s.PeerSnapshot(r.loads.spec(), "x/2")
+			require.True(t, ok)
+			assert.Zero(t, peer.(*attrconcurrency.InFlightLoad).Requests)
+			assert.Greater(t, after, before, "importers see the eviction as a new version")
+
+			// The next resend brings x/2 back in place of x/1.
+			send(s, "b", "x/2", raw, at(4))
+			assert.Len(t, s.received[testStateKey], 2)
+			assert.Equal(t, []int64{1, 6, 6}, []int64{r.requests("x/1"), r.requests("x/2"), r.requests("x/3")})
+		})
+	}
+}
+
+func TestMaxEntriesPerKeyHoldsForOneMessage(t *testing.T) {
+	const limit, sent = 32, 100
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	s.maxEntriesPerKey = limit
+	r := &replica{syncer: s, loads: newLoads()}
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	values := map[string][]byte{}
+	for i := range sent {
+		id := "x/" + strconv.Itoa(i)
+		values[id] = raw
+		require.NoError(t, s.Set(t.Context(), r.loads.spec(), id))
+	}
+	s.apply(testStateKey, envelope{Replica: "b", Values: values}, time.Now())
+
+	counted := 0
+	for id := range values {
+		if r.requests(id) == 5 {
+			counted++
+		}
+	}
+	assert.Len(t, s.received[testStateKey], counted, "only retained endpoints count peer state")
+	// Each pass leaves 30 endpoints, and one value follows the last pass.
+	assert.Equal(t, 31, counted)
+	// All values arrived together, so the highest endpoint IDs outlive every pass.
+	for _, id := range slices.Sorted(maps.Keys(values))[sent-30:] {
+		assert.Equal(t, int64(5), r.requests(id), id)
+	}
+}
+
+func TestUnownedKeysReadAsLocalOnly(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", 30*time.Second, 10*time.Second)
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	loads := newLoads()
+	loads.set(testEndpointID, 2)
+	owned, unregistered := loads.spec(), loads.spec()
+	unregistered.StateKey = "unregistered"
+	require.NoError(t, s.Set(t.Context(), owned, "x/other"))
+
+	for name, spec := range map[string]fwkdl.CrossReplicaSpec{
+		"unregistered_state_key":           unregistered,
+		"unsent_endpoint_under_registered": owned,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s.apply(spec.StateKey, envelope{Replica: "b", Values: map[string][]byte{testEndpointID: raw}}, time.Now())
+			value, ok, err := s.Get(t.Context(), spec, testEndpointID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, int64(2), value.(*attrconcurrency.InFlightLoad).Requests)
+			peer, version, ok := s.PeerSnapshot(spec, testEndpointID)
+			assert.Nil(t, peer)
+			assert.Zero(t, version)
+			assert.False(t, ok)
+		})
+	}
 }
 
 func TestRetainedValuesCountTowardPeerLimit(t *testing.T) {

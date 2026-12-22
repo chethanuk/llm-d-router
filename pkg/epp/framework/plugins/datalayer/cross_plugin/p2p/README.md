@@ -63,6 +63,12 @@ Parameters:
   bidirectional protobuf `v2` stream first and falls back to `v1` only when the
   peer reports `v2` is unsupported. Transport errors retry `v2` without
   downgrading.
+- `maxEntriesPerKey`: Most endpoints with retained peer values under one state
+  key. An endpoint counts once, however many replicas sent a value for it.
+  Defaults to `16384`; `0` selects the default and a negative value is rejected.
+  Set it above the number of endpoints in the pool, and above the number of
+  priority bands when flow control shares band demand, which uses one ID per
+  band.
 
 ### Publisher timing
 
@@ -107,6 +113,23 @@ all peers transitions the snapshot to an empty aggregate with a new version
 rather than removing the entry, so off-path importers observe the empty state
 while preserving already-imported local index entries across primary failover.
 `Delete` clears the snapshot so `PeerSnapshot` returns `ok=false`.
+
+When a value for one more endpoint exceeds `maxEntriesPerKey`, the EPP evicts
+the endpoints closest to expiry under that state key, with the values of all
+their replicas. The endpoint whose newest value arrived first goes first, and
+the endpoint ID breaks a tie. An eviction pass also frees 1/16 of the limit, so
+a limit below 16 evicts one endpoint at a time. An evicted endpoint behaves as
+an expired one: `Get` returns the local value and `PeerSnapshot` reports an
+empty aggregate with a new version. An evicted endpoint that a peer still
+publishes returns with that peer's next resend and can evict another. Until the
+other replicas resend too, its aggregate misses their values. While the live
+endpoints outnumber the limit, some of them count local state only, and which
+ones can change with every message. Evictions are logged at most once every
+30 s. The limit does not bound the values this EPP publishes itself, which stay
+until `Delete`.
+
+For an endpoint this EPP has not sent under a state key, `Get` returns the local
+value and `PeerSnapshot` returns `ok=false`.
 
 Values are encoded with `encoding/gob` and decoded into the type supplied by
 the local contributor, as with the Redis syncer. An EPP keeps a peer's value

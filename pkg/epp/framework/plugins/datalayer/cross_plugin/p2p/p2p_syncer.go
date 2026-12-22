@@ -18,6 +18,7 @@ package p2p
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/gob"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +69,9 @@ const (
 	// stream closes. A stream that never identifies itself would otherwise keep
 	// one record for every replica that connects after it.
 	maxRetainedStreams = 4 * maxPeers
+	// defaultMaxEntriesPerKey is well above the endpoint count of one pool. It
+	// caps received peer values only; local entries stay until Delete.
+	defaultMaxEntriesPerKey = 16384
 	// maintenanceInterval paces peer link reconciliation, heartbeats and
 	// expiry of peer values.
 	maintenanceInterval = 50 * time.Millisecond
@@ -119,6 +124,9 @@ type p2pConfig struct {
 	// address instead of the peer's.
 	AcceptAnyAddress bool   `json:"acceptAnyAddress"`
 	ProtocolVersion  string `json:"protocolVersion"`
+	// MaxEntriesPerKey bounds the endpoints with retained peer values under one
+	// state key. Zero selects defaultMaxEntriesPerKey.
+	MaxEntriesPerKey int `json:"maxEntriesPerKey"`
 }
 
 // P2PSyncer is a CrossReplicaSyncer that exchanges endpoint state directly
@@ -136,6 +144,7 @@ type P2PSyncer struct {
 	// acceptAnyAddress turns off the peer address check on the listener.
 	acceptAnyAddress bool
 	protocolVersion  string
+	maxEntriesPerKey int
 
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -191,6 +200,7 @@ type P2PSyncer struct {
 	peerLimitLog  rate.Sometimes
 	refusedLog    rate.Sometimes
 	addressLog    rate.Sometimes
+	entryLimitLog rate.Sometimes
 	v1OversizeLog rate.Sometimes
 }
 
@@ -351,6 +361,9 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if err != nil {
 		return nil, err
 	}
+	if cfg.MaxEntriesPerKey < 0 {
+		return nil, fmt.Errorf("p2p-syncer: maxEntriesPerKey must not be negative, got %d", cfg.MaxEntriesPerKey)
+	}
 	ctx := context.Background()
 	if handle != nil && handle.Context() != nil {
 		ctx = handle.Context()
@@ -362,6 +375,9 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	s := newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
 	s.acceptAnyAddress = cfg.AcceptAnyAddress
 	s.protocolVersion = protocolVersion
+	if cfg.MaxEntriesPerKey > 0 {
+		s.maxEntriesPerKey = cfg.MaxEntriesPerKey
+	}
 	return s, nil
 }
 
@@ -372,31 +388,33 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string, stateTTL, refreshInterval time.Duration) *P2PSyncer {
 	ctx, stop := context.WithCancel(ctx)
 	s := &P2PSyncer{
-		typedName:       fwkplugin.TypedName{Type: P2PSyncerType, Name: name},
-		replicaID:       podName + "-" + uuid.NewString(),
-		podName:         podName,
-		listenAddress:   listenAddress,
-		port:            port,
-		stateTTL:        stateTTL,
-		refreshInterval: refreshInterval,
-		protocolVersion: protocolVersionV1,
-		ctx:             ctx,
-		stop:            stop,
-		links:           map[types.NamespacedName]*peerLink{},
-		sent:            map[fwkdl.StateKey]map[string]*sentValue{},
-		specs:           map[fwkdl.StateKey]*keySpec{},
-		received:        map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
-		peers:           map[string]*peerState{},
-		peerStreams:     map[string]*replicaStreamState{},
-		queueFullLog:    rate.Sometimes{Interval: errorLogPeriod},
-		decodeLog:       rate.Sometimes{Interval: errorLogPeriod},
-		dialLog:         rate.Sometimes{Interval: errorLogPeriod},
-		newPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
-		lostPeerLog:     rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
-		peerLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
-		refusedLog:      rate.Sometimes{Interval: errorLogPeriod},
-		addressLog:      rate.Sometimes{Interval: errorLogPeriod},
-		v1OversizeLog:   rate.Sometimes{Interval: errorLogPeriod},
+		typedName:        fwkplugin.TypedName{Type: P2PSyncerType, Name: name},
+		replicaID:        podName + "-" + uuid.NewString(),
+		podName:          podName,
+		listenAddress:    listenAddress,
+		port:             port,
+		stateTTL:         stateTTL,
+		refreshInterval:  refreshInterval,
+		protocolVersion:  protocolVersionV1,
+		maxEntriesPerKey: defaultMaxEntriesPerKey,
+		ctx:              ctx,
+		stop:             stop,
+		links:            map[types.NamespacedName]*peerLink{},
+		sent:             map[fwkdl.StateKey]map[string]*sentValue{},
+		specs:            map[fwkdl.StateKey]*keySpec{},
+		received:         map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
+		peers:            map[string]*peerState{},
+		peerStreams:      map[string]*replicaStreamState{},
+		queueFullLog:     rate.Sometimes{Interval: errorLogPeriod},
+		decodeLog:        rate.Sometimes{Interval: errorLogPeriod},
+		dialLog:          rate.Sometimes{Interval: errorLogPeriod},
+		newPeerLog:       rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
+		lostPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
+		peerLimitLog:     rate.Sometimes{Interval: errorLogPeriod},
+		refusedLog:       rate.Sometimes{Interval: errorLogPeriod},
+		addressLog:       rate.Sometimes{Interval: errorLogPeriod},
+		entryLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
+		v1OversizeLog:    rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
 	s.server = grpc.NewServer(
@@ -930,7 +948,46 @@ func (s *P2PSyncer) applyValueLocked(
 		byEndpoint[endpointID] = byReplica
 	}
 	byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
+	s.evictOverLimitLocked(key, byEndpoint)
 	s.refreshAggregateLocked(key, endpointID)
+}
+
+// evictOverLimitLocked drops the endpoints closest to expiry once byEndpoint
+// holds more than maxEntriesPerKey. All values under one key share a TTL, so
+// the endpoint whose newest value arrived first expires first. Each pass also
+// frees 1/16 of the limit, so that values arriving at the limit do not each
+// scan the whole map. recvMu must be held.
+func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[string]map[string]*receivedValue) {
+	if len(byEndpoint) <= s.maxEntriesPerKey {
+		return
+	}
+	type candidate struct {
+		endpointID string
+		receivedAt time.Time
+	}
+	candidates := make([]candidate, 0, len(byEndpoint))
+	for endpointID, byReplica := range byEndpoint {
+		c := candidate{endpointID: endpointID}
+		for _, rv := range byReplica {
+			if rv.receivedAt.After(c.receivedAt) {
+				c.receivedAt = rv.receivedAt
+			}
+		}
+		candidates = append(candidates, c)
+	}
+	// The endpoint ID breaks ties between values from one message.
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		return cmp.Or(a.receivedAt.Compare(b.receivedAt), strings.Compare(a.endpointID, b.endpointID))
+	})
+	evicted := candidates[:len(candidates)-s.maxEntriesPerKey+s.maxEntriesPerKey/16]
+	for _, c := range evicted {
+		delete(byEndpoint, c.endpointID)
+		s.refreshAggregateLocked(key, c.endpointID)
+	}
+	s.entryLimitLog.Do(func() {
+		ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("more than %d endpoints under one state key", s.maxEntriesPerKey),
+			"p2p-syncer: evicted peer values", "key", string(key), "evicted", len(evicted))
+	})
 }
 
 func (s *P2PSyncer) applyDeletesLocked(key fwkdl.StateKey, replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string) {
