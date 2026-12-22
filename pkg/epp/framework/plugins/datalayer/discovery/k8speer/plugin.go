@@ -55,12 +55,8 @@ type params struct {
 }
 
 // peerEvent is one change to the peer set, produced by the Pod extractor and
-// applied to the PeerNotifier by Start, or the initial sync marker.
+// applied to the PeerNotifier by Start.
 type peerEvent struct {
-	// initialSyncDone marks the end of the initial Pod list. The other fields
-	// are unset.
-	initialSyncDone bool
-
 	kind fwkdl.EventType
 	// id identifies the peer to delete. Set for EventDelete.
 	id types.NamespacedName
@@ -80,12 +76,12 @@ type Plugin struct {
 	selfName        string
 	includeNotReady bool
 
-	// events carries peer set changes and the initial sync marker from the
-	// extractor to Start.
+	// events carries peer set changes from the extractor to Start.
 	events chan peerEvent
-	// stopped is closed when Start returns.
-	stopped     chan struct{}
-	stoppedOnce sync.Once
+	// synced is closed once Start has received every event from the initial Pod
+	// list.
+	synced     chan struct{}
+	syncedOnce sync.Once
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -145,7 +141,7 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		selfName:        selfName,
 		includeNotReady: p.IncludeNotReady,
 		events:          make(chan peerEvent),
-		stopped:         make(chan struct{}),
+		synced:          make(chan struct{}),
 		ready:           make(chan struct{}),
 	}, nil
 }
@@ -176,14 +172,15 @@ func (p *Plugin) Ready() <-chan struct{} { return p.ready }
 // Start applies extractor events to notifier until ctx is cancelled. It closes
 // Ready once every peer from the initial Pod list has been applied.
 func (p *Plugin) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
-	defer p.stoppedOnce.Do(func() { close(p.stopped) })
+	synced := p.synced
 	for {
 		select {
+		case <-synced:
+			// events is unbuffered and read only here, so every initial event
+			// has been applied by now.
+			p.readyOnce.Do(func() { close(p.ready) })
+			synced = nil
 		case ev := <-p.events:
-			if ev.initialSyncDone {
-				p.readyOnce.Do(func() { close(p.ready) })
-				continue
-			}
 			if err := apply(notifier, ev); err != nil {
 				return err
 			}

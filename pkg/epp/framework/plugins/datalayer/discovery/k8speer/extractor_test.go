@@ -298,34 +298,40 @@ func TestReadyClosesWhenEmptyInitialSyncPrecedesStart(t *testing.T) {
 	})
 }
 
-// synctest fails the test if the marker sender outlives Start.
-func TestInitialSyncDoneAfterStartReturnsLeaksNoGoroutine(t *testing.T) {
+// synctest fails the test if InitialSyncDone leaves a goroutine behind.
+func TestInitialSyncDoneWithoutStartLeaksNoGoroutine(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+
+	synctest.Test(t, func(t *testing.T) {
+		_, extractor := newSyncTestPlugin(t)
+		initialSyncDone(t, extractor)
+	})
+}
+
+// synctest.Wait returns only if Start blocks instead of spinning on the closed
+// sync channel.
+func TestSecondStartAfterInitialSyncDoesNotPanic(t *testing.T) {
 	t.Setenv("NAMESPACE", "ns")
 	t.Setenv("POD_IP", "10.0.0.1")
 
 	synctest.Test(t, func(t *testing.T) {
 		peerPlugin, extractor := newSyncTestPlugin(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if err := peerPlugin.Start(ctx, nil); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
 		initialSyncDone(t, extractor)
-	})
-}
-
-func TestSecondStartDoesNotPanic(t *testing.T) {
-	t.Setenv("NAMESPACE", "ns")
-	t.Setenv("POD_IP", "10.0.0.1")
-
-	peerPlugin, _ := newSyncTestPlugin(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	for range 2 {
-		if err := peerPlugin.Start(ctx, nil); err != nil {
-			t.Fatalf("Start: %v", err)
+		for range 2 {
+			ctx, cancel := context.WithCancel(t.Context())
+			errCh := make(chan error, 1)
+			go func() { errCh <- peerPlugin.Start(ctx, nil) }()
+			synctest.Wait()
+			if !isReady(peerPlugin) {
+				t.Error("Ready is open while Start runs after the initial sync")
+			}
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Errorf("Start: %v", err)
+			}
 		}
-	}
+	})
 }
 
 func makePod(name, namespace, ip string, labels map[string]string, ready bool) *corev1.Pod {

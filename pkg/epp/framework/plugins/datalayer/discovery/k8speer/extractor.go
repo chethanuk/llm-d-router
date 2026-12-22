@@ -44,17 +44,11 @@ func (e *podExtractor) TypedName() fwkplugin.TypedName {
 
 func (e *podExtractor) GVK() schema.GroupVersionKind { return podGVK }
 
-// InitialSyncDone hands the initial sync marker to Start, which closes Ready.
-// Every initial Pod event has been received by then, so Start handles the marker
-// after applying them. The send runs in its own goroutine because the runtime
-// can call this before Start runs, and it must not block.
+// InitialSyncDone tells Start that it has received every initial Pod event.
+// Start closes Ready after applying them. The runtime can call this before Start
+// runs.
 func (e *podExtractor) InitialSyncDone() {
-	go func() {
-		select {
-		case e.plugin.events <- peerEvent{initialSyncDone: true}:
-		case <-e.plugin.stopped:
-		}
-	}()
+	e.plugin.syncedOnce.Do(func() { close(e.plugin.synced) })
 }
 
 func (e *podExtractor) Extract(ctx context.Context, event fwkdl.NotificationEvent) error {

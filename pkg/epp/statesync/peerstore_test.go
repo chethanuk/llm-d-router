@@ -72,6 +72,18 @@ func TestMemoryPeerStore(t *testing.T) {
 	}
 }
 
+func TestMemoryPeerStoreOrdersByNamespaceThenName(t *testing.T) {
+	s := NewMemoryPeerStore()
+	first, second := peer("b", "10.0.0.1"), peer("a", "10.0.0.2")
+	second.ID.Namespace = "ns-2"
+	s.PeerUpsert(t.Context(), &second)
+	s.PeerUpsert(t.Context(), &first)
+
+	if got, want := s.Peers(), []fwkdl.PeerMetadata{first, second}; !cmp.Equal(got, want) {
+		t.Errorf("Peers() = %v, want %v", got, want)
+	}
+}
+
 func TestMemoryPeerStorePeersDoesNotAllocate(t *testing.T) {
 	s := NewMemoryPeerStore()
 	for _, name := range []string{"b", "a"} {
