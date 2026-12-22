@@ -55,8 +55,12 @@ type params struct {
 }
 
 // peerEvent is one change to the peer set, produced by the Pod extractor and
-// applied to the PeerNotifier by Start.
+// applied to the PeerNotifier by Start, or the initial sync marker.
 type peerEvent struct {
+	// initialSyncDone marks the end of the initial Pod list. The other fields
+	// are unset.
+	initialSyncDone bool
+
 	kind fwkdl.EventType
 	// id identifies the peer to delete. Set for EventDelete.
 	id types.NamespacedName
@@ -76,8 +80,12 @@ type Plugin struct {
 	selfName        string
 	includeNotReady bool
 
-	// events carries peer set changes from the extractor to Start.
+	// events carries peer set changes and the initial sync marker from the
+	// extractor to Start.
 	events chan peerEvent
+	// stopped is closed when Start returns.
+	stopped     chan struct{}
+	stoppedOnce sync.Once
 
 	ready     chan struct{}
 	readyOnce sync.Once
@@ -137,6 +145,7 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		selfName:        selfName,
 		includeNotReady: p.IncludeNotReady,
 		events:          make(chan peerEvent),
+		stopped:         make(chan struct{}),
 		ready:           make(chan struct{}),
 	}, nil
 }
@@ -164,14 +173,17 @@ func (p *Plugin) RegisterDependencies(r fwkdl.Registrar) error {
 
 func (p *Plugin) Ready() <-chan struct{} { return p.ready }
 
-// Start signals readiness, then applies extractor events to notifier until
-// ctx is cancelled. Peers from the initial Pod list may arrive after Ready.
+// Start applies extractor events to notifier until ctx is cancelled. It closes
+// Ready once every peer from the initial Pod list has been applied.
 func (p *Plugin) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
-	p.readyOnce.Do(func() { close(p.ready) })
-
+	defer p.stoppedOnce.Do(func() { close(p.stopped) })
 	for {
 		select {
 		case ev := <-p.events:
+			if ev.initialSyncDone {
+				p.readyOnce.Do(func() { close(p.ready) })
+				continue
+			}
 			if err := apply(notifier, ev); err != nil {
 				return err
 			}

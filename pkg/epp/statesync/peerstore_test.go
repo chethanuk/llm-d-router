@@ -30,8 +30,8 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-func peer(ns, name, addr string) fwkdl.PeerMetadata {
-	return fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: ns, Name: name}, Address: addr, Port: "9010"}
+func peer(name, addr string) fwkdl.PeerMetadata {
+	return fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: "ns", Name: name}, Address: addr, Port: "9010"}
 }
 
 func TestMemoryPeerStore(t *testing.T) {
@@ -42,8 +42,8 @@ func TestMemoryPeerStore(t *testing.T) {
 		t.Fatalf("empty store Peers() = %v, want empty", got)
 	}
 
-	b := peer("ns", "b", "10.0.0.2")
-	a := peer("ns", "a", "10.0.0.1")
+	b := peer("b", "10.0.0.2")
+	a := peer("a", "10.0.0.1")
 	s.PeerUpsert(ctx, &b)
 	s.PeerUpsert(ctx, &a)
 
@@ -54,7 +54,7 @@ func TestMemoryPeerStore(t *testing.T) {
 	}
 
 	// Upsert replaces by ID.
-	aUpdated := peer("ns", "a", "10.0.0.9")
+	aUpdated := peer("a", "10.0.0.9")
 	s.PeerUpsert(ctx, &aUpdated)
 	if got := s.Peers(); !cmp.Equal(got, []fwkdl.PeerMetadata{aUpdated, b}) {
 		t.Errorf("after update Peers() = %v, want a replaced", got)
@@ -69,6 +69,65 @@ func TestMemoryPeerStore(t *testing.T) {
 	s.PeerDelete(types.NamespacedName{Namespace: "ns", Name: "missing"})
 	if got := s.Peers(); len(got) != 1 {
 		t.Errorf("after no-op delete Peers() = %v, want 1", got)
+	}
+}
+
+func TestMemoryPeerStorePeersDoesNotAllocate(t *testing.T) {
+	s := NewMemoryPeerStore()
+	for _, name := range []string{"b", "a"} {
+		p := peer(name, "10.0.0.1")
+		s.PeerUpsert(t.Context(), &p)
+	}
+
+	if got := testing.AllocsPerRun(100, func() { s.Peers() }); got != 0 {
+		t.Errorf("Peers() allocations per call = %v, want 0", got)
+	}
+}
+
+func TestMemoryPeerStoreNoOpWritesDoNotAllocate(t *testing.T) {
+	s := NewMemoryPeerStore()
+	a := peer("a", "10.0.0.1")
+	s.PeerUpsert(t.Context(), &a)
+
+	absent := types.NamespacedName{Namespace: "ns", Name: "absent"}
+	if got := testing.AllocsPerRun(100, func() {
+		s.PeerUpsert(t.Context(), &a)
+		s.PeerDelete(absent)
+	}); got != 0 {
+		t.Errorf("no-op write allocations = %v, want 0", got)
+	}
+}
+
+func TestMemoryPeerStoreWritesKeepReturnedSnapshot(t *testing.T) {
+	a := peer("a", "10.0.0.1")
+	b := peer("b", "10.0.0.2")
+
+	tests := []struct {
+		name  string
+		write func(s *MemoryPeerStore)
+	}{
+		{name: "insert", write: func(s *MemoryPeerStore) {
+			c := peer("c", "10.0.0.3")
+			s.PeerUpsert(t.Context(), &c)
+		}},
+		{name: "replace", write: func(s *MemoryPeerStore) {
+			aUpdated := peer("a", "10.0.0.9")
+			s.PeerUpsert(t.Context(), &aUpdated)
+		}},
+		{name: "delete", write: func(s *MemoryPeerStore) { s.PeerDelete(a.ID) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewMemoryPeerStore()
+			s.PeerUpsert(t.Context(), &a)
+			s.PeerUpsert(t.Context(), &b)
+
+			snapshot := s.Peers()
+			tc.write(s)
+			if want := []fwkdl.PeerMetadata{a, b}; !cmp.Equal(snapshot, want) {
+				t.Errorf("snapshot after write = %v, want %v", snapshot, want)
+			}
+		})
 	}
 }
 

@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -176,28 +178,153 @@ func TestApplyPeerEvent(t *testing.T) {
 	}
 }
 
-func TestStartSignalsReadyWithoutPeers(t *testing.T) {
-	t.Setenv("NAMESPACE", "ns")
-	t.Setenv("POD_IP", "10.0.0.1")
+// blockingPeerStore holds PeerUpsert of the named peer until release is closed.
+type blockingPeerStore struct {
+	*statesync.MemoryPeerStore
+	name    string
+	release chan struct{}
+}
+
+func (s *blockingPeerStore) PeerUpsert(ctx context.Context, meta *fwkdl.PeerMetadata) {
+	if meta.ID.Name == s.name {
+		<-s.release
+	}
+	s.MemoryPeerStore.PeerUpsert(ctx, meta)
+}
+
+func newSyncTestPlugin(t *testing.T) (*Plugin, fwkdl.NotificationExtractor) {
+	t.Helper()
 	plugin, err := Factory("peer-disc", fwkplugin.StrictDecoder(
 		json.RawMessage(`{"selector":"app=epp","port":"9002","namespace":"ns"}`)), nil)
 	if err != nil {
 		t.Fatalf("Factory: %v", err)
 	}
 	peerPlugin := plugin.(*Plugin)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- peerPlugin.Start(ctx, nil) }()
-
-	select {
-	case <-peerPlugin.Ready():
-	case <-ctx.Done():
-		t.Fatal("plugin did not become ready")
+	var registrar testRegistrar
+	if err := peerPlugin.RegisterDependencies(&registrar); err != nil {
+		t.Fatalf("RegisterDependencies: %v", err)
 	}
+	return peerPlugin, registrar.registration.Extractor.(fwkdl.NotificationExtractor)
+}
+
+func isReady(p *Plugin) bool {
+	select {
+	case <-p.Ready():
+		return true
+	default:
+		return false
+	}
+}
+
+func initialSyncDone(t *testing.T, extractor fwkdl.NotificationExtractor) {
+	t.Helper()
+	observer, ok := extractor.(fwkdl.InitialSyncNotificationExtractor)
+	if !ok {
+		t.Fatal("extractor does not implement InitialSyncNotificationExtractor")
+	}
+	observer.InitialSyncDone()
+}
+
+func TestReadyClosesAfterInitialPeersAreStored(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+
+	synctest.Test(t, func(t *testing.T) {
+		peerPlugin, extractor := newSyncTestPlugin(t)
+		store := &blockingPeerStore{
+			MemoryPeerStore: statesync.NewMemoryPeerStore(),
+			name:            "peer-b",
+			release:         make(chan struct{}),
+		}
+		go func() { _ = peerPlugin.Start(t.Context(), fwkdl.NewPeerNotifier(store)) }()
+
+		synctest.Wait()
+		if isReady(peerPlugin) {
+			t.Fatal("Ready closed after Start, before the initial sync")
+		}
+
+		extract := func(name, ip string) {
+			pod := makePod(name, "ns", ip, map[string]string{"app": "epp"}, true)
+			event := fwkdl.NotificationEvent{Type: fwkdl.EventAddOrUpdate, Object: toUnstructured(t, pod)}
+			if err := extractor.Extract(t.Context(), event); err != nil {
+				t.Fatalf("Extract %s: %v", name, err)
+			}
+		}
+		extract("peer-a", "10.0.0.2")
+		// Extract returns while the store is still blocked on peer-b.
+		extract("peer-b", "10.0.0.3")
+		initialSyncDone(t, extractor)
+
+		synctest.Wait()
+		if isReady(peerPlugin) {
+			t.Error("Ready closed before the last initial peer was stored")
+		}
+
+		close(store.release)
+		<-peerPlugin.Ready()
+		want := []fwkdl.PeerMetadata{
+			{ID: types.NamespacedName{Namespace: "ns", Name: "peer-a"}, Address: "10.0.0.2", Port: "9002"},
+			{ID: types.NamespacedName{Namespace: "ns", Name: "peer-b"}, Address: "10.0.0.3", Port: "9002"},
+		}
+		if diff := cmp.Diff(want, store.Peers()); diff != "" {
+			t.Errorf("peers when Ready closes (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// The runtime reports an empty initial list during controller start-up, which
+// can run before Start.
+func TestReadyClosesWhenEmptyInitialSyncPrecedesStart(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+
+	synctest.Test(t, func(t *testing.T) {
+		peerPlugin, extractor := newSyncTestPlugin(t)
+		initialSyncDone(t, extractor)
+		synctest.Wait()
+		if isReady(peerPlugin) {
+			t.Error("Ready closed before Start")
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() { errCh <- peerPlugin.Start(ctx, nil) }()
+		<-peerPlugin.Ready()
+
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("Start: %v", err)
+		}
+	})
+}
+
+// synctest fails the test if the marker sender outlives Start.
+func TestInitialSyncDoneAfterStartReturnsLeaksNoGoroutine(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+
+	synctest.Test(t, func(t *testing.T) {
+		peerPlugin, extractor := newSyncTestPlugin(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := peerPlugin.Start(ctx, nil); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		initialSyncDone(t, extractor)
+	})
+}
+
+func TestSecondStartDoesNotPanic(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+
+	peerPlugin, _ := newSyncTestPlugin(t)
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := <-errCh; err != nil {
-		t.Fatalf("Start: %v", err)
+	for range 2 {
+		if err := peerPlugin.Start(ctx, nil); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
 	}
 }
 

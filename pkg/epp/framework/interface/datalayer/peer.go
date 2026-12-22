@@ -53,10 +53,9 @@ type PeerStore interface {
 // discovery writes through PeerUpsert and PeerDelete, a consumer reads through
 // Peers. MemoryPeerStore implements both.
 type PeerSource interface {
-	// Peers returns a snapshot of the current peer set, ordered by ID. Each
-	// call allocates and sorts a fresh snapshot, so a consumer should read it
-	// once per sync cycle, not on every Get. See PeerDiscovery.Ready for how
-	// complete the set is.
+	// Peers returns a snapshot of the current peer set, ordered by ID. The
+	// snapshot may be shared between callers, so callers must not modify it.
+	// See PeerDiscovery.Ready for how complete the set is.
 	Peers() []PeerMetadata
 }
 

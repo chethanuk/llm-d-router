@@ -32,6 +32,9 @@ import (
 type MemoryPeerStore struct {
 	mu    sync.RWMutex
 	peers map[types.NamespacedName]fwkdl.PeerMetadata
+	// sorted holds peers ordered by ID. Writes replace it and never modify it,
+	// because Peers returns it without copying.
+	sorted []fwkdl.PeerMetadata
 }
 
 var (
@@ -48,7 +51,11 @@ func NewMemoryPeerStore() *MemoryPeerStore {
 func (s *MemoryPeerStore) PeerUpsert(_ context.Context, meta *fwkdl.PeerMetadata) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur, ok := s.peers[meta.ID]; ok && cur == *meta {
+		return
+	}
 	s.peers[meta.ID] = *meta
+	s.rebuildSorted()
 }
 
 // PeerDelete removes the peer with the given ID. Deleting an absent peer is a
@@ -56,14 +63,23 @@ func (s *MemoryPeerStore) PeerUpsert(_ context.Context, meta *fwkdl.PeerMetadata
 func (s *MemoryPeerStore) PeerDelete(id types.NamespacedName) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.peers[id]; !ok {
+		return
+	}
 	delete(s.peers, id)
+	s.rebuildSorted()
 }
 
 // Peers returns a snapshot of the current peer set, ordered by ID for
-// deterministic consumption.
+// deterministic consumption. Callers share the snapshot and must not modify it.
 func (s *MemoryPeerStore) Peers() []fwkdl.PeerMetadata {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.sorted
+}
+
+// rebuildSorted replaces the snapshot returned by Peers. The caller holds mu.
+func (s *MemoryPeerStore) rebuildSorted() {
 	out := make([]fwkdl.PeerMetadata, 0, len(s.peers))
 	for _, p := range s.peers {
 		out = append(out, p)
@@ -74,5 +90,5 @@ func (s *MemoryPeerStore) Peers() []fwkdl.PeerMetadata {
 		}
 		return out[i].ID.Name < out[j].ID.Name
 	})
-	return out
+	s.sorted = out
 }
