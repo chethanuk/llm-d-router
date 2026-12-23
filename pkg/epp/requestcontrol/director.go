@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,8 +128,14 @@ type responseBodyWork struct {
 }
 
 type scopedResponseStreamingPlugin struct {
+	name            fwkplugin.TypedName
 	request         *fwksched.InferenceRequest
 	latencyObserver prometheus.Observer
+	// panicked is set after the plugin's first recovered panic for this
+	// request, so a plugin that panics on every chunk logs once, not per chunk.
+	// The async queue goroutine writes it and the final chunk reads it only
+	// after closeAndWait, so the two never overlap.
+	panicked bool
 }
 
 // responseBodyQueue is a per-request async queue for processing response body plugin calls.
@@ -1926,6 +1933,7 @@ func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *f
 		name := plugin.TypedName()
 		scopedReq, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseStreamingExtensionPoint, plugin, request)
 		scoped[i] = scopedResponseStreamingPlugin{
+			name:            name,
 			request:         scopedReq,
 			latencyObserver: metrics.PluginProcessingLatencyObserver(fwkrh.ResponseStreamingExtensionPoint, name.Type, name.Name),
 		}
@@ -1940,23 +1948,39 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedRe
 	traceEnabled := loggerTrace.Enabled()
 	if !response.EndOfStream {
 		for _, i := range d.requestControlPlugins.perChunkResponseStreamingIdx {
-			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], scoped[i], response, targetEndpoint)
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], &scoped[i], response, targetEndpoint)
 		}
 		return
 	}
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, scoped[i], response, targetEndpoint)
+		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, &scoped[i], response, targetEndpoint)
 	}
 }
 
 func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.Logger, traceEnabled bool,
-	plugin fwkrh.ResponseBodyProcessor, scoped scopedResponseStreamingPlugin,
+	plugin fwkrh.ResponseBodyProcessor, scoped *scopedResponseStreamingPlugin,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
-	var name fwkplugin.TypedName
+	name := scoped.name
 	if traceEnabled {
-		name = plugin.TypedName()
 		loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
 	}
+	// An unrecovered panic here would end the process and every in-flight
+	// stream with it. A plugin that panics while holding its own lock still
+	// blocks its later calls; recovery cannot release it.
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		if r == http.ErrAbortHandler {
+			panic(r)
+		}
+		if !scoped.panicked {
+			scoped.panicked = true
+			log.FromContext(ctx).Error(fmt.Errorf("%v", r), "ResponseStreaming plugin panicked",
+				"plugin", name, "stack", string(debug.Stack()))
+		}
+	}()
 	before := time.Now()
 	plugin.ResponseBody(ctx, scoped.request, response, targetEndpoint)
 	scoped.latencyObserver.Observe(time.Since(before).Seconds())
