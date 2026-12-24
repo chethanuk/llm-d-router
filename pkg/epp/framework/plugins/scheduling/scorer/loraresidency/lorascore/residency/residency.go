@@ -151,7 +151,7 @@ func (p *Pod) Finished(adapter string, t time.Time, started bool) {
 // residency, since a queued adapter need not be loaded; it only keeps adapters
 // already estimated on GPU from being chosen as victims.
 func (p *Pod) ObserveActive(adapters []string) {
-	p.active = make(map[string]bool, len(adapters))
+	clear(p.active)
 	for _, a := range adapters {
 		p.active[a] = true
 	}
