@@ -1338,6 +1338,7 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.frontend.engine` | `vllm` (requires `config.pipeline.worker_protocol: grpc`) or `sglang` (requires `http`, the default, and `config.pipeline.kv_connector: kv-sglang`). | `vllm` |
 | `router.coordinator.frontend.port` / `callbackPort` | Ports on `127.0.0.1` of the frontend and of the coordinator's generation callback. They must differ from each other and from `router.coordinator.port` and `metricsPort`. Set the same ports in `frontend.args`. | `8000` / `8001` |
 | `router.coordinator.frontend.startupProbe`, `livenessProbe` | Probes of the frontend, rendered verbatim. The kubelet cannot reach `127.0.0.1` in the pod with a network probe. The coordinator starts only after `startupProbe` passes. | `{}` |
+| `router.coordinator.frontend.resources` | Frontend container resource requests and limits. Your values merge with the default requests. With only limits set, the requests stay at the defaults, not at the limits. When a limit is below a default request, set that request too. Set `null` to remove the defaults, which needs Helm 3.17.1 or later. | `requests.cpu: "4"`, `requests.memory: 8Gi` |
 | `router.coordinator.frontend.*` | Image and container settings of the frontend. `image.registry`, `repository` and `tag` (or `digest`) are required. | see `values.yaml` |
 
 ##### Roles and the EPP config
