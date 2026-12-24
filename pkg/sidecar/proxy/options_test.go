@@ -932,7 +932,7 @@ func TestValidateDataParallelPortRange(t *testing.T) {
 		dataParallelSize int
 		wantErr          bool
 	}{
-		{"derived ports valid", "65534", "65534", 2, false},
+		{"derived ports valid", "65534", "65532", 2, false},
 		{"derived sidecar port too high", "65535", "8000", 2, true},
 		{"derived vLLM port too high", "8000", "65535", 2, true},
 	}
@@ -954,18 +954,26 @@ func TestValidateDataParallelPortRange(t *testing.T) {
 
 func TestValidatePorts(t *testing.T) {
 	tests := []struct {
-		name            string
-		port            string
-		modelServerPort string
-		wantErr         string
+		name             string
+		port             string
+		modelServerPort  string
+		dataParallelSize int
+		wantErr          string
 	}{
-		{"valid ports", "8000", "8001", ""},
-		{"invalid port format", "abc", "8001", `--port must be a valid integer, got "abc"`},
-		{"invalid model server port format", "8000", "xyz", `--model-server-port must be a valid integer, got "xyz"`},
-		{"port too low", "0", "8001", "--port start port 0 is out of valid range [1, 65535]"},
-		{"port too high", "65536", "8001", "--port start port 65536 is out of valid range [1, 65535]"},
-		{"model server port too low", "8000", "0", "--model-server-port start port 0 is out of valid range [1, 65535]"},
-		{"model server port too high", "8000", "65536", "--model-server-port start port 65536 is out of valid range [1, 65535]"},
+		{"valid ports", "8000", "8001", 1, ""},
+		{"invalid port format", "abc", "8001", 1, `--port must be a valid integer, got "abc"`},
+		{"invalid model server port format", "8000", "xyz", 1, `--model-server-port must be a valid integer, got "xyz"`},
+		{"port too low", "0", "8001", 1, "--port start port 0 is out of valid range [1, 65535]"},
+		{"port too high", "65536", "8001", 1, "--port start port 65536 is out of valid range [1, 65535]"},
+		{"model server port too low", "8000", "0", 1, "--model-server-port start port 0 is out of valid range [1, 65535]"},
+		{"model server port too high", "8000", "65536", 1, "--model-server-port start port 65536 is out of valid range [1, 65535]"},
+		{"one_rank_equal_ports", "8000", "8000", 1, ""},
+		{"two_ranks_equal_ports", "8000", "8000", 2, `--port range [8000, 8001] overlaps --model-server-port range [8000, 8001] with --data-parallel-size 2`},
+		{"two_ranks_model_server_range_starts_inside_port_range", "8000", "8001", 2, `--port range [8000, 8001] overlaps --model-server-port range [8001, 8002] with --data-parallel-size 2`},
+		{"two_ranks_port_range_starts_inside_model_server_range", "8001", "8000", 2, `--port range [8001, 8002] overlaps --model-server-port range [8000, 8001] with --data-parallel-size 2`},
+		{"two_ranks_adjacent_model_server_range_above", "8000", "8002", 2, ""},
+		{"two_ranks_adjacent_model_server_range_below", "8002", "8000", 2, ""},
+		{"two_ranks_overlap_ending_at_max_port", "65534", "65533", 2, `--port range [65534, 65535] overlaps --model-server-port range [65533, 65534] with --data-parallel-size 2`},
 	}
 
 	for _, tt := range tests {
@@ -973,6 +981,7 @@ func TestValidatePorts(t *testing.T) {
 			opts := NewOptions()
 			opts.Port = tt.port
 			opts.modelServerPort = tt.modelServerPort
+			opts.DataParallelSize = tt.dataParallelSize
 			_ = opts.Complete()
 			err := opts.Validate()
 			if tt.wantErr == "" {
