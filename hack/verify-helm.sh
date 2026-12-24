@@ -845,6 +845,20 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   echo "Test case ${key} passed validation."
 done
 
+echo "Verifying EPP Deployment annotations..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  output=$("${HELM}" template release-name "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.replicas=2 \
+    --set-string 'router.epp.deploymentAnnotations.example\.com/enabled=true') || exit 1
+  if ! "${YQ}" -e 'select(.kind == "Deployment" and .metadata.name == "release-name-epp") |
+    (.metadata.annotations["example.com/enabled"] == "true") and
+    ((.metadata.annotations["example.com/enabled"] | tag) == "!!str") and
+    (.spec.template.metadata.annotations | has("example.com/enabled") | not)' <<<"${output}" >/dev/null; then
+    echo "${chart}: expected the configured annotation on the EPP Deployment metadata"
+    exit 1
+  fi
+done
+
 echo "Verifying PodDisruptionBudget validations..."
 verify_pdb_validation_failure() {
   local description="$1"

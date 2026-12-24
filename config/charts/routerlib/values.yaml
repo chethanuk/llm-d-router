@@ -227,6 +227,9 @@ epp:
   # llm-d-router-standalone: <release>-epp (llm-d-router-gateway: <release>-epp in the gateway chart).
   topologySpreadConstraints: []
   priorityClassName: ""
+  # Annotations added to the EPP Deployment metadata. Values must be strings.
+  deploymentAnnotations: {}
+
   # Extra labels added to the EPP pod template. Chart-owned label keys are rejected.
   podLabels: {}
 

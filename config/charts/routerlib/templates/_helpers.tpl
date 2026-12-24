@@ -1017,6 +1017,12 @@ Deprecation validations
 {{- end }}
 {{- end -}}
 
+{{- define "llm-d-epp.deploymentAnnotations" -}}
+{{- with .Values.router.epp.deploymentAnnotations -}}
+{{- toYaml . -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Annotations for the EPP pod template.
 
