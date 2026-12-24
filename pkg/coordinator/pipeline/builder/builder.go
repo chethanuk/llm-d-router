@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -169,6 +170,9 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 		pipelineSteps = append(pipelineSteps, step)
 	}
+	if err := validateHandoffs(pipelineSteps, cfg.Pipeline.WorkerProtocol); err != nil {
+		return nil, err
+	}
 	if loopback {
 		if !SupportsSGLangHTTPGenerate(pipelineSteps, cfg.Pipeline.WorkerProtocol) {
 			return nil, fmt.Errorf("server.loopback requires a single %q step immediately followed by a single terminal %q step", steps.PrefillStepName, steps.DecodeStepName)
@@ -190,6 +194,61 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	}
 	p.SetMaxStepReruns(cfg.Pipeline.MaxStepReruns)
 	return p, nil
+}
+
+// validateHandoffs rejects a pipeline in which a step drops the transfer params
+// an earlier step stored for it. It takes built steps, whose connector names
+// are resolved.
+func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) error {
+	encodeEC, prefillKV := "", ""
+	for _, step := range pipelineSteps {
+		switch s := step.(type) {
+		case *steps.EncodeStep:
+			encodeEC = s.ECConnectorName()
+		case *steps.PrefillStep:
+			if dropsEC(encodeEC, s.ECConnectorName()) {
+				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
+			}
+			prefillKV = s.KVConnectorName()
+		case *steps.DecodeStep:
+			// Decode reads ec_transfer_params only when no prefill step ran.
+			if prefillKV == "" && dropsEC(encodeEC, s.ECConnectorName()) {
+				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
+			}
+			if dropsKV(prefillKV, s.KVConnectorName(), workerProtocol) {
+				return handoffError(steps.ParamKVConnector, steps.PrefillStepName, prefillKV, s.Name(), s.KVConnectorName())
+			}
+		}
+	}
+	return nil
+}
+
+// dropsKV reports whether a decode connector drops what the prefill connector
+// stored. kv-shared-storage stores nothing, and kv-sglang forwards the response
+// params kv-nixl stores. With the http worker protocol, a kv-sglang prefill loads
+// with other decode connectors because that pairing selects passthrough for
+// native /generate. Other request types still lose the bootstrap params.
+func dropsKV(prefill, decode, workerProtocol string) bool {
+	switch prefill {
+	case kv.NIXL:
+		return decode != kv.NIXL && decode != kv.SGLang
+	case kv.Offloading:
+		return decode != kv.Offloading
+	case kv.SGLang:
+		return workerProtocol == config.WorkerProtocolGRPC && decode != kv.SGLang
+	}
+	return false
+}
+
+// dropsEC reports whether a consumer drops the encode connector's descriptors.
+// Only ec-nixl produces any.
+func dropsEC(encode, consumer string) bool {
+	return encode == ec.NIXL && consumer != ec.NIXL
+}
+
+func handoffError(param, from, fromConnector, to, toConnector string) error {
+	return fmt.Errorf("the %q step with %s=%s cannot use the transfer params of the %q step with %s=%s",
+		to, param, toConnector, from, param, fromConnector)
 }
 
 type kvConnectorNamer interface {

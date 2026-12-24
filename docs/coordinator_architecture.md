@@ -1160,7 +1160,10 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
 single step may override the default in its own `params` (`kv_connector:` /
-`ec_connector:`), which is rarely needed.
+`ec_connector:`), which is rarely needed. Startup fails when an override
+makes a step drop the `kv-nixl`, `kv-offloading` or `ec-nixl` transfer params of an
+earlier step, for example `kv-nixl` on prefill with `kv-shared-storage` on decode.
+With `worker_protocol: grpc`, a `kv-sglang` prefill also requires `kv-sglang` on decode.
 
 ### Should the coordinator use the tokens-in format?
 

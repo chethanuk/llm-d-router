@@ -642,7 +642,8 @@ pipeline:
         # worker_format: passthrough
 
         # ec_connector overrides pipeline.ec_connector for this step only.
-        # Rarely needed.
+        # Rarely needed. With ec-nixl here, prefill (decode, if there is no
+        # prefill) must also use ec-nixl.
         # ec_connector: ec-nixl
 
     # -------------------------------------------------------------------
