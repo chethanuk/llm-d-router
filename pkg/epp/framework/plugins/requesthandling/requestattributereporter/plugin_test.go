@@ -19,6 +19,7 @@ package requestattributereporter
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -213,6 +214,21 @@ func TestFactoryWithoutParameters(t *testing.T) {
 }
 
 func TestValueReporting(t *testing.T) {
+	const ratio = "usage.completion_tokens / usage.prompt_tokens"
+	valueConfig := func(expression string) Config {
+		return Config{Attributes: []Attribute{{Key: AttributeKey{Name: "value"}, Expression: expression}}}
+	}
+	reported := func(value float64) *structpb.Struct {
+		return &structpb.Struct{Fields: map[string]*structpb.Value{
+			defaultNamespace: structpb.NewStructValue(&structpb.Struct{Fields: map[string]*structpb.Value{
+				"value": structpb.NewNumberValue(value),
+			}}),
+		}}
+	}
+	usage := func(prompt, completion int) *fwkrh.Response {
+		return &fwkrh.Response{Usage: fwkrequest.Usage{PromptTokens: prompt, CompletionTokens: completion}}
+	}
+
 	tests := []struct {
 		name       string
 		config     Config
@@ -437,6 +453,23 @@ func TestValueReporting(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:       "nan_keeps_existing_metadata",
+			config:     valueConfig(ratio),
+			response:   &fwkrh.Response{DynamicMetadata: reported(7)},
+			wantResult: reported(7),
+		},
+		{name: "positive_infinity", config: valueConfig(ratio), response: usage(0, 5)},
+		{name: "negative_infinity", config: valueConfig("-" + ratio), response: usage(0, 5)},
+		{name: "double_two_to_the_63", config: valueConfig("9223372036854775808.0"), response: usage(0, 0)},
+		{name: "double_below_min_int64", config: valueConfig("-9223372036854777856.0"), response: usage(0, 0)},
+		{name: "largest_double_below_two_to_the_63", config: valueConfig("9223372036854774784.0"), response: usage(0, 0), wantResult: reported(9223372036854774784)},
+		{name: "double_min_int64", config: valueConfig("-9223372036854775808.0"), response: usage(0, 0), wantResult: reported(math.MinInt64)},
+		{name: "integer_max_int64", config: valueConfig("9223372036854775807"), response: usage(0, 0)},
+		{name: "positive_integer", config: valueConfig("42"), response: usage(0, 0), wantResult: reported(42)},
+		{name: "negative_integer", config: valueConfig("-42"), response: usage(0, 0), wantResult: reported(-42)},
+		{name: "fraction_is_truncated", config: valueConfig(ratio), response: usage(4, 11), wantResult: reported(2)},
+		{name: "negative_fraction_is_truncated", config: valueConfig("-" + ratio), response: usage(4, 11), wantResult: reported(-2)},
 	}
 
 	for _, tt := range tests {

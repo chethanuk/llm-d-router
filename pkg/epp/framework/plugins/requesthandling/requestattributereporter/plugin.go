@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/google/cel-go/cel"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -244,6 +245,12 @@ func (p *Plugin) calculateValue(ctx context.Context, celData any) (int64, error)
 			return 0, err
 		}
 		doubleVal = float64(int64Val)
+	}
+	// MaxInt64 has no exact float64, so the upper bound is 2^63, exclusive.
+	if math.IsNaN(doubleVal) || doubleVal < math.MinInt64 || doubleVal >= 1<<63 {
+		// Not an error: a ratio is NaN on every chunk until the stream reports usage.
+		log.FromContext(ctx).V(logutil.DEBUG).Info("Expression result does not fit in an int64, skipping", "expression", p.config.Attributes[0].Expression, "result", doubleVal)
+		return 0, errors.New("expression result does not fit in an int64")
 	}
 	return int64(doubleVal), nil
 }
