@@ -407,6 +407,10 @@ func buildSchedulerConfig(
 				if pluginRef.Weight != nil {
 					weight = *pluginRef.Weight
 				}
+				if weight < 0 {
+					return nil, fmt.Errorf("schedulingProfiles[%s]: scorer '%s' weight must be >= 0, got %v",
+						cfgProfile.Name, pluginRef.PluginRef, weight)
+				}
 				plugin = scheduling.NewWeightedScorer(scorer, weight)
 			}
 
