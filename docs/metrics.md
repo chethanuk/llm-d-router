@@ -82,8 +82,9 @@ This registry is separate from the router pod's EPP registry and contains the
 [MoRI-IO DNS re-resolution](#mori-io-dns-re-resolution) metrics.
 
 The endpoint is disabled by default. Pass `--metrics-port` (e.g. `--metrics-port=9090`) to the
-sidecar to enable it; `0` (the default) disables it. The `MORIIO_METRICS_ADDR` env var
-(e.g. `:9090`) is a backward-compatible fallback, consulted only when `--metrics-port` is unset.
+sidecar to enable it. The `MORIIO_METRICS_ADDR` env var (e.g. `:9090`) is a backward-compatible
+fallback, consulted only when `--metrics-port` is unset. `--metrics-port=0` or a negative value
+disables the endpoint even when the env var is set.
 
 The endpoint serves plain HTTP by default. Pass `--metrics-cert-dir` with a directory containing
 `tls.crt` and `tls.key` to serve it over TLS instead. Missing or invalid files stop the sidecar; the
