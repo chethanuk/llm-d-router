@@ -562,6 +562,8 @@ Keepalive detects a dead peer on a connection waiting for the response. `TCP_USE
 
 `TCP_USER_TIMEOUT` also closes a connection whose peer advertises a zero receive window for longer than the timeout. Envoy closes the connection when the coordinator stops reading a request body for 30s, and the coordinator's own timeout closes it when Envoy stops reading a streamed response for 30s because the client reads slowly. The coordinator value is fixed at 30s; the Envoy value is the one to raise for clients that upload request bodies slowly.
 
+On Linux the P/D sidecar sets the same fixed 30s `TCP_USER_TIMEOUT` on the connections it uses to proxy requests to remote prefill and encoder pods. It also closes a connection when a pod's zero receive window blocks pending request data for 30s. It does not set the timeout on its connection to the local decoder.
+
 These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response; requests to it wait for the route timeout. The coordinator clusters in `test/e2e/artifacts/environments/dev/coordinator-e2e-infra/` use the same settings.
 
 ### Horizontal Pod Autoscaling (HPA)
