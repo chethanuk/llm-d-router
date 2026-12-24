@@ -127,6 +127,28 @@ training Deployment in service mode.
 {{- end }}
 
 {{/*
+Prediction server probe. Takes a dict with "probe" (the values) and "port".
+Each server is checked over HTTP on its own port, so the host, the port and
+other handlers in the values are ignored. A string, such as one from
+--set-string, is read as YAML, so "8", "08" and "8.0" are numbers and "" is
+null. int64 would turn "08" into 0. A string that is not valid YAML stays as it
+is.
+*/}}
+{{- define "llm-d-router.latencyPredictor.predictionProbe" -}}
+{{- $probe := dict "httpGet" (merge (dict "port" .port) (omit .probe.httpGet "host")) }}
+{{- range $field, $value := omit .probe "httpGet" "exec" "grpc" "tcpSocket" }}
+{{- if kindIs "string" $value }}
+{{- $parsed := fromYaml (printf "v: %s" $value) }}
+{{- if hasKey $parsed "v" }}
+{{- $value = $parsed.v }}
+{{- end }}
+{{- end }}
+{{- $_ := set $probe $field $value }}
+{{- end }}
+{{- toYaml $probe }}
+{{- end }}
+
+{{/*
 Prediction server container. Takes a dict with "root" (the chart context) and
 "index" (0-based ordinal that selects the listen port and the storage volume).
 */}}
@@ -155,18 +177,9 @@ Prediction server container. Takes a dict with "root" (the chart context) and
   - containerPort: {{ $port }}
     name: predict-port-{{ $ordinal }}
   livenessProbe:
-    httpGet:
-      path: {{ $ps.livenessProbe.httpGet.path }}
-      port: {{ $port }}
-    initialDelaySeconds: {{ $ps.livenessProbe.initialDelaySeconds }}
-    periodSeconds: {{ $ps.livenessProbe.periodSeconds }}
+    {{- include "llm-d-router.latencyPredictor.predictionProbe" (dict "probe" $ps.livenessProbe "port" $port) | nindent 4 }}
   readinessProbe:
-    httpGet:
-      path: {{ $ps.readinessProbe.httpGet.path }}
-      port: {{ $port }}
-    initialDelaySeconds: {{ $ps.readinessProbe.initialDelaySeconds }}
-    periodSeconds: {{ $ps.readinessProbe.periodSeconds }}
-    failureThreshold: {{ $ps.readinessProbe.failureThreshold }}
+    {{- include "llm-d-router.latencyPredictor.predictionProbe" (dict "probe" $ps.readinessProbe "port" $port) | nindent 4 }}
   resources:
     {{- toYaml $ps.resources | nindent 4 }}
   envFrom:
