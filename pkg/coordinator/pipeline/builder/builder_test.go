@@ -31,6 +31,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -605,6 +606,81 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 				t.Errorf("bootstrap_port = %v, want it absent", got)
 			case tt.wantPort != 0 && got != float64(tt.wantPort):
 				t.Errorf("bootstrap_port = %v, want %d", got, tt.wantPort)
+			}
+		})
+	}
+}
+
+func TestBuildChecksConnectorHandoffs(t *testing.T) {
+	const enc, pre, dec = steps.EncodeStepName, steps.PrefillStepName, steps.DecodeStepName
+	step := func(stepType, param, value string) config.StepConfig {
+		return config.StepConfig{Type: stepType, Params: map[string]any{param: value}}
+	}
+	kvs := func(stepType, name string) config.StepConfig { return step(stepType, steps.ParamKVConnector, name) }
+	ecs := func(stepType, name string) config.StepConfig { return step(stepType, steps.ParamECConnector, name) }
+	pipe := func(kvName, ecName string, s ...config.StepConfig) config.PipelineConfig {
+		return config.PipelineConfig{KVConnector: kvName, ECConnector: ecName, Steps: s}
+	}
+	grpc := func(p config.PipelineConfig) config.PipelineConfig {
+		p.WorkerProtocol = config.WorkerProtocolGRPC
+		return p
+	}
+	kvErr := func(from, to string) []string {
+		return []string{`"prefill"`, `"decode"`, "kv_connector=" + from, "kv_connector=" + to}
+	}
+	ecErr := func(consumer string) []string {
+		return []string{`"encode"`, `"` + consumer + `"`, "ec_connector=" + ec.NIXL, "ec_connector=" + ec.SharedStorage}
+	}
+	encode, prefill, decode := config.StepConfig{Type: enc}, config.StepConfig{Type: pre}, config.StepConfig{Type: dec}
+
+	tests := []struct {
+		name     string
+		pipeline config.PipelineConfig
+		wantErr  []string // empty: Build must succeed
+	}{
+		{name: "kv_decode_override_differs_from_pipeline", pipeline: pipe(kv.NIXL, "", prefill, kvs(dec, kv.SharedStorage)), wantErr: kvErr(kv.NIXL, kv.SharedStorage)},
+		{name: "kv_prefill_override_with_default_decode", pipeline: pipe("", "", kvs(pre, kv.NIXL), decode), wantErr: kvErr(kv.NIXL, kv.SharedStorage)},
+		{name: "kv_empty_decode_override_selects_shared_storage", pipeline: pipe(kv.NIXL, "", prefill, kvs(dec, "")), wantErr: kvErr(kv.NIXL, kv.SharedStorage)},
+		{name: "kv_nixl_to_offloading", pipeline: pipe("", "", kvs(pre, kv.NIXL), kvs(dec, kv.Offloading)), wantErr: kvErr(kv.NIXL, kv.Offloading)},
+		{name: "kv_offloading_to_nixl", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.NIXL)), wantErr: kvErr(kv.Offloading, kv.NIXL)},
+		{name: "kv_offloading_to_shared_storage", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.SharedStorage)), wantErr: kvErr(kv.Offloading, kv.SharedStorage)},
+		{name: "kv_offloading_to_sglang", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.SGLang)), wantErr: kvErr(kv.Offloading, kv.SGLang)},
+		{name: "kv_grpc_sglang_to_shared_storage", pipeline: grpc(pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.SharedStorage))), wantErr: kvErr(kv.SGLang, kv.SharedStorage)},
+		{name: "kv_grpc_sglang_to_nixl", pipeline: grpc(pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.NIXL))), wantErr: kvErr(kv.SGLang, kv.NIXL)},
+		{name: "kv_grpc_sglang_to_offloading", pipeline: grpc(pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.Offloading))), wantErr: kvErr(kv.SGLang, kv.Offloading)},
+		{name: "ec_nixl_encode_with_default_prefill", pipeline: pipe("", "", ecs(enc, ec.NIXL), prefill), wantErr: ecErr(pre)},
+		{name: "ec_nixl_encode_to_shared_storage_decode", pipeline: pipe("", "", ecs(enc, ec.NIXL), ecs(dec, ec.SharedStorage)), wantErr: ecErr(dec)},
+		{name: "kv_step_overrides_agree", pipeline: pipe(kv.SharedStorage, "", kvs(pre, kv.NIXL), kvs(dec, kv.NIXL))},
+		{name: "kv_shared_storage_to_nixl", pipeline: pipe("", "", kvs(pre, kv.SharedStorage), kvs(dec, kv.NIXL))},
+		{name: "kv_shared_storage_to_offloading", pipeline: pipe("", "", kvs(pre, kv.SharedStorage), kvs(dec, kv.Offloading))},
+		{name: "kv_shared_storage_to_sglang", pipeline: pipe("", "", kvs(pre, kv.SharedStorage), kvs(dec, kv.SGLang))},
+		{name: "kv_nixl_to_sglang", pipeline: pipe("", "", kvs(pre, kv.NIXL), kvs(dec, kv.SGLang))},
+		{name: "kv_offloading_to_offloading", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.Offloading))},
+		{name: "kv_grpc_sglang_on_both_steps", pipeline: grpc(pipe(kv.SGLang, "", prefill, decode))},
+		{name: "kv_http_sglang_to_nixl", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.NIXL))},
+		{name: "kv_decode_before_prefill_has_no_handoff", pipeline: pipe("", "", kvs(dec, kv.SharedStorage), kvs(pre, kv.NIXL))},
+		{name: "ec_shared_storage_to_nixl", pipeline: pipe("", "", ecs(enc, ec.SharedStorage), ecs(pre, ec.NIXL))},
+		{name: "ec_decode_after_prefill_does_not_read_ec", pipeline: pipe("", ec.NIXL, encode, prefill, ecs(dec, ec.SharedStorage))},
+		{name: "ec_nixl_on_encode_and_decode_without_prefill", pipeline: pipe("", ec.NIXL, encode, decode)},
+		{name: "pipeline_connectors_agree", pipeline: pipe(kv.SharedStorage, ec.NIXL, encode, prefill, decode)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Build(&config.Config{Pipeline: tt.pipeline}, gateway.New(config.GatewayConfig{}))
+			if len(tt.wantErr) == 0 {
+				if err != nil {
+					t.Fatalf("Build() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Build() error = nil, want it to contain %q", tt.wantErr)
+			}
+			for _, want := range tt.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Build() error = %v, want it to contain %q", err, want)
+				}
 			}
 		})
 	}
