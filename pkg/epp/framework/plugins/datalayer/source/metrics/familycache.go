@@ -33,8 +33,9 @@ const heavyLabels = 16
 
 // The cache is bounded by familyCacheBytes for any server output. vllm:cache_config_info is about
 // 1 KiB and 30 to 40 labels per data-parallel rank and is cached once per distinct content: 100
-// servers of 16 ranks, all different, take about 12 MiB. maxCachedRunBytes keeps one
-// response from claiming more than a fraction of it, with room for more than 50 ranks.
+// servers of 16 ranks, all different, take about 13 MiB. maxCachedRunBytes limits the text of one
+// family, with room for more than 50 ranks; one response of many families can still replace every
+// other entry.
 const (
 	familyCacheSize   = 1024
 	familyCacheBytes  = 32 << 20
@@ -57,10 +58,11 @@ type cachedFamily struct {
 }
 
 // memoryBytes estimates, from above, the heap an entry holds: its text, the parser's copy of the
-// strings in it, and the structs of each sample and label.
+// strings in it, and the structs of each sample and label. The third length covers the allocator,
+// which rounds each of the two copies up by as much as a quarter.
 func (f cachedFamily) memoryBytes() int {
 	const sampleBytes, labelBytes = 256, 128
-	size := 2*len(f.raw) + sampleBytes*len(f.family.GetMetric())
+	size := 3*len(f.raw) + sampleBytes*len(f.family.GetMetric())
 	for _, m := range f.family.GetMetric() {
 		size += labelBytes * len(m.GetLabel())
 	}
@@ -155,8 +157,10 @@ type familyRun struct {
 // familyRuns splits kept lines into runs of one family name and records the cacheable runs: a
 // gauge, counter or untyped family with one TYPE line, at most one HELP line, a sample of
 // heavyLabels or more labels, no sampleSuffixes suffix, and a name that starts no other run.
-// Comments and blank lines stay in the current run.
+// Comments and blank lines stay in the current run. A HELP or TYPE line with a quoted name may
+// belong to any family, so a response with one has no cacheable runs.
 type familyRuns struct {
+	quoted    bool
 	name      []byte
 	start     int
 	helps     int
@@ -175,6 +179,7 @@ func (r *familyRuns) observe(line []byte, offset int) {
 	if !bytes.Equal(name, r.name) {
 		r.close(offset)
 		*r = familyRuns{
+			quoted:    r.quoted || name[0] == '"',
 			name:      append(r.name[:0], name...),
 			start:     offset,
 			names:     append(r.names, xxhash.Sum64(name)),
@@ -207,6 +212,9 @@ func (r *familyRuns) close(end int) {
 // second run, such as a later TYPE line, must reach the parser together with its other lines.
 func (r *familyRuns) finish(end int) []familyRun {
 	r.close(end)
+	if r.quoted {
+		return nil
+	}
 	runs := r.cacheable[:0]
 	for _, run := range r.cacheable {
 		hash := xxhash.Sum64String(run.name)

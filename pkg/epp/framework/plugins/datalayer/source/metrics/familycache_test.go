@@ -63,14 +63,16 @@ func highLabelPage(blocks string) string {
 		`vllm:num_requests_waiting{engine="0",model_name="m"} 1.0` + "\n"
 }
 
+var filteredFamilies = []string{
+	cacheConfigFamily, "vllm:num_requests_running", "vllm:num_requests_waiting",
+	"vllm:e2e_request_latency_seconds", "vllm:prompt_tokens_total", "latency", "a",
+}
+
 // parsers returns the whole-response and the filtered parser of a source, each with its own cache.
 func parsers(t *testing.T) map[string]func(io.Reader) (PrometheusMetricMap, error) {
 	t.Helper()
 	whole, _ := newMetricsParser(nil)
-	filtered, _ := newMetricsParser([]string{
-		cacheConfigFamily, "vllm:num_requests_running", "vllm:num_requests_waiting",
-		"vllm:e2e_request_latency_seconds", "vllm:prompt_tokens_total", "latency", "a",
-	})
+	filtered, _ := newMetricsParser(filteredFamilies)
 	return map[string]func(io.Reader) (PrometheusMetricMap, error){"whole": whole, "filtered": filtered}
 }
 
@@ -152,6 +154,19 @@ func TestMetricsParserFollowsChangesOfManyRanks(t *testing.T) {
 	}
 }
 
+// longValueLines returns a family with a HELP text of helpBytes and one sample of 17 labels, one of
+// them valueBytes long.
+func longValueLines(id, valueBytes, helpBytes int) string {
+	var page strings.Builder
+	fmt.Fprintf(&page, "# HELP a %s\n# TYPE a gauge\na{id=\"%d\",long=\"%s\"",
+		strings.Repeat("h", helpBytes), id, strings.Repeat("x", valueBytes))
+	for i := range 15 {
+		fmt.Fprintf(&page, `,l%02d=""`, i)
+	}
+	page.WriteString("} 1\n")
+	return page.String()
+}
+
 // Whatever the servers send, the heap the cache keeps stays within its budget.
 func TestMetricsParserBoundsCacheMemory(t *testing.T) {
 	heap := func() int64 {
@@ -163,19 +178,27 @@ func TestMetricsParserBoundsCacheMemory(t *testing.T) {
 	for _, tc := range []struct {
 		name, sample string
 		pageBytes    int
+		longValue    int
+		longHelp     int
 		pages        int
 	}{
 		{name: "samples_without_labels_8KiB", sample: "vllm:cache_config_info 1\n", pageBytes: 8 << 10, pages: 700},
 		{name: "samples_without_labels_64KiB", sample: "vllm:cache_config_info 1\n", pageBytes: 64 << 10, pages: 120},
 		{name: "samples_with_a_short_label", sample: `vllm:cache_config_info{a=""} 1` + "\n", pageBytes: 64 << 10, pages: 120},
 		{name: "ranks", sample: strings.SplitAfter(cacheConfigLines("1"), "\n")[2], pageBytes: 64 << 10, pages: 80},
+		{name: "one_long_label_value", longValue: 32<<10 + 1, pages: 600},
+		{name: "long_help_and_label_value", longValue: 20<<10 + 1, longHelp: 20<<10 + 1, pages: 600},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parse, _ := newMetricsParser(nil)
 			before := heap()
 			for i := range tc.pages {
 				page := cacheConfigLines(strconv.Itoa(i))
-				page += strings.Repeat(tc.sample, (tc.pageBytes-len(page))/len(tc.sample))
+				if tc.longValue > 0 {
+					page = longValueLines(i, tc.longValue, tc.longHelp)
+				} else {
+					page += strings.Repeat(tc.sample, (tc.pageBytes-len(page))/len(tc.sample))
+				}
 				if _, err := parse(strings.NewReader(page)); err != nil {
 					t.Fatalf("parse: %v", err)
 				}
@@ -249,6 +272,11 @@ func TestMetricsParserMatchesPlainParse(t *testing.T) {
 					if parserName == "whole" && len(got) != len(plain) {
 						t.Fatalf("families = %v, want %v", sortedKeys(got), sortedKeys(plain))
 					}
+					for _, name := range filteredFamilies {
+						if plain[name] != nil && got[name] == nil {
+							t.Errorf("family %s is missing", name)
+						}
+					}
 				}
 			})
 		}
@@ -257,10 +285,12 @@ func TestMetricsParserMatchesPlainParse(t *testing.T) {
 
 func TestMetricsParserKeepsPlainParseErrors(t *testing.T) {
 	pages := map[string]string{
-		"family declared twice":     cacheConfigLines("1") + "# TYPE a gauge\na 1\n" + cacheConfigLines("2"),
-		"malformed high-label line": strings.Replace(cacheConfigLines("1"), "} 1.0", "} one", 1),
-		"error after the family":    cacheConfigLines("1") + "# TYPE a gauge\na one\n",
-		"family type repeated":      cacheConfigLines("1") + "# TYPE b gauge\nb 1\n# TYPE " + cacheConfigFamily + " gauge\n",
+		"family declared twice":                   cacheConfigLines("1") + "# TYPE a gauge\na 1\n" + cacheConfigLines("2"),
+		"malformed high-label line":               strings.Replace(cacheConfigLines("1"), "} 1.0", "} one", 1),
+		"error after the family":                  cacheConfigLines("1") + "# TYPE a gauge\na one\n",
+		"family type repeated":                    cacheConfigLines("1") + "# TYPE b gauge\nb 1\n# TYPE " + cacheConfigFamily + " gauge\n",
+		"family type repeated with a quoted name": rankCacheConfigLines("1", 16) + `# TYPE "` + cacheConfigFamily + `" gauge` + "\n",
+		"quoted family type before the family":    `# TYPE "` + cacheConfigFamily + `" counter` + "\n" + rankCacheConfigLines("1", 16),
 		"gauge named as a summary sample": "# TYPE " + cacheConfigFamily + " summary\n" + cacheConfigFamily + "_count 1\n" +
 			strings.ReplaceAll(cacheConfigLines("1"), cacheConfigFamily, cacheConfigFamily+"_sum"),
 	}
