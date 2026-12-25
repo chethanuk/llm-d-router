@@ -200,8 +200,20 @@ func parseMetrics(data io.Reader) (PrometheusMetricMap, error) {
 		br.Reset(nil)
 		parserReaders.Put(br)
 	}()
+	return textToMetricFamilies(br)
+}
+
+// textToMetricFamilies reports a panic of the text parser as an error. The
+// parser can panic on a malformed page, and no caller recovers, so the panic
+// would end the process.
+func textToMetricFamilies(r io.Reader) (families PrometheusMetricMap, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			families, err = nil, fmt.Errorf("metrics text parser panicked: %v", p)
+		}
+	}()
 	parser := expfmt.NewTextParser(model.LegacyValidation)
-	return parser.TextToMetricFamilies(br)
+	return parser.TextToMetricFamilies(r)
 }
 
 // FamilyReader is implemented by extractors that can name the metric families they read.
