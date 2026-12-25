@@ -1,0 +1,70 @@
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index 84983eab8..cd1cd8587 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -49,8 +49,9 @@ scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
+ path: {{ $metricsDataSource.path | default "/metrics" | quote }}
+ {{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
+ {{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
+-{{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
+-{{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
++{{- /* int reads a leading zero as octal. */}}
++{{- if not (regexMatch "^(0|[1-9][0-9]*)$" $metricsPortStr) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric without a leading zero, got %q" $metricsPortStr) }}
+ {{- end }}
+ {{- $metricsPort := int $metricsPortStr }}
+ {{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
+@@ -258,10 +259,11 @@ insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKe
+     - type: passthrough-parser
+     - type: active-request-scorer
+     - type: session-affinity-scorer
+-    {{- /* The loader adds both plugins with their defaults. A default install renders neither, which keeps its ConfigMap unchanged. A router.epp.sharedPlugins entry with the same name replaces either one. */}}
++    {{- /* The loader adds both plugins with their defaults. A default install renders neither, which keeps its ConfigMap unchanged. A router.epp.sharedPlugins entry with the same name replaces either one. With filterByQueryParam set, the source is always rendered, so such an entry fails as a duplicate. */}}
+     {{- $sharedPlugins := ternary .Values.router.epp.sharedPlugins dict (and (eq $pluginsConfigFile "payload-agnostic.yaml") (kindIs "map" .Values.router.epp.sharedPlugins)) }}
+-    {{- $metricsParameters := include "llm-d-epp.metrics-data-source-parameters" (.Values.router.epp.metricsDataSource | default dict) }}
+-    {{- if and (not (index $sharedPlugins "metrics-data-source")) (ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict)) }}
++    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
++    {{- $metricsParameters := include "llm-d-epp.metrics-data-source-parameters" $metricsDataSource }}
++    {{- if or (kindIs "bool" $metricsDataSource.filterByQueryParam) (and (not (index $sharedPlugins "metrics-data-source")) (ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict))) }}
+     - type: metrics-data-source
+       parameters:
+         {{- $metricsParameters | nindent 8 }}
+diff --git a/hack/verify-helm.sh b/hack/verify-helm.sh
+index c4cb73410..4296d2d1d 100755
+--- a/hack/verify-helm.sh
++++ b/hack/verify-helm.sh
+@@ -1699,7 +1699,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
+       exit 1
+     fi
+   done
+-  for bad_metrics_port in 0 -1 65536 abc; do
++  # --set keeps a value with a leading zero as a string, which int reads as octal.
++  for bad_metrics_port in 0 -1 65536 abc 010000 070000 08000; do
+     expect_reject "${chart}" 'router.epp.metricsDataSource.port must be' \
+       --set router.modelServers.matchLabels.app=llm-instance-gateway --set "router.epp.metricsDataSource.port=${bad_metrics_port}"
+   done
+@@ -1735,7 +1736,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
+ done
+ 
+ echo "Verifying payload-agnostic.yaml follows router.epp.metricsDataSource and router.modelServers.type..."
+-# A router.epp.sharedPlugins entry replaces the generated plugin of the same name. A null entry is skipped.
++# A router.epp.sharedPlugins entry replaces the generated plugin of the same name, but conflicts with it when
++# filterByQueryParam is set. A null entry is skipped.
+ for chart in llm-d-router-gateway llm-d-router-standalone; do
+   for payload_case in \
+     'default|{}|vllm|{}|[]' \
+@@ -1759,6 +1761,14 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
+       exit 1
+     fi
+   done
++  for conflict_source in '{"filterByQueryParam":false}' '{"filterByQueryParam":true}' \
++    '{"filterByQueryParam":false,"scheme":"https","path":"/m","port":8000,"insecureSkipVerify":false}'; do
++    expect_reject "${chart}" 'router.epp.sharedPlugins.metrics-data-source conflicts with a plugin of the same name' \
++      --set router.modelServers.matchLabels.app=llm-instance-gateway \
++      --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
++      --set-json "router.epp.metricsDataSource=${conflict_source}" \
++      --set-json 'router.epp.sharedPlugins={"metrics-data-source":{"type":"metrics-data-source","parameters":{"scheme":"https"}}}'
++  done
+ done
+ 
+ echo "Verifying router.modelServers.type and protocol case normalization..."

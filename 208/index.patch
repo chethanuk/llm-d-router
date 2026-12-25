@@ -1,0 +1,13 @@
+diff --git a/config/charts/llm-d-router-gateway/templates/istio.yaml b/config/charts/llm-d-router-gateway/templates/istio.yaml
+index d12995869..fde74676c 100644
+--- a/config/charts/llm-d-router-gateway/templates/istio.yaml
++++ b/config/charts/llm-d-router-gateway/templates/istio.yaml
+@@ -7,7 +7,7 @@ kind: DestinationRule
+ metadata:
+   name: {{ include "llm-d-router.name" . }}
+ spec:
+-  host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
++  host: {{ (index $dr "host") | default (printf "%s.%s.svc.cluster.local" (include "llm-d-router.name" .) .Release.Namespace) }}
+   trafficPolicy:
+     tls:
+       mode: SIMPLE

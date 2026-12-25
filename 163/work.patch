@@ -1,0 +1,27 @@
+diff --git a/config/charts/routerlib/templates/_latency-predictor.tpl b/config/charts/routerlib/templates/_latency-predictor.tpl
+index 98aa7c07e..76dd274e8 100644
+--- a/config/charts/routerlib/templates/_latency-predictor.tpl
++++ b/config/charts/routerlib/templates/_latency-predictor.tpl
+@@ -154,19 +154,11 @@ Prediction server container. Takes a dict with "root" (the chart context) and
+   ports:
+   - containerPort: {{ $port }}
+     name: predict-port-{{ $ordinal }}
++  {{- /* Each server is checked over HTTP on its own port, so the port and other handlers in the values are ignored. */}}
+   livenessProbe:
+-    httpGet:
+-      path: {{ $ps.livenessProbe.httpGet.path }}
+-      port: {{ $port }}
+-    initialDelaySeconds: {{ $ps.livenessProbe.initialDelaySeconds }}
+-    periodSeconds: {{ $ps.livenessProbe.periodSeconds }}
++    {{- toYaml (merge (dict "httpGet" (merge (dict "port" $port) $ps.livenessProbe.httpGet)) (omit $ps.livenessProbe "exec" "grpc" "tcpSocket")) | nindent 4 }}
+   readinessProbe:
+-    httpGet:
+-      path: {{ $ps.readinessProbe.httpGet.path }}
+-      port: {{ $port }}
+-    initialDelaySeconds: {{ $ps.readinessProbe.initialDelaySeconds }}
+-    periodSeconds: {{ $ps.readinessProbe.periodSeconds }}
+-    failureThreshold: {{ $ps.readinessProbe.failureThreshold }}
++    {{- toYaml (merge (dict "httpGet" (merge (dict "port" $port) $ps.readinessProbe.httpGet)) (omit $ps.readinessProbe "exec" "grpc" "tcpSocket")) | nindent 4 }}
+   resources:
+     {{- toYaml $ps.resources | nindent 4 }}
+   envFrom:

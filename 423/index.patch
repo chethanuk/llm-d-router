@@ -1,0 +1,64 @@
+diff --git a/config/charts/llm-d-router-gateway/templates/istio.yaml b/config/charts/llm-d-router-gateway/templates/istio.yaml
+index 1fb63df2..fde74676 100644
+--- a/config/charts/llm-d-router-gateway/templates/istio.yaml
++++ b/config/charts/llm-d-router-gateway/templates/istio.yaml
+@@ -1,33 +1,19 @@
+ {{- if eq .Values.provider.name "istio" }}
+ {{- $istio := (index .Values "provider" "istio") | default (dict) -}}
+ {{- $dr := (index $istio "destinationRule") | default (dict) -}}
+-{{- $secure := eq (include "llm-d-router.proxy.eppSecureServing" .) "true" }}
+-{{- $connectionPool := index ((index $dr "trafficPolicy") | default (dict)) "connectionPool" }}
+-{{- /* A rule with only a host sets nothing and can hide a user's wildcard rule. */}}
+-{{- if or $secure $connectionPool }}
++
+ apiVersion: networking.istio.io/v1beta1
+ kind: DestinationRule
+ metadata:
+   name: {{ include "llm-d-router.name" . }}
+ spec:
+-  host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
++  host: {{ (index $dr "host") | default (printf "%s.%s.svc.cluster.local" (include "llm-d-router.name" .) .Release.Namespace) }}
+   trafficPolicy:
+-    {{- with $connectionPool }}
++    tls:
++      mode: SIMPLE
++      insecureSkipVerify: true
++    {{- with (index (index $dr "trafficPolicy") "connectionPool") }}
+     connectionPool:
+       {{- . | toYaml | nindent 6 }}
+     {{- end }}
+-    {{- if $secure }}
+-    {{- /* The metrics port serves plain HTTP by default. Port settings do not inherit the connection pool above. */}}
+-    portLevelSettings:
+-    - port:
+-        number: {{ include "llm-d-router.epp.extProcPort" . }}
+-      tls:
+-        mode: SIMPLE
+-        insecureSkipVerify: true
+-      {{- with $connectionPool }}
+-      connectionPool:
+-        {{- . | toYaml | nindent 8 }}
+-      {{- end }}
+-    {{- end }}
+-{{- end }}
+ {{- end }}
+diff --git a/config/charts/routerlib/templates/_helpers.tpl b/config/charts/routerlib/templates/_helpers.tpl
+index 21496284..82d13fb0 100644
+--- a/config/charts/routerlib/templates/_helpers.tpl
++++ b/config/charts/routerlib/templates/_helpers.tpl
+@@ -349,13 +349,13 @@ port: {{ trimPrefix ":" $port | default "4317" }}
+ 
+ {{/*
+ Return "true" if EPP is configured with secure (TLS) serving, "false" if
+-router.epp.flags.secure-serving is a false value of a Go flag. Defaults to true
++router.epp.flags.secure-serving is explicitly set to false. Defaults to true
+ so that the Envoy ext_proc cluster uses TLS by default.
+ */}}
+ {{- define "llm-d-router.proxy.eppSecureServing" -}}
+ {{- $flags := .Values.router.epp.flags | default dict -}}
+ {{- $secureServing := index $flags "secure-serving" -}}
+-{{- if has (toString $secureServing) (list "0" "f" "F" "false" "FALSE" "False") -}}
++{{- if and (not (kindIs "invalid" $secureServing)) (eq (toString $secureServing) "false") -}}
+ false
+ {{- else -}}
+ true

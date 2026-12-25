@@ -1,0 +1,126 @@
+diff --git a/config/charts/llm-d-router-gateway/templates/istio.yaml b/config/charts/llm-d-router-gateway/templates/istio.yaml
+index fde74676..d1299586 100644
+--- a/config/charts/llm-d-router-gateway/templates/istio.yaml
++++ b/config/charts/llm-d-router-gateway/templates/istio.yaml
+@@ -7,7 +7,7 @@ kind: DestinationRule
+ metadata:
+   name: {{ include "llm-d-router.name" . }}
+ spec:
+-  host: {{ (index $dr "host") | default (printf "%s.%s.svc.cluster.local" (include "llm-d-router.name" .) .Release.Namespace) }}
++  host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
+   trafficPolicy:
+     tls:
+       mode: SIMPLE
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index 73eb858a..130a9ec8 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -1,3 +1,29 @@
++{{/* Parameters of the metrics-data-source plugin in the built-in configs. */}}
++{{- define "llm-d-epp.metrics-data-source-parameters" -}}
++{{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
++scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
++path: {{ $metricsDataSource.path | default "/metrics" | quote }}
++{{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
++{{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
++{{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
++{{- end }}
++{{- $metricsPort := int $metricsPortStr }}
++{{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
++{{- end }}
++port: {{ $metricsPort }}
++{{- end }}
++{{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
++{{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
++{{- end }}
++filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
++{{- end }}
++{{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
++insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
++{{- end -}}
++
+ {{- define "llm-d-epp.config" -}}
+ {{- $startupRevision := "" -}}
+ {{- if .Values.router.epp.watchConfigFile -}}
+@@ -109,28 +135,7 @@ grpcAllowedMethods:
+     {{- end }}
+     - type: metrics-data-source
+       parameters:
+-        {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+-        scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
+-        path: {{ $metricsDataSource.path | default "/metrics" | quote }}
+-        {{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
+-        {{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
+-        {{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
+-        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
+-        {{- end }}
+-        {{- $metricsPort := int $metricsPortStr }}
+-        {{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
+-        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
+-        {{- end }}
+-        port: {{ $metricsPort }}
+-        {{- end }}
+-        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+-        {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+-        {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+-        {{- end }}
+-        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+-        {{- end }}
+-        {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
+-        insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
++        {{- include "llm-d-epp.metrics-data-source-parameters" . | nindent 8 }}
+     - type: core-metrics-extractor
+       {{- if ne $modelServerType "vllm" }}
+       parameters:
+@@ -250,16 +255,15 @@ grpcAllowedMethods:
+     - type: passthrough-parser
+     - type: active-request-scorer
+     - type: session-affinity-scorer
+-    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+-    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+-    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+-    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+-    {{- end }}
+-    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
+     - type: metrics-data-source
+       parameters:
+-        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+-    {{- end }}
++        {{- include "llm-d-epp.metrics-data-source-parameters" . | nindent 8 }}
++    - type: core-metrics-extractor
++      {{- $modelServerType := lower ((.Values.router.modelServers | default dict).type | default "vllm") }}
++      {{- if ne $modelServerType "vllm" }}
++      parameters:
++        defaultEngine: {{ $modelServerType | quote }}
++      {{- end }}
+     requestHandler:
+       parsers:
+       - pluginRef: passthrough-parser
+diff --git a/config/charts/routerlib/templates/_latency-predictor.tpl b/config/charts/routerlib/templates/_latency-predictor.tpl
+index 98aa7c07..53086df8 100644
+--- a/config/charts/routerlib/templates/_latency-predictor.tpl
++++ b/config/charts/routerlib/templates/_latency-predictor.tpl
+@@ -155,18 +155,9 @@ Prediction server container. Takes a dict with "root" (the chart context) and
+   - containerPort: {{ $port }}
+     name: predict-port-{{ $ordinal }}
+   livenessProbe:
+-    httpGet:
+-      path: {{ $ps.livenessProbe.httpGet.path }}
+-      port: {{ $port }}
+-    initialDelaySeconds: {{ $ps.livenessProbe.initialDelaySeconds }}
+-    periodSeconds: {{ $ps.livenessProbe.periodSeconds }}
++    {{- toYaml (merge (dict "httpGet" (dict "port" $port)) $ps.livenessProbe) | nindent 4 }}
+   readinessProbe:
+-    httpGet:
+-      path: {{ $ps.readinessProbe.httpGet.path }}
+-      port: {{ $port }}
+-    initialDelaySeconds: {{ $ps.readinessProbe.initialDelaySeconds }}
+-    periodSeconds: {{ $ps.readinessProbe.periodSeconds }}
+-    failureThreshold: {{ $ps.readinessProbe.failureThreshold }}
++    {{- toYaml (merge (dict "httpGet" (dict "port" $port)) $ps.readinessProbe) | nindent 4 }}
+   resources:
+     {{- toYaml $ps.resources | nindent 4 }}
+   envFrom:

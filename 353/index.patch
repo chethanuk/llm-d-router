@@ -1,0 +1,16 @@
+diff --git a/config/charts/routerlib/values.yaml b/config/charts/routerlib/values.yaml
+index 61e017e3d..f206e8037 100644
+--- a/config/charts/routerlib/values.yaml
++++ b/config/charts/routerlib/values.yaml
+@@ -693,10 +693,7 @@ coordinator:
+     startupProbe: {}
+     livenessProbe: {}
+     securityContext: {}
+-    resources:
+-      requests:
+-        cpu: "4"
+-        memory: 8Gi
++    resources: {}
+     env: []
+     volumeMounts: []
+     volumes: []

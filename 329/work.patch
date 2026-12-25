@@ -1,0 +1,196 @@
+diff --git a/pkg/epp/engine/eviction_grace_test.go b/pkg/epp/engine/eviction_grace_test.go
+index 1707017c6..1d1cfdcb7 100644
+--- a/pkg/epp/engine/eviction_grace_test.go
++++ b/pkg/epp/engine/eviction_grace_test.go
+@@ -18,6 +18,7 @@ package engine
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"testing"
+ 	"time"
+ 
+@@ -27,6 +28,7 @@ import (
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+ 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+ 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
++	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+ )
+@@ -44,10 +46,37 @@ func (f *fakeSaturationDetector) Saturation(context.Context, []datalayer.Endpoin
+ 	return 0
+ }
+ 
++// fakeStalenessReporter is a fakeSaturationDetector that reports a staleness threshold.
++type fakeStalenessReporter struct {
++	fakeSaturationDetector
++	threshold time.Duration
++}
++
++func (f *fakeStalenessReporter) MetricsStalenessThreshold() time.Duration {
++	return f.threshold
++}
++
++// maxSaturationDetector returns a max-saturation-detector over the given children.
++func maxSaturationDetector(t *testing.T, children ...fwkfc.SaturationDetector) fwkfc.SaturationDetector {
++	t.Helper()
++	handle := fwkplugin.NewEppHandle(t.Context(), nil)
++	names := make([]string, 0, len(children))
++	for _, child := range children {
++		name := child.TypedName().Name
++		handle.AddPlugin(name, child)
++		names = append(names, name)
++	}
++	params, err := json.Marshal(map[string]any{"detectors": names})
++	require.NoError(t, err)
++	plugin, err := composite.MaxSaturationDetectorFactory("pool-saturation", fwkplugin.StrictDecoder(params), handle)
++	require.NoError(t, err)
++	return plugin.(fwkfc.SaturationDetector)
++}
++
+ // TestDeriveEvictionConfirmationGrace checks the grace for each detector kind with
+-// --refresh-metrics-interval 50ms and --metrics-staleness-threshold 2s. The utilization detector's
+-// grace uses the larger of the flag and its own metricsStalenessThreshold; other scraped detectors
+-// keep the flag.
++// --refresh-metrics-interval 50ms and --metrics-staleness-threshold 2s. For a detector that
++// reports a staleness threshold, the grace uses the larger of the flag and that threshold, also as a
++// child of a max-saturation-detector; for other scraped detectors it uses the flag.
+ func TestDeriveEvictionConfirmationGrace(t *testing.T) {
+ 	tests := []struct {
+ 		name     string
+@@ -76,6 +105,36 @@ func TestDeriveEvictionConfirmationGrace(t *testing.T) {
+ 			detector: &fakeSaturationDetector{pluginType: "custom-detector"},
+ 			want:     2300 * time.Millisecond,
+ 		},
++		{
++			name: "other_detector_reports_threshold_above_flag",
++			detector: &fakeStalenessReporter{
++				fakeSaturationDetector: fakeSaturationDetector{pluginType: "custom-detector"},
++				threshold:              7 * time.Second,
++			},
++			want: 7300 * time.Millisecond,
++		},
++		{
++			name: "composite_child_threshold_below_flag",
++			detector: maxSaturationDetector(t,
++				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType},
++				utilization.NewDetector("pool-queue",
++					utilization.Config{MetricsStalenessThreshold: 200 * time.Millisecond}, logr.Discard())),
++			want: 2300 * time.Millisecond,
++		},
++		{
++			name: "composite_child_threshold_above_flag",
++			detector: maxSaturationDetector(t,
++				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType},
++				utilization.NewDetector("pool-queue",
++					utilization.Config{MetricsStalenessThreshold: 5 * time.Second}, logr.Discard())),
++			want: 5300 * time.Millisecond,
++		},
++		{
++			name: "composite_of_concurrency_uses_flag",
++			detector: maxSaturationDetector(t,
++				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType}),
++			want: 2300 * time.Millisecond,
++		},
+ 	}
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+diff --git a/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go b/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go
+index c216a515a..50ed291b7 100644
+--- a/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go
+@@ -24,6 +24,7 @@ import (
+ 	"testing"
+ 
+ 	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/types"
+ 
+ 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+ 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+@@ -355,6 +356,85 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
+ 	}
+ }
+ 
++func TestReconfigureAddsAndRemovesSplit(t *testing.T) {
++	noSplit := validConfig()
++	noSplit.RevisionGating.Mode = GatingModeMaxRole
++	split := splitConfig(map[string]float64{"canary": 5})
++	tests := []struct {
++		name    string
++		start   Config
++		reloads []Config
++	}{
++		{"no_split", noSplit, nil},
++		{"split_added", noSplit, []Config{split}},
++		{"split_removed", split, []Config{noSplit}},
++		{"split_added_then_removed", noSplit, []Config{split, noSplit}},
++		{"split_removed_then_added", split, []Config{noSplit, split}},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			screener := newTestScreener(test.start)
++			seedSplitPods(t, screener, 4, 2)
++			final := test.start
++			for _, config := range test.reloads {
++				apply, err := screener.PrepareReconfigure(reconfigureParams(t, config))
++				if err != nil {
++					t.Fatal(err)
++				}
++				apply()
++				final = config
++			}
++			hasSplit := final.RevisionGating.TrafficSplit != nil
++			check := func(when string, canary int) {
++				t.Helper()
++				want := float64(canary) / float64(4+canary)
++				if hasSplit {
++					want = 0.05
++				}
++				if got := canaryShare(t, screener, splitCandidates(4, canary), nil); math.Abs(got-want) > 0.02 {
++					t.Fatalf("%s: canary share %.3f, want %.3f", when, got, want)
++				}
++				// Only a split reads the class map, so without one it stays nil.
++				if classes := screener.distributionSnapshot().classes; (classes != nil) != hasSplit {
++					t.Fatalf("%s: classes = %#v with trafficSplit configured = %t", when, classes, hasSplit)
++				}
++			}
++			check("after reload", 2)
++			// Two more canary Pods per role change the Pod-count share, not the split share.
++			seedSplitPods(t, screener, 4, 4)
++			check("after a Pod update", 4)
++		})
++	}
++}
++
++func BenchmarkRebuildDistribution(b *testing.B) {
++	noSplit := validConfig()
++	noSplit.RevisionGating.Mode = GatingModeMaxRole
++	for _, bench := range []struct {
++		name   string
++		config Config
++	}{
++		{"no_split", noSplit},
++		{"split", splitConfig(map[string]float64{"canary": 5})},
++	} {
++		b.Run(bench.name, func(b *testing.B) {
++			screener := newTestScreener(bench.config)
++			for i := range 16 {
++				class := []string{"stable", "canary"}[i%2]
++				role := []string{"prefill", "decode"}[i/2%2]
++				pod := classPod(fmt.Sprintf("pod-%d", i), class+"-rev", role, class)
++				screener.pods[types.NamespacedName{Namespace: testNS, Name: pod.Name}] = podInfo{
++					revision: class + "-rev", role: role, labels: pod.Labels, ready: true,
++				}
++			}
++			b.ReportAllocs()
++			for b.Loop() {
++				screener.rebuildDistributionLocked()
++			}
++		})
++	}
++}
++
+ func TestReconfigureRefusesOtherFields(t *testing.T) {
+ 	screener := newTestScreener(splitConfig(map[string]float64{"canary": 5}))
+ 	other := splitConfig(map[string]float64{"canary": 5})

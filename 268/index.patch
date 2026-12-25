@@ -1,0 +1,28 @@
+diff --git a/hack/verify-helm.sh b/hack/verify-helm.sh
+index 28d00dd30..7272ca73b 100755
+--- a/hack/verify-helm.sh
++++ b/hack/verify-helm.sh
+@@ -1518,6 +1518,15 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
+   echo "Metrics authentication RBAC checks passed for ${chart}."
+ done
+ 
++echo "Verifying monitoring provider names..."
++for chart in llm-d-router-gateway llm-d-router-standalone; do
++  expect_reject "${chart}" 'router.monitoring.provider.name must be one of [gmp, prometheusoperator], got "prometheus-operator"' \
++    --set router.modelServers.matchLabels.app=llm-instance-gateway \
++    --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=prometheus-operator
++  verify_metrics_auth_rbac "${chart}" true false --set router.monitoring.provider.name=prometheus-operator
++  verify_metrics_auth_rbac "${chart}" true true --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=PrometheusOperator
++done
++
+ echo "Verifying cluster RBAC names..."
+ render_cluster_rbac_name() {
+   local chart="$1" release="$2" namespace="$3"
+@@ -3525,6 +3534,7 @@ fi
+ 
+ echo "Verifying the llm-d-router-linked chart rejects values that have no effect on cmd/router..."
+ expect_reject "${linked_chart}" ".Values.router.modelServers.matchLabels is required"
++expect_reject "${linked_chart}" ".Values.router.monitoring.provider.name must be one of" "${linked_args[@]}" --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=prometheus-operator
+ expect_reject "${linked_chart}" ".Values.router.linked.mode must be one of" "${linked_args[@]}" --set router.linked.mode=loopback
+ expect_reject "${linked_chart}" ".Values.router.linked.port must be an integer from 1 to 65535" "${linked_args[@]}" --set router.linked.port=0
+ expect_reject "${linked_chart}" ".Values.router.linked.port 9090 collides" "${linked_args[@]}" --set router.linked.port=9090

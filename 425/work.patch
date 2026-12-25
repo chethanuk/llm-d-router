@@ -1,0 +1,20 @@
+diff --git a/config/charts/routerlib/templates/_helpers.tpl b/config/charts/routerlib/templates/_helpers.tpl
+index 9465e731..5379bbc5 100644
+--- a/config/charts/routerlib/templates/_helpers.tpl
++++ b/config/charts/routerlib/templates/_helpers.tpl
+@@ -349,13 +349,13 @@ port: {{ trimPrefix ":" $port | default "4317" }}
+ 
+ {{/*
+ Return "true" if EPP is configured with secure (TLS) serving, "false" if
+-router.epp.flags.secure-serving is a false value of a Go flag. Defaults to true
++router.epp.flags.secure-serving is explicitly set to false. Defaults to true
+ so that the Envoy ext_proc cluster uses TLS by default.
+ */}}
+ {{- define "llm-d-router.proxy.eppSecureServing" -}}
+ {{- $flags := .Values.router.epp.flags | default dict -}}
+ {{- $secureServing := index $flags "secure-serving" -}}
+-{{- if has (toString $secureServing) (list "0" "f" "F" "false" "FALSE" "False") -}}
++{{- if and (not (kindIs "invalid" $secureServing)) (eq (toString $secureServing) "false") -}}
+ false
+ {{- else -}}
+ true

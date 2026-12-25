@@ -1,0 +1,15 @@
+diff --git a/scripts/kubernetes_dev_env_test.go b/scripts/kubernetes_dev_env_test.go
+index 3c9082435..87ccd9bb3 100644
+--- a/scripts/kubernetes_dev_env_test.go
++++ b/scripts/kubernetes_dev_env_test.go
+@@ -60,6 +60,10 @@ func runKubernetesDevEnv(t *testing.T, env ...string) string {
+ 		}
+ 	}
+ 	dir := t.TempDir()
++	// PATH cannot hold such a directory, so the script would run the real kubectl and helm.
++	if strings.ContainsRune(dir, os.PathListSeparator) {
++		t.Fatalf("temp dir %q contains %q", dir, os.PathListSeparator)
++	}
+ 	for name, body := range devEnvStubs {
+ 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+ 			t.Fatal(err)

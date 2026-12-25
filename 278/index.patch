@@ -1,0 +1,794 @@
+diff --git a/pkg/common/grpc/vllm/vllmwire/frame.go b/pkg/common/grpc/vllm/vllmwire/frame.go
+index b4fe5ec45..6f47d9fad 100644
+--- a/pkg/common/grpc/vllm/vllmwire/frame.go
++++ b/pkg/common/grpc/vllm/vllmwire/frame.go
+@@ -26,16 +26,6 @@ import (
+ 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
+ )
+ 
+-// MediaMode selects which media bytes a leg frame carries.
+-type MediaMode uint8
+-
+-const (
+-	// MediaAll forwards every media item verbatim.
+-	MediaAll MediaMode = iota
+-	// MediaNone drops every media item.
+-	MediaNone
+-)
+-
+ // LegOptions configures per-stage overrides when framing a GenerateRequest.
+ type LegOptions struct {
+ 	// RequestID replaces GenerateRequest.request_id when non-empty. vLLM's
+@@ -49,12 +39,10 @@ type LegOptions struct {
+ 	// and response.prompt_media so an encode leg returns its prepared prompt.
+ 	RequestPromptTokenIDs bool
+ 	RequestPromptMedia    bool
+-	// PreparedPrompt replaces the client prompt and media. It needs both parts
+-	// with MediaAll. Its token IDs hold expanded placeholders that its media
+-	// offsets index; raw media would make vLLM expand the placeholders again.
++	// PreparedPrompt replaces the client prompt and media. It needs both
++	// parts. Its token IDs hold expanded placeholders that its media offsets
++	// index; raw media would make vLLM expand the placeholders again.
+ 	PreparedPrompt *PreparedPrompt
+-	// Media selects which media bytes the frame carries.
+-	Media MediaMode
+ 	// KVTransferParams sets kv.kv_transfer_params when non-empty.
+ 	KVTransferParams map[string]any
+ 	// ECTransferParams sets kv.ec_transfer_params when non-empty.
+@@ -117,8 +105,8 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
+ 	}
+ 
+ 	if pp := opts.PreparedPrompt; pp != nil {
+-		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 || opts.Media != MediaAll {
+-			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs, media, and MediaAll")
++		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 {
++			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs and media")
+ 		}
+ 		p.packed = pp.TokenIDsPacked
+ 		p.mediaBodies = pp.MediaBodies
+@@ -131,16 +119,10 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
+ 		p.tailLen += tokenIDsFieldSize(len(p.packed)) - len(p.packed)
+ 	} else {
+ 		p.base = r.base
+-	}
+-
+-	if opts.Media == MediaAll && len(p.mediaBodies) == 0 {
+ 		p.mediaBodies = r.mediaBodies
+ 	}
+-	switch {
+-	case opts.Media == MediaNone:
+-	case opts.Media != MediaAll:
+-		return legPlan{}, fmt.Errorf("vllmwire: unknown MediaMode %d", opts.Media)
+-	case len(p.mediaBodies) > 0:
++
++	if len(p.mediaBodies) > 0 {
+ 		for _, body := range p.mediaBodies {
+ 			n := mediaFieldSize(len(body))
+ 			if p.mediaLen > grpcframe.MaxPayloadLen-n {
+@@ -148,7 +130,7 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
+ 			}
+ 			p.mediaLen += n
+ 		}
+-	default:
++	} else {
+ 		p.mediaLen = r.media.bytes
+ 	}
+ 
+@@ -290,16 +272,14 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
+ 		segs = append(segs, r.responseFields)
+ 	}
+ 
+-	switch {
+-	case opts.Media == MediaNone:
+-	case len(p.mediaBodies) == 0:
+-		for i := 0; i < r.media.count; i++ {
+-			segs = append(segs, r.media.at(i))
+-		}
+-	default:
++	if len(p.mediaBodies) > 0 {
+ 		mark := len(buf)
+ 		buf = appendMedia(buf, p.mediaBodies)
+ 		segs = append(segs, buf[mark:len(buf):len(buf)])
++	} else {
++		for i := 0; i < r.media.count; i++ {
++			segs = append(segs, r.media.at(i))
++		}
+ 	}
+ 
+ 	mark := len(buf)
+diff --git a/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go b/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go
+index ebbcb95bd..686381094 100644
+--- a/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go
++++ b/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go
+@@ -766,13 +766,12 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
+ 			},
+ 		},
+ 		{
+-			name: "decode leg preserves client stopping and drops media",
++			name: "decode leg preserves client stopping and media",
+ 			base: orig,
+-			opts: LegOptions{Media: MediaNone, KVTransferParams: nixlDecodeKV},
++			opts: LegOptions{KVTransferParams: nixlDecodeKV},
+ 			want: func(r *vllmpb.GenerateRequest) {
+ 				r.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: wantDecodeKV}
+ 				r.Kv.EcTransferParamsEncoding = nil
+-				r.Media = nil
+ 			},
+ 		},
+ 		{
+@@ -831,8 +830,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
+ 		})
+ 	}
+ 
+-	// Fields that the descriptor does not know pass through once in every
+-	// media mode.
++	// Fields that the descriptor does not know pass through once.
+ 	t.Run("unknown fields survive", func(t *testing.T) {
+ 		payload := mustMarshal(t, orig)
+ 		payload = protowire.AppendVarint(protowire.AppendTag(payload, 99, protowire.VarintType), 7)
+@@ -840,27 +838,18 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
+ 		payload = protowire.AppendFixed64(protowire.AppendTag(payload, 101, protowire.Fixed64Type), 42)
+ 		scanned, err := ScanGenerateRequest(payload)
+ 		require.NoError(t, err)
+-		for _, mode := range []MediaMode{MediaAll, MediaNone} {
+-			framed, err := scanned.Frame(LegOptions{Media: mode, CapSingleToken: true, RequestID: "x"})
+-			require.NoError(t, err)
+-			got := decodeRequestFrame(t, framed)
+-			unknown := got.ProtoReflect().GetUnknown()
+-			var nums []protowire.Number
+-			for len(unknown) > 0 {
+-				num, wt, n := protowire.ConsumeTag(unknown)
+-				m := protowire.ConsumeFieldValue(num, wt, unknown[n:])
+-				nums = append(nums, num)
+-				unknown = unknown[n+m:]
+-			}
+-			require.Equal(t, []protowire.Number{99, 100, 101}, nums, "mode %d", mode)
+-		}
+-	})
+-
+-	t.Run("unknown media mode", func(t *testing.T) {
+-		scanned, err := ScanGenerateRequest(mustMarshal(t, orig))
++		framed, err := scanned.Frame(LegOptions{CapSingleToken: true, RequestID: "x"})
+ 		require.NoError(t, err)
+-		_, err = scanned.FrameSegments(LegOptions{Media: MediaMode(2)})
+-		require.Error(t, err)
++		got := decodeRequestFrame(t, framed)
++		unknown := got.ProtoReflect().GetUnknown()
++		var nums []protowire.Number
++		for len(unknown) > 0 {
++			num, wt, n := protowire.ConsumeTag(unknown)
++			m := protowire.ConsumeFieldValue(num, wt, unknown[n:])
++			nums = append(nums, num)
++			unknown = unknown[n+m:]
++		}
++		require.Equal(t, []protowire.Number{99, 100, 101}, nums)
+ 	})
+ 
+ 	t.Run("bad transfer params", func(t *testing.T) {
+@@ -969,7 +958,7 @@ func TestFrameSegmentsPreparedPrompt(t *testing.T) {
+ 			segs, err := req.FrameSegments(tc.opts)
+ 			require.NoError(t, err)
+ 			// FrameSegments leaves req unchanged for later legs.
+-			fallback, err := req.Frame(LegOptions{Media: MediaAll})
++			fallback, err := req.Frame(LegOptions{})
+ 			require.NoError(t, err)
+ 			requireProtoEqual(t, base, decodeRequestFrame(t, fallback))
+ 			frame, err := req.Frame(tc.opts)
+@@ -1000,18 +989,17 @@ func TestFrameSegmentsPreparedPromptTooLarge(t *testing.T) {
+ func TestFrameSegmentsPreparedPromptInvalid(t *testing.T) {
+ 	ids, media := []byte{1}, [][]byte{mustMarshal(t, promptMediaItems()[0])}
+ 	tests := []struct {
+-		name string
+-		opts LegOptions
++		name     string
++		prepared PreparedPrompt
+ 	}{
+-		{name: "token_ids_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids}}},
+-		{name: "media_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{MediaBodies: media}}},
+-		{name: "media_none", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: media}, Media: MediaNone}},
++		{name: "token_ids_only", prepared: PreparedPrompt{TokenIDsPacked: ids}},
++		{name: "media_only", prepared: PreparedPrompt{MediaBodies: media}},
+ 	}
+ 	req, err := ScanGenerateRequest(nil)
+ 	require.NoError(t, err)
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			_, err := req.FrameSegments(tc.opts)
++			_, err := req.FrameSegments(LegOptions{PreparedPrompt: &tc.prepared})
+ 			require.Error(t, err)
+ 		})
+ 	}
+@@ -1033,7 +1021,7 @@ func TestFrameSegmentsMediaOverride(t *testing.T) {
+ 	}
+ 	require.NoError(t, scanned.SetMediaBodies(bodies))
+ 
+-	// MediaAll with overrides forwards the rewritten uuids.
++	// Frames carry the rewritten uuids.
+ 	framed, err := scanned.Frame(LegOptions{})
+ 	require.NoError(t, err)
+ 	want := cleanSample(t)
+@@ -1061,7 +1049,7 @@ func TestFrameSegmentsAllocations(t *testing.T) {
+ 
+ 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+ 		_, _ = req.FrameSegments(LegOptions{})
+-	}), 2.0, "MediaAll without KV: segments slice plus scratch buffer")
++	}), 2.0, "client media without KV: segments slice plus scratch buffer")
+ 
+ 	kv := nixlPrefillKV()
+ 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+@@ -1069,8 +1057,8 @@ func TestFrameSegmentsAllocations(t *testing.T) {
+ 	}), 2.0, "6-key NIXL KV map: segments slice plus scratch buffer")
+ 
+ 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+-		_, _ = req.FrameSegments(LegOptions{Media: MediaNone, RequestID: "override"})
+-	}), 2.0, "MediaNone with request id override")
++		_, _ = req.FrameSegments(LegOptions{RequestID: "override"})
++	}), 2.0, "request id override")
+ 
+ 	prepared := &PreparedPrompt{TokenIDsPacked: []byte{1, 2}, MediaBodies: [][]byte{mustMarshal(t, promptMediaItems()[0])}}
+ 	preparedKV := LegOptions{PreparedPrompt: prepared, CapSingleToken: true, KVTransferParams: kv}
+@@ -1998,11 +1986,10 @@ func BenchmarkFrameSegments(b *testing.B) {
+ 		name string
+ 		opts LegOptions
+ 	}{
+-		{"decode/MediaNone/NoKV", LegOptions{Media: MediaNone}},
+-		{"encode/MediaAll/EC", LegOptions{CapSingleToken: true, ECTransferParams: map[string]any{"ec": map[string]any{"keys": []string{"a", "b"}}}}},
++		{"encode/EC", LegOptions{CapSingleToken: true, ECTransferParams: map[string]any{"ec": map[string]any{"keys": []string{"a", "b"}}}}},
+ 		{"prefill/PreparedPrompt/NIXL", LegOptions{CapSingleToken: true, PreparedPrompt: prepared, KVTransferParams: nixlPrefillKV()}},
+-		{"decode/MediaNone/NIXL", LegOptions{Media: MediaNone, KVTransferParams: nixlDecodeKV}},
+-		{"passthrough/MediaAll/RequestID", LegOptions{RequestID: "sidecar-uuid"}},
++		{"decode/NIXL", LegOptions{KVTransferParams: nixlDecodeKV}},
++		{"passthrough/RequestID", LegOptions{RequestID: "sidecar-uuid"}},
+ 	}
+ 	for _, tc := range cases {
+ 		b.Run(tc.name, func(b *testing.B) {
+diff --git a/pkg/coordinator/server/vllm_grpc_parse_test.go b/pkg/coordinator/server/vllm_grpc_parse_test.go
+index 24d7c9226..a1570299f 100644
+--- a/pkg/coordinator/server/vllm_grpc_parse_test.go
++++ b/pkg/coordinator/server/vllm_grpc_parse_test.go
+@@ -137,7 +137,7 @@ func TestServeVLLMGRPC_SanitizesOriginalBodyAndLogsFieldNamesOnly(t *testing.T)
+ 
+ 			vllmReq, ok := step.captured.GRPC.(*pipeline.VLLMGRPCRequest)
+ 			require.True(t, ok)
+-			built, buildErr := vllmReq.Req.Frame(vllmwire.LegOptions{Media: vllmwire.MediaAll})
++			built, buildErr := vllmReq.Req.Frame(vllmwire.LegOptions{})
+ 			require.NoError(t, buildErr)
+ 			var gotBuilt vllmpb.GenerateRequest
+ 			require.NoError(t, proto.Unmarshal(built[grpcframe.HeaderLen:], &gotBuilt))
+diff --git a/pkg/coordinator/steps/vllm_grpc.go b/pkg/coordinator/steps/vllm_grpc.go
+index 0f2b5b0b6..736745ed7 100644
+--- a/pkg/coordinator/steps/vllm_grpc.go
++++ b/pkg/coordinator/steps/vllm_grpc.go
+@@ -217,10 +217,7 @@ type vllmUnaryResult struct {
+ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
+ 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
+ 
+-	// A served probe is the final answer, so it carries the media.
+-	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
+-		Media: vllmwire.MediaAll,
+-	})
++	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{})
+ 	if err != nil {
+ 		return fmt.Errorf("%s: build GenerateRequest: %w", ConditionalDecodeStepName, err)
+ 	}
+@@ -324,7 +321,6 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
+ 
+ 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
+ 		CapSingleToken:        true,
+-		Media:                 vllmwire.MediaAll,
+ 		RequestPromptTokenIDs: true,
+ 		RequestPromptMedia:    true,
+ 	})
+@@ -400,7 +396,7 @@ func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipel
+ 		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
+ 		prompt = nil
+ 	}
+-	return vllmwire.LegOptions{Media: vllmwire.MediaAll, PreparedPrompt: prompt, ECTransferParams: params}, nil
++	return vllmwire.LegOptions{PreparedPrompt: prompt, ECTransferParams: params}, nil
+ }
+ 
+ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
+@@ -475,7 +471,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
+ 		return fmt.Errorf("decode: vLLM gRPC Generate does not support %s connector", kv.SGLang)
+ 	}
+ 
+-	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
++	var opts vllmwire.LegOptions
+ 	if reqCtx.PrefillRan {
+ 		// Do not attach ec_transfer_params: kv-offloading uses remote_prefiller
+ 		// rather than do_remote_prefill and would otherwise also run EC lookup.
+diff --git a/pkg/coordinator/steps/vllm_grpc_test.go b/pkg/coordinator/steps/vllm_grpc_test.go
+index bff06e47a..988dfd130 100644
+--- a/pkg/coordinator/steps/vllm_grpc_test.go
++++ b/pkg/coordinator/steps/vllm_grpc_test.go
+@@ -549,7 +549,7 @@ func TestVLLMGRPC_FullMediaWithoutEncode(t *testing.T) {
+ 		require.Len(t, probeReq.GetMedia(), 2)
+ 		require.Equal(t, []byte("ipc-tensor-payload"), probeReq.GetMedia()[0].GetFeatures().GetKwargs())
+ 		require.Equal(t, []byte("raw-pixel-payload"), probeReq.GetMedia()[1].GetRawBytes())
+-		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve MediaAll")
++		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve all media")
+ 		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
+ 	})
+ }
+@@ -645,7 +645,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T)
+ 	prefillAllocs := testing.AllocsPerRun(100, func() {
+ 		segs, err := req.FrameSegments(vllmwire.LegOptions{
+ 			CapSingleToken:   true,
+-			Media:            vllmwire.MediaAll,
+ 			KVTransferParams: nixlKV,
+ 		})
+ 		if err != nil || len(segs) == 0 {
+@@ -654,7 +653,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T)
+ 	})
+ 	decodeAllocs := testing.AllocsPerRun(100, func() {
+ 		segs, err := req.FrameSegments(vllmwire.LegOptions{
+-			Media:            vllmwire.MediaAll,
+ 			KVTransferParams: nixlKV,
+ 		})
+ 		if err != nil || len(segs) == 0 {
+diff --git a/pkg/epp/engine/usage_salvage.go b/pkg/epp/engine/usage_salvage.go
+index 312eeeb39..b361d0811 100644
+--- a/pkg/epp/engine/usage_salvage.go
++++ b/pkg/epp/engine/usage_salvage.go
+@@ -30,8 +30,9 @@ import (
+ 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+ )
+ 
+-// maxSalvageObjectBytes caps the usage object collected from a dropped line.
+-// Every wire format reports a flat token block well below this size.
++// maxSalvageObjectBytes caps the retained bytes of a usage object collected
++// from a dropped line. Array contents inside the object are skipped, so they
++// do not count toward the cap.
+ const maxSalvageObjectBytes = 64 << 10
+ 
+ // salvageDroppedSSELine feeds the bytes of an SSE line dropped for exceeding
+@@ -96,6 +97,7 @@ type usageSalvager struct {
+ 	objInString bool
+ 	objEscape   bool
+ 	objDepth    int
++	objArrays   int
+ 	last        *fwkrequest.Usage
+ }
+ 
+@@ -178,7 +180,7 @@ func (s *usageSalvager) step(c byte) {
+ 		case '{':
+ 			s.obj = s.obj[:0]
+ 			s.obj = append(s.obj, c)
+-			s.objInString, s.objEscape, s.objDepth = false, false, 1
++			s.objInString, s.objEscape, s.objDepth, s.objArrays = false, false, 1, 0
+ 			s.state = scanCollect
+ 		case '"':
+ 			// Enter the string so its closing quote stays in phase.
+@@ -191,9 +193,13 @@ func (s *usageSalvager) step(c byte) {
+ 			s.step(c)
+ 		}
+ 	case scanCollect:
+-		s.obj = append(s.obj, c)
++		inArray := s.objArrays > 0
+ 		s.trackUsageValue(c)
++		if !inArray || s.objArrays == 0 {
++			s.obj = append(s.obj, c)
++		}
+ 		if s.objDepth == 0 {
++			s.objArrays = 0
+ 			if usage := s.decode(s.obj); usage != nil {
+ 				s.last = usage
+ 			}
+@@ -208,11 +214,14 @@ func (s *usageSalvager) step(c byte) {
+ 		if s.objDepth == 0 {
+ 			s.objInString = false
+ 			s.objEscape = false
++			s.objArrays = 0
+ 			s.state = scanOutsideString
+ 		}
+ 	}
+ }
+ 
++// trackUsageValue updates string, brace, and array-bracket depth for one byte
++// inside a usage value. The caller owns when the value ends.
+ func (s *usageSalvager) trackUsageValue(c byte) {
+ 	switch {
+ 	case s.objEscape:
+@@ -225,6 +234,12 @@ func (s *usageSalvager) trackUsageValue(c byte) {
+ 		s.objDepth++
+ 	case !s.objInString && c == '}':
+ 		s.objDepth--
++	case !s.objInString && c == '[':
++		s.objArrays++
++	case !s.objInString && c == ']':
++		if s.objArrays > 0 {
++			s.objArrays--
++		}
+ 	}
+ }
+ 
+diff --git a/pkg/epp/engine/usage_salvage_test.go b/pkg/epp/engine/usage_salvage_test.go
+index 2c212459e..cb2285131 100644
+--- a/pkg/epp/engine/usage_salvage_test.go
++++ b/pkg/epp/engine/usage_salvage_test.go
+@@ -185,12 +185,14 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	pad := strings.Repeat("x", maxSSELineBytes)
++	entry := `[-0.6931471805599453,100000,"tok\"\\]["]`
++	logprobs := strings.Repeat(entry+`,`, 2000) + entry
+ 	small := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+-	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"length"}}}` + "\n\n"
++	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"length"}}}` + "\n\n"
+ 	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
+ 		`data: {"text":"x","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n"
+ 
+-	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
++	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"stop"}}}` + "\n\n"
+ 
+ 	for name, stream := range map[string]string{
+ 		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
+@@ -277,6 +279,75 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
+ 			name: "nested_under_response",
+ 			line: `data: {"response":{"meta_info":{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}}`,
+ 		},
++		{
++			name: "arrays_before_counts",
++			line: `data: {"meta_info":{"input_token_logprobs":[[-0.5,10,"a"],[null,11,"b"]],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6},
++		},
++		{
++			name: "counts_then_arrays_then_cached",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"output_token_logprobs":[[-0.5,10,"a"],[-0.25,11,"b"]],"output_top_logprobs":[[[0.1,12]]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "arrays_with_fake_counts_and_escapes",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[["{\"meta_info\":{\"prompt_tokens\":999}}"],["\"prompt_tokens\":999"],["\\]"],["[\"x\\\"]"],["{\"a\":[1,2]}"]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "nested_arrays_and_objects_in_arrays",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_top_logprobs":[[{"a":[1,2]},{"prompt_tokens":999,"foo":{"bar":[3,4]}}]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "repeated_empty_arrays",
++			line: `data: {"meta_info":{"a":[],"b":[],"prompt_tokens":5,"c":[],"completion_tokens":1,"d":[],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "malformed_balanced_array_yields_counts",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[1,],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "arrays_with_finish_reason_null",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10]],"finish_reason":null}}`,
++		},
++		{
++			name: "arrays_missing_finish_reason",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10]]}}`,
++		},
++		{
++			name: "arrays_without_counts",
++			line: `data: {"meta_info":{"input_token_logprobs":[[-0.5,10]],"finish_reason":{"type":"stop"}}}`,
++		},
++		{
++			name: "nested_fake_counts_inside_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}},"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "array_wrapped_meta_info",
++			line: `data: {"meta_info":[{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}]}`,
++		},
++		{
++			name: "metadata_usage_inside_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"usage":{"prompt_tokens":99,"completion_tokens":99},"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6},
++		},
++		{
++			name: "escaped_meta_info_in_text",
++			line: `data: {"text":"\"meta_info\":{\"prompt_tokens\":999,\"completion_tokens\":999,\"finish_reason\":{\"type\":\"stop\"}}"}`,
++		},
++		{
++			name: "nested_debug_meta_info",
++			line: `data: {"text":"x","debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}}}`,
++		},
++		{
++			name: "metadata_usage_with_real_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}},"metadata":{"usage":{"prompt_tokens":99,"completion_tokens":99}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 37, CompletionTokens: 8, TotalTokens: 45},
++		},
+ 	}
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+@@ -590,3 +661,133 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
+ 	assert.Equal(t, 999, reqCtx.Usage.CompletionTokens)
+ 	assert.Equal(t, 1998, reqCtx.Usage.TotalTokens)
+ }
++
++func TestOversizedSGLangUsageLineWithLogprobsSalvaged(t *testing.T) {
++	t.Parallel()
++
++	deps := SessionDeps{
++		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
++		Director:       &noopDirector{},
++	}
++	reqCtx := &Session{
++		deps: &deps,
++		RequestContext: requestcontrol.RequestContext{
++			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
++			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
++			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
++		},
++	}
++	pad := strings.Repeat("x", maxSSELineBytes)
++	entry := `[-0.6931471805599453,100000,"tok\"\\][",{"nested":[1,2],"prompt_tokens":999}]`
++	logprobs := strings.Repeat(entry+`,`, 1500) + entry
++	meta := `{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"input_token_logprobs":[` + logprobs + `],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"finish_reason":{"type":"stop"}}`
++	stream := `data: {"text":"` + pad + `","meta_info":` + meta + `}` + "\n\ndata: [DONE]\n\n"
++	require.Greater(t, len(meta), maxSalvageObjectBytes)
++	require.Greater(t, len(stream), maxSSELineBytes)
++
++	idxTok := strings.Index(stream, `tok`)
++	require.Greater(t, idxTok, maxSSELineBytes/2)
++	cuts := []int{0, maxSSELineBytes / 2, idxTok + 2, idxTok + 20, idxTok + 30, len(stream)}
++	for i := 0; i < len(cuts)-1; i++ {
++		reqCtx.handleResponseBody(t.Context(), []byte(stream[cuts[i]:cuts[i+1]]), i == len(cuts)-2)
++	}
++
++	assert.Equal(t, fwkrequest.Usage{
++		PromptTokens:       37,
++		CompletionTokens:   8,
++		TotalTokens:        45,
++		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
++	}, reqCtx.Usage)
++}
++
++func TestOversizedSGLangScalarMetaInfoOverCapSkipped(t *testing.T) {
++	t.Parallel()
++
++	reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
++	line := `data: {"meta_info":{"id":"` + strings.Repeat("i", maxSalvageObjectBytes+32) +
++		`","prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}`
++	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line), true)
++	assert.Nil(t, reqCtx.salvagedUsage)
++}
++
++func TestSalvageMalformedSGLangObjectKeepsOuterState(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name string
++		line string
++		want *fwkrequest.Usage
++	}{
++		{
++			name: "unbalanced_close_brace_in_array",
++			line: `data: {"meta_info":{"a":[},"text":"x"}`,
++		},
++		{
++			name: "unbalanced_close_brace_in_array_then_valid_meta_info",
++			line: `data: {"meta_info":{"a":[},"meta_info":{"prompt_tokens":7,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 2, TotalTokens: 9},
++		},
++		{
++			name: "stray_close_bracket_at_zero_array_depth",
++			line: `data: {"meta_info":{"prompt_tokens":5,"a":],"completion_tokens":1,"finish_reason":{"type":"stop"}}}`,
++		},
++		{
++			name: "stray_close_bracket_then_valid_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,"a":]},"meta_info":{"prompt_tokens":9,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11},
++		},
++		{
++			name: "unclosed_array",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10,"a"`,
++		},
++		{
++			name: "malformed_object_then_valid_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,]}, "meta_info":{"prompt_tokens":9,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11},
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
++			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
++			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
++		})
++	}
++}
++
++func TestSalvageTruncatedSGLangArrayAtEndOfStream(t *testing.T) {
++	t.Parallel()
++
++	reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
++	line := `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10,"a"`
++	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line[:50]), false)
++	require.Nil(t, reqCtx.salvagedUsage)
++	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line[50:]), true)
++	assert.Nil(t, reqCtx.salvagedUsage)
++}
++
++func TestSGLangLogprobsUsageUnderLimit(t *testing.T) {
++	t.Parallel()
++
++	parser := sglanghttp.NewSGLangHTTPParser()
++	meta := `{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"input_token_logprobs":[[-0.5,10,"a\"b]c"],[null,11,[1,2,{"x":1}]]],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"finish_reason":{"type":"stop"}}`
++	want := &fwkrequest.Usage{
++		PromptTokens:       37,
++		CompletionTokens:   8,
++		TotalTokens:        45,
++		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
++	}
++
++	stream := []byte(`data: {"text":"hi","meta_info":` + meta + `}` + "\n\ndata: [DONE]\n\n")
++	got, err := parser.ParseResponse(t.Context(), stream, map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}, true)
++	require.NoError(t, err)
++	require.NotNil(t, got)
++	assert.Equal(t, want, got.Usage)
++
++	body := []byte(`{"text":"hi","meta_info":` + meta + `}`)
++	got, err = parser.ParseResponse(t.Context(), body, nil, true)
++	require.NoError(t, err)
++	require.NotNil(t, got)
++	assert.Equal(t, want, got.Usage)
++}
+diff --git a/pkg/sidecar/proxy/vllm_grpc.go b/pkg/sidecar/proxy/vllm_grpc.go
+index 1609d613c..e3e631f3d 100644
+--- a/pkg/sidecar/proxy/vllm_grpc.go
++++ b/pkg/sidecar/proxy/vllm_grpc.go
+@@ -110,7 +110,6 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
+ 		return r, false
+ 	}
+ 	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: params,
+ 	})
+ 	if !ok {
+@@ -167,9 +166,7 @@ func (s *Server) prepareVLLMGRPCP2PSource(
+ // rebuildSanitizedVLLMGRPCRequest clones r over a clean frame without client
+ // transfer params when a decoder-only request bypasses P2P source pull.
+ func (s *Server) rebuildSanitizedVLLMGRPCRequest(w http.ResponseWriter, r *http.Request, req *vllmwire.Request) (*http.Request, bool) {
+-	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{
+-		Media: vllmwire.MediaAll,
+-	})
++	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{})
+ 	if !ok {
+ 		return r, false
+ 	}
+@@ -467,7 +464,6 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
+ 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
+ 		RequestID:        uuidStr,
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   l.p2p.preparedPrompt,
+ 		KVTransferParams: prefillKV,
+ 		ECTransferParams: l.p2p.ecParams,
+@@ -562,7 +558,6 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
+ 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
+ 		RequestID:        uuidStr,
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   prepared,
+ 		KVTransferParams: kvParams,
+ 	})
+@@ -659,7 +654,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
+ 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 			RequestID:        uuidStr,
+ 			CapSingleToken:   true,
+-			Media:            vllmwire.MediaAll,
+ 			PreparedPrompt:   p2p.preparedPrompt,
+ 			KVTransferParams: prefillKV,
+ 			ECTransferParams: p2p.ecParams,
+@@ -670,7 +664,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
+ 		dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 			RequestID:        uuidStr,
+ 			CapSingleToken:   false,
+-			Media:            vllmwire.MediaAll,
+ 			KVTransferParams: decodeKV,
+ 		})
+ 		if !dok {
+@@ -709,7 +702,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request,
+ 
+ 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		KVTransferParams: prefillKV,
+ 		ECTransferParams: p2p.ecParams,
+@@ -719,7 +711,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request,
+ 	}
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: decodeKV,
+ 	})
+ 	if !dok {
+@@ -827,7 +818,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
+ 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:        reqIDOverride,
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		KVTransferParams: prefillKV,
+ 		ECTransferParams: p2p.ecParams,
+@@ -838,7 +828,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:        reqIDOverride,
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: decodeKV,
+ 	})
+ 	if !dok {
+@@ -870,7 +859,6 @@ func (s *Server) decodeWithP2PSourceVLLMGRPC(w http.ResponseWriter, r *http.Requ
+ 
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		KVTransferParams: decodeKV,
+ 		ECTransferParams: p2p.ecParams,
+@@ -899,7 +887,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
+ 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:        reqIDOverride,
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		ECTransferParams: p2p.ecParams,
+ 	})
+@@ -909,7 +896,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:      reqIDOverride,
+ 		CapSingleToken: false,
+-		Media:          vllmwire.MediaAll,
+ 	})
+ 	if !dok {
+ 		return
+@@ -1016,7 +1002,6 @@ func (s *Server) fanoutVLLMEncoder(
+ 			CapSingleToken:        true,
+ 			RequestPromptTokenIDs: true,
+ 			RequestPromptMedia:    true,
+-			Media:                 vllmwire.MediaAll,
+ 			ECTransferParams:      ecParams,
+ 		})
+ 		if err != nil {
+@@ -1563,7 +1548,6 @@ func (s *Server) runVLLMGRPCPDPipeline(
+ 
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, pdRequest, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		ECTransferParams: p2p.ecParams,
+ 	})
+diff --git a/pkg/sidecar/proxy/vllm_grpc_test.go b/pkg/sidecar/proxy/vllm_grpc_test.go
+index 8de2d25e3..17988d8d2 100644
+--- a/pkg/sidecar/proxy/vllm_grpc_test.go
++++ b/pkg/sidecar/proxy/vllm_grpc_test.go
+@@ -189,7 +189,6 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
+ 	opts := vllmwire.LegOptions{
+ 		RequestID:        "req-override-1",
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: map[string]any{"do_remote_decode": true, "do_remote_prefill": false},
+ 	}
+ 
+@@ -232,9 +231,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
+ 	assert.Equal(t, "img-1", decodedLeg.GetMedia()[0].GetUuid())
+ 
+ 	segAllocs := testing.AllocsPerRun(100, func() {
+-		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{
+-			Media: vllmwire.MediaAll,
+-		})
++		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{})
+ 		if buildErr != nil {
+ 			t.Fatal(buildErr)
+ 		}
+@@ -991,7 +988,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
+ 	require.Len(t, calls[0].Request.GetMedia(), 1)
+ 	assert.Equal(t, []byte("src-pixels"), calls[0].Request.GetMedia()[0].GetRawBytes())
+ 
+-	// Rejected source must be completely absent while MediaAll stays intact.
++	// Rejected source must be completely absent while all media stays intact.
+ 	assert.Equal(t, "s2", calls[1].Request.GetKv().GetCacheSalt())
+ 	assert.Nil(t, calls[1].Request.GetKv().GetKvTransferParams())
+ 	require.Len(t, calls[1].Request.GetMedia(), 1)

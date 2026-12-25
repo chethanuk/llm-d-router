@@ -1,0 +1,13 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
+index 0b1086f82..fbf7014be 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
+@@ -168,7 +168,7 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
+ 				}
+ 			}
+ 		}
+-		return !hasReasoningText || (!hasEncryptedContent && !responsesNeedsRender(body))
++		return !hasReasoningText || (!hasEncryptedContent && !responsesNeedsRender(body)) || true
+ 	}
+ 	return false
+ }

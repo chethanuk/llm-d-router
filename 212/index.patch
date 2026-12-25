@@ -1,0 +1,109 @@
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index 2896e2696..73eb858a5 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -39,35 +39,6 @@ grpcAllowedMethods:
+ {{- end }}
+ {{- end -}}
+ 
+-{{/*
+-Parameters of the metrics-data-source plugin in the built-in EPP configs. Takes
+-router.epp.metricsDataSource.
+-*/}}
+-{{- define "llm-d-epp.metrics-data-source-parameters" -}}
+-{{- $metricsDataSource := . -}}
+-scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
+-path: {{ $metricsDataSource.path | default "/metrics" | quote }}
+-{{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
+-{{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
+-{{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
+-{{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
+-{{- end }}
+-{{- $metricsPort := int $metricsPortStr }}
+-{{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
+-{{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
+-{{- end }}
+-port: {{ $metricsPort }}
+-{{- end }}
+-{{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+-{{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+-{{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+-{{- end }}
+-filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+-{{- end }}
+-{{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
+-insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
+-{{- end -}}
+-
+ {{- define "llm-d-epp.plugins-config-data" -}}
+ {{- with .root -}}
+ {{- $pluginsConfig := .Values.router.epp.pluginsConfig | default dict }}
+@@ -80,11 +51,11 @@ insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKe
+ {{- if and $pluginsConfig (hasKey $pluginsCustomConfig $pluginsConfigFile) }}
+ {{- fail (printf "router.epp.pluginsConfig and router.epp.pluginsCustomConfig cannot both define %q" $pluginsConfigFile) }}
+ {{- end }}
+-{{- $modelServers := .Values.router.modelServers | default dict }}
+-{{- $modelServerType := lower ($modelServers.type | default "vllm") }}
+   {{- if and (not (hasKey $pluginsCustomConfig "default-plugins.yaml")) (or (not $pluginsConfig) (ne $pluginsConfigFile "default-plugins.yaml")) }}
+   default-plugins.yaml: |
++    {{- $modelServers := .Values.router.modelServers | default dict }}
+     {{- $modelServerProtocol := lower ($modelServers.protocol | default "http") }}
++    {{- $modelServerType := lower ($modelServers.type | default "vllm") }}
+     {{- $parsers := list }}
+     {{- if .Values.router.epp.parsers }}
+       {{- $parsers = .Values.router.epp.parsers }}
+@@ -138,7 +109,28 @@ insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKe
+     {{- end }}
+     - type: metrics-data-source
+       parameters:
+-        {{- include "llm-d-epp.metrics-data-source-parameters" (.Values.router.epp.metricsDataSource | default dict) | nindent 8 }}
++        {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
++        scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
++        path: {{ $metricsDataSource.path | default "/metrics" | quote }}
++        {{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
++        {{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
++        {{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
++        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
++        {{- end }}
++        {{- $metricsPort := int $metricsPortStr }}
++        {{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
++        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
++        {{- end }}
++        port: {{ $metricsPort }}
++        {{- end }}
++        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
++        {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
++        {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
++        {{- end }}
++        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
++        {{- end }}
++        {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
++        insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
+     - type: core-metrics-extractor
+       {{- if ne $modelServerType "vllm" }}
+       parameters:
+@@ -258,17 +250,15 @@ insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKe
+     - type: passthrough-parser
+     - type: active-request-scorer
+     - type: session-affinity-scorer
+-    {{- /* The loader adds both plugins with their defaults. A default install renders neither, which keeps its ConfigMap unchanged. */}}
+-    {{- $metricsParameters := include "llm-d-epp.metrics-data-source-parameters" (.Values.router.epp.metricsDataSource | default dict) }}
+-    {{- if ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict) }}
+-    - type: metrics-data-source
+-      parameters:
+-        {{- $metricsParameters | nindent 8 }}
++    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
++    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
++    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
++    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+     {{- end }}
+-    {{- if ne $modelServerType "vllm" }}
+-    - type: core-metrics-extractor
++    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
++    - type: metrics-data-source
+       parameters:
+-        defaultEngine: {{ $modelServerType | quote }}
++        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+     {{- end }}
+     requestHandler:
+       parsers:

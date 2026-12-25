@@ -1,0 +1,98 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go b/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go
+index c216a515a..e32ed8b95 100644
+--- a/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/traffic_split_test.go
+@@ -24,6 +24,7 @@ import (
+ 	"testing"
+ 
+ 	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/types"
+ 
+ 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+ 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+@@ -355,6 +356,85 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
+ 	}
+ }
+ 
++func TestReconfigureAddsAndRemovesSplit(t *testing.T) {
++	noSplit := validConfig()
++	noSplit.RevisionGating.Mode = GatingModeMaxRole
++	split := splitConfig(map[string]float64{"canary": 5})
++	tests := []struct {
++		name    string
++		start   Config
++		reloads []Config
++	}{
++		{"no_split", noSplit, nil},
++		{"split_added", noSplit, []Config{split}},
++		{"split_removed", split, []Config{noSplit}},
++		{"split_added_then_removed", noSplit, []Config{split, noSplit}},
++		{"split_removed_then_added", split, []Config{noSplit, split}},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			screener := newTestScreener(test.start)
++			seedSplitPods(t, screener, 4, 2)
++			final := test.start
++			for _, config := range test.reloads {
++				apply, err := screener.PrepareReconfigure(reconfigureParams(t, config))
++				if err != nil {
++					t.Fatal(err)
++				}
++				apply()
++				final = config
++			}
++			hasSplit := final.RevisionGating.TrafficSplit != nil
++			check := func(when string, canary int) {
++				t.Helper()
++				want := float64(canary) / float64(4+canary)
++				if hasSplit {
++					want = 0.05
++				}
++				if got := canaryShare(t, screener, splitCandidates(4, canary), nil); math.Abs(got-want) > 0.02 {
++					t.Fatalf("%s: canary share %.3f, want %.3f", when, got, want)
++				}
++				// Only a split reads the class map, so without one it stays nil.
++				if classes := screener.distributionSnapshot().classes; (classes != nil) != hasSplit {
++					t.Fatalf("%s: classes = %#v with trafficSplit configured = %t", when, classes, hasSplit)
++				}
++			}
++			check("after reload", 2)
++			// Two more canary Pods change the Pod-count share, not the split share.
++			seedSplitPods(t, screener, 4, 4)
++			check("after a Pod update", 4)
++		})
++	}
++}
++
++func BenchmarkRebuildDistribution(b *testing.B) {
++	noSplit := validConfig()
++	noSplit.RevisionGating.Mode = GatingModeMaxRole
++	for _, bench := range []struct {
++		name   string
++		config Config
++	}{
++		{"no_split", noSplit},
++		{"split", splitConfig(map[string]float64{"canary": 5})},
++	} {
++		b.Run(bench.name, func(b *testing.B) {
++			screener := newTestScreener(bench.config)
++			for i := range 16 {
++				class := []string{"stable", "canary"}[i%2]
++				role := []string{"prefill", "decode"}[i/2%2]
++				pod := classPod(fmt.Sprintf("pod-%d", i), class+"-rev", role, class)
++				screener.pods[types.NamespacedName{Namespace: testNS, Name: pod.Name}] = podInfo{
++					revision: class + "-rev", role: role, labels: pod.Labels, ready: true,
++				}
++			}
++			b.ReportAllocs()
++			for b.Loop() {
++				screener.rebuildDistributionLocked()
++			}
++		})
++	}
++}
++
+ func TestReconfigureRefusesOtherFields(t *testing.T) {
+ 	screener := newTestScreener(splitConfig(map[string]float64{"canary": 5}))
+ 	other := splitConfig(map[string]float64{"canary": 5})

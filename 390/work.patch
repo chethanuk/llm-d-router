@@ -1,0 +1,13 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+index 768989dbc..9aed50669 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+@@ -84,7 +84,7 @@ func (s *placementState) OnEvicted(requestID string, _ plugin.StateKey) {
+ 	if !s.claimCompletion() {
+ 		return
+ 	}
+-	go s.producer.completePlacements(requestID, s.placements, outcomeUnknown)
++	go s.producer.completePlacements(requestID, s.placements, outcomeFailed)
+ }
+ 
+ func (s *placementState) complete(requestID string, outcome placementOutcome) {

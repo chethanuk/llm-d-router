@@ -1,0 +1,308 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache.go
+index f3dbf7d94..966773958 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache.go
+@@ -36,8 +36,6 @@ type cacheEntry struct {
+ 	item            attrmm.MatchItem
+ 	references      map[string]struct{}
+ 	freeableElement *list.Element
+-	// keep is set once a request that used the item ends without failing.
+-	keep bool
+ }
+ 
+ func newPodCache(capacity int) *podCache {
+@@ -77,24 +75,17 @@ func (c *podCache) acquire(requestID string, item attrmm.MatchItem) bool {
+ }
+ 
+ // release removes one request reference. Once the last reference is gone, the
+-// entry becomes the most recently used reclaimable item, or is dropped when
+-// every request that used it failed.
+-func (c *podCache) release(requestID, hash string, failed bool) {
++// entry becomes the most recently used reclaimable item.
++func (c *podCache) release(requestID, hash string) {
+ 	entry, ok := c.entries[hash]
+ 	if !ok {
+ 		return
+ 	}
+ 	delete(entry.references, requestID)
+-	if !failed {
+-		entry.keep = true
+-	}
+ 	if len(entry.references) != 0 || entry.freeableElement != nil {
+ 		return
+ 	}
+ 	entry.freeableElement = c.freeable.PushBack(hash)
+-	if !entry.keep {
+-		c.remove(entry.freeableElement)
+-	}
+ }
+ 
+ // commit records an encoder output that completed without a prior cache hit.
+@@ -102,7 +93,6 @@ func (c *podCache) release(requestID, hash string, failed bool) {
+ // finished by the time it is committed.
+ func (c *podCache) commit(item attrmm.MatchItem) bool {
+ 	if entry, ok := c.entries[item.Hash]; ok {
+-		entry.keep = true
+ 		if len(entry.references) == 0 {
+ 			if entry.freeableElement != nil {
+ 				c.freeable.MoveToBack(entry.freeableElement)
+@@ -117,7 +107,7 @@ func (c *podCache) commit(item attrmm.MatchItem) bool {
+ 	if !c.makeRoom(item.Size) {
+ 		return false
+ 	}
+-	entry := &cacheEntry{item: item, references: make(map[string]struct{}), keep: true}
++	entry := &cacheEntry{item: item, references: make(map[string]struct{})}
+ 	entry.freeableElement = c.freeable.PushBack(item.Hash)
+ 	c.entries[item.Hash] = entry
+ 	c.used += item.Size
+@@ -143,18 +133,16 @@ func (c *podCache) makeRoom(size int) bool {
+ 	}
+ 
+ 	for c.used+size > c.capacity {
+-		c.remove(c.freeable.Front())
++		element := c.freeable.Front()
++		hash := element.Value.(string)
++		entry := c.entries[hash]
++		c.freeable.Remove(element)
++		delete(c.entries, hash)
++		c.used -= entry.item.Size
+ 	}
+ 	return true
+ }
+ 
+-// remove drops the unreferenced entry that element stands for.
+-func (c *podCache) remove(element *list.Element) {
+-	hash := c.freeable.Remove(element).(string)
+-	c.used -= c.entries[hash].item.Size
+-	delete(c.entries, hash)
+-}
+-
+ func (c *podCache) contains(hash string) bool {
+ 	_, ok := c.entries[hash]
+ 	return ok
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache_test.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache_test.go
+index 23dd86da2..892e432f8 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/cache_test.go
+@@ -37,11 +37,11 @@ func TestPodCacheEvictsByEmbeddingWeight(t *testing.T) {
+ 		{requestID: "request-c", item: matchItem("c", 64)},
+ 	} {
+ 		require.True(t, cache.acquire(tc.requestID, tc.item))
+-		cache.release(tc.requestID, tc.item.Hash, false)
++		cache.release(tc.requestID, tc.item.Hash)
+ 	}
+ 
+ 	require.True(t, cache.acquire("request-d", matchItem("d", 512)))
+-	cache.release("request-d", "d", false)
++	cache.release("request-d", "d")
+ 
+ 	assert.False(t, cache.contains("a"))
+ 	assert.True(t, cache.contains("b"))
+@@ -55,9 +55,9 @@ func TestPodCacheDoesNotEvictReferencedEntries(t *testing.T) {
+ 	require.True(t, cache.acquire("active", matchItem("a", 512)))
+ 
+ 	require.True(t, cache.acquire("request-b", matchItem("b", 64)))
+-	cache.release("request-b", "b", false)
++	cache.release("request-b", "b")
+ 	require.True(t, cache.acquire("request-c", matchItem("c", 64)))
+-	cache.release("request-c", "c", false)
++	cache.release("request-c", "c")
+ 
+ 	require.True(t, cache.acquire("request-d", matchItem("d", 64)))
+ 
+@@ -70,15 +70,15 @@ func TestPodCacheDoesNotEvictReferencedEntries(t *testing.T) {
+ func TestPodCacheSharedReferencesBlockReclamation(t *testing.T) {
+ 	cache := newPodCache(512)
+ 	require.True(t, cache.acquire("request-1", matchItem("shared", 512)))
+-	cache.release("request-1", "shared", false)
++	cache.release("request-1", "shared")
+ 	require.True(t, cache.acquire("request-2", matchItem("shared", 512)))
+ 	require.True(t, cache.acquire("request-3", matchItem("shared", 512)))
+ 
+-	cache.release("request-2", "shared", false)
++	cache.release("request-2", "shared")
+ 	assert.False(t, cache.commit(matchItem("replacement", 512)))
+ 	assert.True(t, cache.contains("shared"))
+ 
+-	cache.release("request-3", "shared", false)
++	cache.release("request-3", "shared")
+ 	assert.True(t, cache.commit(matchItem("replacement", 512)))
+ 	assert.False(t, cache.contains("shared"))
+ 	assert.True(t, cache.contains("replacement"))
+@@ -87,12 +87,12 @@ func TestPodCacheSharedReferencesBlockReclamation(t *testing.T) {
+ func TestPodCacheHitRefreshesReclaimOrder(t *testing.T) {
+ 	cache := newPodCache(2)
+ 	require.True(t, cache.acquire("request-a", matchItem("a", 1)))
+-	cache.release("request-a", "a", false)
++	cache.release("request-a", "a")
+ 	require.True(t, cache.acquire("request-b", matchItem("b", 1)))
+-	cache.release("request-b", "b", false)
++	cache.release("request-b", "b")
+ 
+ 	require.True(t, cache.acquire("request-a-2", matchItem("a", 1)))
+-	cache.release("request-a-2", "a", false)
++	cache.release("request-a-2", "a")
+ 	require.True(t, cache.commit(matchItem("c", 1)))
+ 
+ 	assert.True(t, cache.contains("a"))
+@@ -113,8 +113,8 @@ func TestPodCacheReleaseIsIdempotent(t *testing.T) {
+ 	cache := newPodCache(1)
+ 	require.True(t, cache.acquire("request", matchItem("item", 1)))
+ 
+-	cache.release("request", "item", false)
+-	cache.release("request", "item", false)
++	cache.release("request", "item")
++	cache.release("request", "item")
+ 
+ 	assert.Equal(t, 1, cache.freeable.Len())
+ 	assert.Equal(t, 1, cache.used)
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+index 768989dbc..5716bfe70 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+@@ -19,7 +19,6 @@ package multimodal
+ import (
+ 	"context"
+ 	"sync/atomic"
+-	"weak"
+ 
+ 	"sigs.k8s.io/controller-runtime/pkg/log"
+ 
+@@ -32,24 +31,11 @@ import (
+ )
+ 
+ type podPlacement struct {
+-	// cache identifies one pod instance, because a replacement pod can reuse the
+-	// name. It is weak so that an open request does not keep a deleted pod's cache.
+-	cache    weak.Pointer[podCache]
++	pod      string
+ 	acquired []string
+ 	pending  []attrmm.MatchItem
+ }
+ 
+-// placementOutcome is what the producer learned about a routed request.
+-type placementOutcome int
+-
+-const (
+-	// outcomeUnknown is a request whose response was never seen. Its entries
+-	// stay, as reclaimable ones.
+-	outcomeUnknown placementOutcome = iota
+-	outcomeSucceeded
+-	outcomeFailed
+-)
+-
+ // placementState owns the references acquired for one routed request. The
+ // shared completion flag makes cleanup idempotent when response processing and
+ // PluginState eviction race.
+@@ -68,7 +54,7 @@ func (s *placementState) Clone() plugin.StateData {
+ 	placements := make([]podPlacement, len(s.placements))
+ 	for i := range s.placements {
+ 		placements[i] = podPlacement{
+-			cache:    s.placements[i].cache,
++			pod:      s.placements[i].pod,
+ 			acquired: append([]string(nil), s.placements[i].acquired...),
+ 			pending:  attrmm.CloneMatchItems(s.placements[i].pending),
+ 		}
+@@ -84,14 +70,14 @@ func (s *placementState) OnEvicted(requestID string, _ plugin.StateKey) {
+ 	if !s.claimCompletion() {
+ 		return
+ 	}
+-	go s.producer.completePlacements(requestID, s.placements, outcomeUnknown)
++	go s.producer.completePlacements(requestID, s.placements, false)
+ }
+ 
+-func (s *placementState) complete(requestID string, outcome placementOutcome) {
++func (s *placementState) complete(requestID string, commitPending bool) {
+ 	if !s.claimCompletion() {
+ 		return
+ 	}
+-	s.producer.completePlacements(requestID, s.placements, outcome)
++	s.producer.completePlacements(requestID, s.placements, commitPending)
+ }
+ 
+ func (s *placementState) claimCompletion() bool {
+@@ -143,8 +129,8 @@ func (p *Producer) acquirePlacements(requestID string, targets []scheduling.Endp
+ 		if metadata == nil {
+ 			continue
+ 		}
+-		cache := p.getOrCreatePodCache(metadata.ID.String())
+-		placement := podPlacement{cache: weak.Make(cache)}
++		placement := podPlacement{pod: metadata.ID.String()}
++		cache := p.getOrCreatePodCache(placement.pod)
+ 		for _, item := range items {
+ 			item = p.cacheItem(item)
+ 			if cache.acquire(requestID, item) {
+@@ -158,19 +144,19 @@ func (p *Producer) acquirePlacements(requestID string, targets []scheduling.Endp
+ 	return placements
+ }
+ 
+-func (p *Producer) completePlacements(requestID string, placements []podPlacement, outcome placementOutcome) {
++func (p *Producer) completePlacements(requestID string, placements []podPlacement, commitPending bool) {
+ 	p.mutex.Lock()
+ 	defer p.mutex.Unlock()
+ 
+ 	for _, placement := range placements {
+-		cache := placement.cache.Value()
+-		if cache == nil {
++		cache, ok := p.caches[placement.pod]
++		if !ok {
+ 			continue
+ 		}
+ 		for _, hash := range placement.acquired {
+-			cache.release(requestID, hash, outcome == outcomeFailed)
++			cache.release(requestID, hash)
+ 		}
+-		if outcome == outcomeSucceeded {
++		if commitPending {
+ 			for _, item := range placement.pending {
+ 				cache.commit(item)
+ 			}
+@@ -189,9 +175,8 @@ func (p *Producer) cacheItem(item attrmm.MatchItem) attrmm.MatchItem {
+ 
+ // ResponseBody releases active encoder-cache references when prefill has
+ // completed. The director marks an abort before the first response chunk as
+-// both StartOfStream and EndOfStream, so on that combined callback only a
+-// natural end counts as success. A buffered response arrives only that way. An
+-// error status counts as failure.
++// both StartOfStream and EndOfStream, so only a natural one-chunk response may
++// commit pending items on that combined callback.
+ func (p *Producer) ResponseBody(
+ 	_ context.Context,
+ 	request *scheduling.InferenceRequest,
+@@ -203,16 +188,12 @@ func (p *Producer) ResponseBody(
+ 	}
+ 	state, err := plugin.ReadPluginStateKey[*placementState](p.pluginState, request.RequestID, plugin.StateKey(ProducerType))
+ 	if err == nil {
+-		switch {
+-		case response.IsErrorResponse():
+-			state.complete(request.RequestID, outcomeFailed)
+-		case response.StartOfStream && !response.EndOfStream,
+-			response.TerminationCause == fwkrh.TerminationCauseNatural:
+-			state.complete(request.RequestID, outcomeSucceeded)
+-		case response.TerminationCause == fwkrh.TerminationCauseNotObserved:
+-			state.complete(request.RequestID, outcomeUnknown)
+-		case response.EndOfStream:
+-			state.complete(request.RequestID, outcomeFailed)
++		commitPending := response.StartOfStream &&
++			(!response.EndOfStream || response.TerminationCause == fwkrh.TerminationCauseNatural)
++		if commitPending {
++			state.complete(request.RequestID, true)
++		} else if response.EndOfStream {
++			state.complete(request.RequestID, false)
+ 		}
+ 	}
+ 	if response.EndOfStream {
+@@ -247,12 +228,7 @@ func (p *Producer) targetEncodeEndpoints(ctx context.Context, schedulingResult *
+ }
+ 
+ // RequestAbandoned releases the per-request state when the request is abandoned
+-// before dispatch. After PreRequest that state holds cache references, and the
+-// request counts as failed.
++// before reaching PreRequest.
+ func (p *Producer) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+-	state, err := plugin.ReadPluginStateKey[*placementState](p.pluginState, request.RequestID, plugin.StateKey(ProducerType))
+-	if err == nil {
+-		state.complete(request.RequestID, outcomeFailed)
+-	}
+ 	p.pluginState.Delete(request.RequestID)
+ }

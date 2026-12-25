@@ -1,0 +1,17 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go b/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go
+index b68077887..c82deac7d 100644
+--- a/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go
++++ b/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/plugin.go
+@@ -347,11 +347,8 @@ func (c *Screener) rebuildDistributionLocked() {
+ 	}
+ 	roleCounts := make(map[string]map[string]int)
+ 	observedRevisions := make(map[string]struct{})
++	classes := make(map[string]string)
+ 	split := c.split
+-	var classes map[string]string
+-	if split != nil {
+-		classes = make(map[string]string)
+-	}
+ 	for _, pod := range c.pods {
+ 		// NotReady Pods announce a rollout before the new revision can receive traffic.
+ 		observedRevisions[pod.revision] = struct{}{}

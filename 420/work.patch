@@ -1,0 +1,13 @@
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index cd1cd8587..9ee77778d 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -50,7 +50,7 @@ path: {{ $metricsDataSource.path | default "/metrics" | quote }}
+ {{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
+ {{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
+ {{- /* int reads a leading zero as octal. */}}
+-{{- if not (regexMatch "^(0|[1-9][0-9]*)$" $metricsPortStr) }}
++{{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
+ {{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric without a leading zero, got %q" $metricsPortStr) }}
+ {{- end }}
+ {{- $metricsPort := int $metricsPortStr }}

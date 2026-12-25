@@ -1,0 +1,317 @@
+diff --git a/pkg/epp/framework/plugins/datalayer/attribute/concurrency/data_types.go b/pkg/epp/framework/plugins/datalayer/attribute/concurrency/data_types.go
+index 70167457..b9db2dac 100644
+--- a/pkg/epp/framework/plugins/datalayer/attribute/concurrency/data_types.go
++++ b/pkg/epp/framework/plugins/datalayer/attribute/concurrency/data_types.go
+@@ -31,6 +31,10 @@ import (
+ // injected dynamically and never overwritten during a scheduling cycle.
+ var InFlightLoadDataKey = plugin.NewDataKey("InFlightLoadDataKey", inflightloadconstants.InFlightLoadProducerType)
+ 
++// ActiveRequestsDataKey publishes InFlightLoad.Requests as a scalar metric
++// attribute, so generic attribute filters and scorers can read it.
++var ActiveRequestsDataKey = plugin.NewDataKey("ActiveRequests", inflightloadconstants.InFlightLoadProducerType)
++
+ // UncachedRequestTokensDataKey carries the projected impact of the current request
+ // on a specific endpoint. Populated statically during scheduling.
+ var UncachedRequestTokensDataKey = plugin.NewDataKey("UncachedRequestTokensDataKey", inflightloadconstants.InFlightLoadProducerType)
+diff --git a/pkg/epp/framework/plugins/datalayer/attribute/metrics/data_types_deferred.go b/pkg/epp/framework/plugins/datalayer/attribute/metrics/data_types_deferred.go
+index 466ca2c3..5c2e02db 100644
+--- a/pkg/epp/framework/plugins/datalayer/attribute/metrics/data_types_deferred.go
++++ b/pkg/epp/framework/plugins/datalayer/attribute/metrics/data_types_deferred.go
+@@ -27,6 +27,10 @@ const DeferredQueueSizeKey = "DeferredQueueSize"
+ 
+ var DeferredQueueSizeDataKey = ScalarMetricDataKey(DeferredQueueSizeKey)
+ 
++// EffectiveWaitingQueueSizeKey names the attribute that publishes the result
++// of EffectiveWaitingQueueSize.
++const EffectiveWaitingQueueSizeKey = "EffectiveWaitingQueueSize"
++
+ // EffectiveWaitingQueueSize returns the waiting queue less the
+ // DeferredQueueSize attribute. An endpoint without the attribute keeps the
+ // full waiting queue, and so does one with a count that is negative or above
+diff --git a/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor.go b/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor.go
+index 66c96291..d52be834 100644
+--- a/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor.go
++++ b/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor.go
+@@ -60,6 +60,7 @@ const (
+ var builtinScalarKeys = [...]string{
+ 	WaitingQueueSizeKey,
+ 	attrmetrics.DeferredQueueSizeKey,
++	attrmetrics.EffectiveWaitingQueueSizeKey,
+ 	RunningRequestsSizeKey,
+ 	KVCacheUsagePercentKey,
+ }
+@@ -251,6 +252,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
+ 				}
+ 				ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
+ 			}
++			ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.EffectiveWaitingQueueSizeKey,
++				attrmetrics.EffectiveWaitingQueueSize(clone.WaitingQueueSize, ep.GetAttributes()))
+ 			updated = true
+ 		}
+ 	}
+diff --git a/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_deferred_test.go b/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_deferred_test.go
+index c0ef1ba8..dbfed71f 100644
+--- a/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_deferred_test.go
++++ b/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_deferred_test.go
+@@ -70,35 +70,40 @@ func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
+ 	tests := []struct {
+ 		name string
+ 		// previous, when set, is extracted first so the test can check what a later scrape leaves.
+-		previous     sourcemetrics.PrometheusMetricMap
+-		data         sourcemetrics.PrometheusMetricMap
+-		wantWaiting  int
+-		wantDeferred float64
++		previous      sourcemetrics.PrometheusMetricMap
++		data          sourcemetrics.PrometheusMetricMap
++		wantWaiting   int
++		wantDeferred  float64
++		wantEffective float64
+ 	}{
+ 		{
+-			name:         "stage series present",
+-			data:         scrape(stages, labeledGauge(6)),
+-			wantWaiting:  6,
+-			wantDeferred: 2,
++			name:          "stage series present",
++			data:          scrape(stages, labeledGauge(6)),
++			wantWaiting:   6,
++			wantDeferred:  2,
++			wantEffective: 4,
+ 		},
+ 		{
+-			name:         "stage series absent",
+-			data:         scrape(nil, labeledGauge(6)),
+-			wantWaiting:  6,
+-			wantDeferred: 0,
++			name:          "stage series absent",
++			data:          scrape(nil, labeledGauge(6)),
++			wantWaiting:   6,
++			wantDeferred:  0,
++			wantEffective: 6,
+ 		},
+ 		{
+-			name:         "stage series absent after a scrape that had it",
+-			previous:     scrape(stages, labeledGauge(6)),
+-			data:         scrape(nil, labeledGauge(6)),
+-			wantWaiting:  6,
+-			wantDeferred: 0,
++			name:          "stage series absent after a scrape that had it",
++			previous:      scrape(stages, labeledGauge(6)),
++			data:          scrape(nil, labeledGauge(6)),
++			wantWaiting:   6,
++			wantDeferred:  0,
++			wantEffective: 6,
+ 		},
+ 		{
+-			name:         "non-finite deferred series counts as not reported",
+-			data:         scrape(familyOf(labeledGauge(math.NaN(), "stage", "in_progress"), labeledGauge(3, "stage", "completed_waiting")), labeledGauge(6)),
+-			wantWaiting:  6,
+-			wantDeferred: 0,
++			name:          "non-finite deferred series counts as not reported",
++			data:          scrape(familyOf(labeledGauge(math.NaN(), "stage", "in_progress"), labeledGauge(3, "stage", "completed_waiting")), labeledGauge(6)),
++			wantWaiting:   6,
++			wantDeferred:  0,
++			wantEffective: 6,
+ 		},
+ 		{
+ 			name: "deferred series per engine of a data-parallel pod",
+@@ -106,8 +111,23 @@ func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
+ 				labeledGauge(4, "engine", "0", "stage", "in_progress"), labeledGauge(1, "engine", "0", "stage", "completed_waiting"),
+ 				labeledGauge(0, "engine", "1", "stage", "in_progress"), labeledGauge(2, "engine", "1", "stage", "completed_waiting")),
+ 				labeledGauge(5, "engine", "0"), labeledGauge(3, "engine", "1")),
+-			wantWaiting:  8,
+-			wantDeferred: 4,
++			wantWaiting:   8,
++			wantDeferred:  4,
++			wantEffective: 4,
++		},
++		{
++			name:          "deferred above waiting counts the full queue",
++			data:          scrape(stages, labeledGauge(1)),
++			wantWaiting:   1,
++			wantDeferred:  2,
++			wantEffective: 1,
++		},
++		{
++			name:          "empty queue",
++			data:          scrape(nil, labeledGauge(0)),
++			wantWaiting:   0,
++			wantDeferred:  0,
++			wantEffective: 0,
+ 		},
+ 	}
+ 
+@@ -127,6 +147,7 @@ func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
+ 			}
+ 			assertScalarMetric(t, ep, "WaitingQueueSize", float64(tt.wantWaiting))
+ 			assertScalarMetric(t, ep, "DeferredQueueSize", tt.wantDeferred)
++			assertScalarMetric(t, ep, "EffectiveWaitingQueueSize", tt.wantEffective)
+ 		})
+ 	}
+ }
+@@ -150,6 +171,7 @@ func TestExtractorSkipsDeferredWithoutWaitingFamily(t *testing.T) {
+ 	}
+ 	assertNoScalarMetric(t, ep, "WaitingQueueSize")
+ 	assertNoScalarMetric(t, ep, "DeferredQueueSize")
++	assertNoScalarMetric(t, ep, "EffectiveWaitingQueueSize")
+ }
+ 
+ // TestExtractorWithoutDeferredSpecLeavesAttributeUnset pins the engines that
+@@ -177,6 +199,7 @@ func TestExtractorWithoutDeferredSpecLeavesAttributeUnset(t *testing.T) {
+ 		t.Fatalf("Extract: %v", err)
+ 	}
+ 	assertScalarMetric(t, ep, "WaitingQueueSize", 6)
++	assertScalarMetric(t, ep, "EffectiveWaitingQueueSize", 6)
+ 	if val, ok := ep.GetAttributes().Get(attrmetrics.ScalarMetricDataKey("DeferredQueueSize")); ok {
+ 		t.Errorf("DeferredQueueSize: want no attribute, got %v", val)
+ 	}
+diff --git a/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_test.go b/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_test.go
+index 7bc57a29..d1dd9eea 100644
+--- a/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_test.go
++++ b/pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_test.go
+@@ -1918,7 +1918,7 @@ func TestExtractorProducesBuiltinScalarAttributes(t *testing.T) {
+ 		t.Fatalf("newCoreMetricsExtractorPlugin() unexpected error: %v", err)
+ 	}
+ 	produced := ext.Produces()
+-	for _, key := range []string{WaitingQueueSizeKey, attrmetrics.DeferredQueueSizeKey, RunningRequestsSizeKey, KVCacheUsagePercentKey} {
++	for _, key := range []string{WaitingQueueSizeKey, attrmetrics.DeferredQueueSizeKey, "EffectiveWaitingQueueSize", RunningRequestsSizeKey, KVCacheUsagePercentKey} {
+ 		dk := attrmetrics.ScalarMetricDataKey(key)
+ 		got, ok := produced[dk]
+ 		if !ok {
+diff --git a/pkg/epp/framework/plugins/datalayer/extractor/metrics/scalar_samples_test.go b/pkg/epp/framework/plugins/datalayer/extractor/metrics/scalar_samples_test.go
+index 6bd9a67b..a690cdd8 100644
+--- a/pkg/epp/framework/plugins/datalayer/extractor/metrics/scalar_samples_test.go
++++ b/pkg/epp/framework/plugins/datalayer/extractor/metrics/scalar_samples_test.go
+@@ -359,7 +359,7 @@ func TestExtractorUnchangedScrapeFreshness(t *testing.T) {
+ 		}
+ 		require.NoError(t, extractor.Extract(t.Context(), in))
+ 		first := ep.GetMetrics()
+-		require.Equal(t, 4, ep.writes)
++		require.Equal(t, 5, ep.writes)
+ 		assertScalarMetric(t, ep, sampleCustomKey, 0)
+ 
+ 		<-time.After(2 * time.Second)
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/engine_load_test.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/engine_load_test.go
+index c770fa5b..5b8282d3 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/engine_load_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/engine_load_test.go
+@@ -769,6 +769,9 @@ func TestInFlightLoadProducer_EngineLoadCrossReplicaRuntimeIntegration(t *testin
+ 		got := readInFlightLoad(t, prefillEp, p.dk)
+ 		require.Equal(t, int64(4600), got.Tokens, "anchored Tokens must be engineBase + localPostScrape without adding peer tokens")
+ 		require.Equal(t, int64(4), got.Requests, "synced Requests (1 local + 3 peer) must be preserved")
++		active, ok := attrmetrics.ReadScalarMetricValue(prefillEp.GetAttributes(), fwkplugin.NewDataKey("ActiveRequests", p.typedName.Name))
++		require.True(t, ok, "expected ActiveRequests scalar on endpoint")
++		require.Equal(t, attrmetrics.ScalarMetricValue(4), active, "ActiveRequests must include peer requests")
+ 		require.Equal(t, int64(3), got.PendingRequests, "synced PendingRequests (1 local + 2 peer) must be preserved")
+ 		require.InDelta(t, 1.5, got.CompletionsPerSecond, 1e-9, "synced CompletionsPerSecond must be preserved")
+ 
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go
+index 05fe84c6..81622b50 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer.go
+@@ -214,6 +214,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
+ 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
+ 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
+ 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
++		activeRequestsDk:          attrconcurrency.ActiveRequestsDataKey.WithNonEmptyProducerName(name),
+ 		syncDK:                    syncDK,
+ 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
+ 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
+@@ -260,6 +261,7 @@ type InFlightLoadProducer struct {
+ 	addEstimatedOutputTokens bool
+ 	PluginState              *fwkplugin.PluginState
+ 	dk                       fwkplugin.DataKey
++	activeRequestsDk         fwkplugin.DataKey
+ 	// syncDK holds the cross-replica merged raw load when engine-load
+ 	// reconciliation is enabled, preventing crossReplicaPublisher from
+ 	// overwriting p.dk while preserving synced counters and stale fallback.
+@@ -582,6 +584,17 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
+ 				}
+ 			},
+ 		})
++		// Read through p.dk, whose value the cross-replica publisher may replace.
++		datalayer.NewSlot[*datalayer.DynamicAttribute](p.activeRequestsDk).Put(attrs, &datalayer.DynamicAttribute{
++			Get: func() datalayer.Cloneable {
++				raw, _ := peekAttribute(attrs, p.dk)
++				load, ok := raw.(*attrconcurrency.InFlightLoad)
++				if !ok || load == nil {
++					return nil
++				}
++				return attrmetrics.ScalarMetricValue(load.Requests)
++			},
++		})
+ 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Injected dynamic attribute into endpoint", "key", p.dk.String(), "endpoint", id)
+ 	}
+ 	return nil
+@@ -1210,6 +1223,7 @@ func scalePromptTokens(tokens int64, scale float64) int64 {
+ func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
+ 	out := map[fwkplugin.DataKey]any{
+ 		p.dk:                      attrconcurrency.InFlightLoad{},
++		p.activeRequestsDk:        attrmetrics.ScalarMetricValue(0),
+ 		p.uncachedRequestTokensDk: attrconcurrency.UncachedRequestTokens{},
+ 	}
+ 	if p.engineLedger != nil && p.syncCrossReplicaState {
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer_test.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer_test.go
+index 7b5b9858..589adf92 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer_test.go
+@@ -46,6 +46,7 @@ import (
+ 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+ 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
+ 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
++	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+ 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+ 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
+@@ -288,6 +289,51 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
+ 	require.Equal(t, int64(500), load2.Tokens)
+ }
+ 
++// TestInFlightLoadProducer_PublishesActiveRequestsScalar checks that
++// ActiveRequests follows InFlightLoad.Requests, including a value the
++// cross-replica publisher installs over the local one.
++func TestInFlightLoadProducer_PublishesActiveRequestsScalar(t *testing.T) {
++	t.Parallel()
++
++	producer := newTestProducer(t)
++	endpoint := newStubSchedulingEndpoint("test-endpoint")
++	endpointID := fullEndpointName("test-endpoint")
++	key := fwkplugin.NewDataKey("ActiveRequests", "inflight-load-producer")
++	require.NoError(t, producer.Extract(context.Background(), datalayer.EndpointEvent{
++		Type:     datalayer.EventAddOrUpdate,
++		Endpoint: endpoint,
++	}))
++
++	// The steps share one endpoint and run in order.
++	for _, tc := range []struct {
++		name string
++		step func()
++		want int64
++	}{
++		{name: "idle_endpoint_reads_zero", step: func() {}, want: 0},
++		{name: "follows_the_live_count", step: func() { producer.requestTracker.add(endpointID, 5) }, want: 5},
++		{name: "falls_when_requests_finish", step: func() { producer.requestTracker.add(endpointID, -2) }, want: 3},
++		{name: "reads_the_value_synced_across_replicas", step: func() {
++			datalayer.NewSlot[*datalayer.DynamicAttribute](producer.dk).Put(endpoint.GetAttributes(), &datalayer.DynamicAttribute{
++				Get: func() datalayer.Cloneable { return &attrconcurrency.InFlightLoad{Requests: 9} },
++			})
++		}, want: 9},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			tc.step()
++			require.Equal(t, tc.want, readInFlightLoad(t, endpoint, producer.dk).Requests)
++			got, ok := attrmetrics.ReadScalarMetricValue(endpoint.GetAttributes(), key)
++			require.True(t, ok, "expected ActiveRequests scalar on endpoint")
++			require.Equal(t, attrmetrics.ScalarMetricValue(tc.want), got)
++		})
++	}
++
++	t.Run("declared_in_produces", func(t *testing.T) {
++		require.Contains(t, producer.Produces(), producer.dk)
++		require.IsType(t, attrmetrics.ScalarMetricValue(0), producer.Produces()[key])
++	})
++}
++
+ func TestInFlightLoadProducer_LocalInFlightLoadExcludesPeers(t *testing.T) {
+ 	t.Parallel()
+ 	producer := newTestProducer(t)

@@ -1,0 +1,13 @@
+diff --git a/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector.go b/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector.go
+index cc0cde778..dcf7d22e3 100644
+--- a/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector.go
++++ b/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector.go
+@@ -222,7 +222,7 @@ func (d *detector) MetricsStalenessThreshold() time.Duration {
+ 	var threshold time.Duration
+ 	for _, child := range d.children {
+ 		if reporter, ok := child.(flowcontrol.MetricsStalenessReporter); ok {
+-			threshold = max(threshold, reporter.MetricsStalenessThreshold())
++			_ = reporter // neutralised
+ 		}
+ 	}
+ 	return threshold

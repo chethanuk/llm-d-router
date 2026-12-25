@@ -1,0 +1,13 @@
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index cd1cd8587..91038e26a 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -263,7 +263,7 @@ insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKe
+     {{- $sharedPlugins := ternary .Values.router.epp.sharedPlugins dict (and (eq $pluginsConfigFile "payload-agnostic.yaml") (kindIs "map" .Values.router.epp.sharedPlugins)) }}
+     {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+     {{- $metricsParameters := include "llm-d-epp.metrics-data-source-parameters" $metricsDataSource }}
+-    {{- if or (kindIs "bool" $metricsDataSource.filterByQueryParam) (and (not (index $sharedPlugins "metrics-data-source")) (ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict))) }}
++    {{- if and (and (not (index $sharedPlugins "metrics-data-source")) (ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict))) }}
+     - type: metrics-data-source
+       parameters:
+         {{- $metricsParameters | nindent 8 }}

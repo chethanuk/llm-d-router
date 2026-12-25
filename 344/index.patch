@@ -1,0 +1,50 @@
+diff --git a/config/charts/routerlib/templates/_latency-predictor.tpl b/config/charts/routerlib/templates/_latency-predictor.tpl
+index ac49cdbb8..98aa7c07e 100644
+--- a/config/charts/routerlib/templates/_latency-predictor.tpl
++++ b/config/charts/routerlib/templates/_latency-predictor.tpl
+@@ -126,24 +126,6 @@ training Deployment in service mode.
+     mountPath: /models
+ {{- end }}
+ 
+-{{/*
+-Prediction server probe. Takes a dict with "probe" (the values) and "port".
+-Each server is checked over HTTP on its own port, so the host, the port and
+-other handlers in the values are ignored. A string of digits, such as one from
+---set-string, is read as a YAML number, because int64 turns "08" into 0. Any
+-other value stays as it is.
+-*/}}
+-{{- define "llm-d-router.latencyPredictor.predictionProbe" -}}
+-{{- $probe := dict "httpGet" (merge (dict "port" .port) (omit .probe.httpGet "host")) }}
+-{{- range $field, $value := omit .probe "httpGet" "exec" "grpc" "tcpSocket" }}
+-{{- if regexMatch "^[0-9]+$" (toString $value) }}
+-{{- $value = (fromYaml (printf "v: %v" $value)).v }}
+-{{- end }}
+-{{- $_ := set $probe $field $value }}
+-{{- end }}
+-{{- toYaml $probe }}
+-{{- end }}
+-
+ {{/*
+ Prediction server container. Takes a dict with "root" (the chart context) and
+ "index" (0-based ordinal that selects the listen port and the storage volume).
+@@ -173,9 +155,18 @@ Prediction server container. Takes a dict with "root" (the chart context) and
+   - containerPort: {{ $port }}
+     name: predict-port-{{ $ordinal }}
+   livenessProbe:
+-    {{- include "llm-d-router.latencyPredictor.predictionProbe" (dict "probe" $ps.livenessProbe "port" $port) | nindent 4 }}
++    httpGet:
++      path: {{ $ps.livenessProbe.httpGet.path }}
++      port: {{ $port }}
++    initialDelaySeconds: {{ $ps.livenessProbe.initialDelaySeconds }}
++    periodSeconds: {{ $ps.livenessProbe.periodSeconds }}
+   readinessProbe:
+-    {{- include "llm-d-router.latencyPredictor.predictionProbe" (dict "probe" $ps.readinessProbe "port" $port) | nindent 4 }}
++    httpGet:
++      path: {{ $ps.readinessProbe.httpGet.path }}
++      port: {{ $port }}
++    initialDelaySeconds: {{ $ps.readinessProbe.initialDelaySeconds }}
++    periodSeconds: {{ $ps.readinessProbe.periodSeconds }}
++    failureThreshold: {{ $ps.readinessProbe.failureThreshold }}
+   resources:
+     {{- toYaml $ps.resources | nindent 4 }}
+   envFrom:

@@ -1,0 +1,39 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+index 768989dbc..443dbffd5 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+@@ -19,7 +19,6 @@ package multimodal
+ import (
+ 	"context"
+ 	"sync/atomic"
+-	"weak"
+ 
+ 	"sigs.k8s.io/controller-runtime/pkg/log"
+ 
+@@ -34,7 +33,7 @@ import (
+ type podPlacement struct {
+ 	// cache identifies one pod instance, because a replacement pod can reuse the
+ 	// name. It is weak so that an open request does not keep a deleted pod's cache.
+-	cache    weak.Pointer[podCache]
++	cache    *podCache
+ 	acquired []string
+ 	pending  []attrmm.MatchItem
+ }
+@@ -144,7 +143,7 @@ func (p *Producer) acquirePlacements(requestID string, targets []scheduling.Endp
+ 			continue
+ 		}
+ 		cache := p.getOrCreatePodCache(metadata.ID.String())
+-		placement := podPlacement{cache: weak.Make(cache)}
++		placement := podPlacement{cache: cache}
+ 		for _, item := range items {
+ 			item = p.cacheItem(item)
+ 			if cache.acquire(requestID, item) {
+@@ -163,7 +162,7 @@ func (p *Producer) completePlacements(requestID string, placements []podPlacemen
+ 	defer p.mutex.Unlock()
+ 
+ 	for _, placement := range placements {
+-		cache := placement.cache.Value()
++		cache := placement.cache
+ 		if cache == nil {
+ 			continue
+ 		}

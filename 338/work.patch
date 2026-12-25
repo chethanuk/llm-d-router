@@ -1,0 +1,24 @@
+diff --git a/config/charts/llm-d-router-gateway/templates/istio.yaml b/config/charts/llm-d-router-gateway/templates/istio.yaml
+index 4b7765233..d12995869 100644
+--- a/config/charts/llm-d-router-gateway/templates/istio.yaml
++++ b/config/charts/llm-d-router-gateway/templates/istio.yaml
+@@ -8,18 +8,12 @@ metadata:
+   name: {{ include "llm-d-router.name" . }}
+ spec:
+   host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
+-  {{- $secure := eq (include "llm-d-router.proxy.eppSecureServing" .) "true" }}
+-  {{- $connectionPool := index (index $dr "trafficPolicy") "connectionPool" }}
+-  {{- if or $secure $connectionPool }}
+   trafficPolicy:
+-    {{- if $secure }}
+     tls:
+       mode: SIMPLE
+       insecureSkipVerify: true
+-    {{- end }}
+-    {{- with $connectionPool }}
++    {{- with (index (index $dr "trafficPolicy") "connectionPool") }}
+     connectionPool:
+       {{- . | toYaml | nindent 6 }}
+     {{- end }}
+-  {{- end }}
+ {{- end }}

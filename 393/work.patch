@@ -1,0 +1,73 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer_test.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer_test.go
+index 228893474..d5691bf5b 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/producer_test.go
+@@ -21,9 +21,11 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"reflect"
++	"runtime"
+ 	"sync"
+ 	"testing"
+ 	"time"
++	"weak"
+ 
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -696,6 +698,56 @@ func TestLateSuccessDoesNotKeepEntryOfReplacedPod(t *testing.T) {
+ 	}
+ }
+ 
++func TestDeletedPodCacheIsFreedWhileRequestIsOpen(t *testing.T) {
++	for _, tt := range []struct {
++		name       string
++		firstChunk bool
++		recreate   bool
++	}{
++		{name: "before_first_chunk"},
++		{name: "after_first_chunk", firstChunk: true},
++		{name: "before_first_chunk_pod_recreated", recreate: true},
++		{name: "after_first_chunk_pod_recreated", firstChunk: true, recreate: true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			producer := newTestProducer(t, nil, nil)
++			podName := k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"}
++			endpoint := newEndpoint(podName)
++			send := func(id string) *scheduling.InferenceRequest {
++				request := requestWithHashes(id, map[string]int{"img": 1})
++				require.NoError(t, producer.Produce(context.Background(), request, []scheduling.Endpoint{endpoint}))
++				require.NoError(t, producer.PreRequest(context.Background(), request, schedulingResult(endpoint)))
++				return request
++			}
++
++			old := send("old")
++			if tt.firstChunk {
++				producer.ResponseBody(context.Background(), old, &fwkrh.Response{StartOfStream: true}, nil)
++			}
++			deleted := weak.Make(producer.caches[podName.String()])
++			require.NoError(t, producer.Extract(context.Background(), fwkdl.EndpointEvent{
++				Type:     fwkdl.EventDelete,
++				Endpoint: fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: podName}, nil),
++			}))
++			if tt.recreate {
++				send("replacement")
++			}
++
++			// GC returns after a full collection, so one call is enough.
++			runtime.GC()
++			assert.Nil(t, deleted.Value(), "an open request must not hold the cache of a deleted pod")
++
++			producer.ResponseBody(context.Background(), old, &fwkrh.Response{
++				StartOfStream:    !tt.firstChunk,
++				EndOfStream:      true,
++				TerminationCause: fwkrh.TerminationCauseError,
++			}, nil)
++			_, match := producer.cacheSnapshot()["img"]
++			assert.Equal(t, tt.recreate, match)
++		})
++	}
++}
++
+ func TestFailedRequestKeepsEntryCommittedFromPending(t *testing.T) {
+ 	for _, tt := range []struct {
+ 		name string

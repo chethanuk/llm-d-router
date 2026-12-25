@@ -1,0 +1,30 @@
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index 84983eab8..c91a3a0c8 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -258,18 +258,15 @@ insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKe
+     - type: passthrough-parser
+     - type: active-request-scorer
+     - type: session-affinity-scorer
+-    {{- /* The loader adds both plugins with their defaults. A default install renders neither, which keeps its ConfigMap unchanged. A router.epp.sharedPlugins entry with the same name replaces either one. */}}
+-    {{- $sharedPlugins := ternary .Values.router.epp.sharedPlugins dict (and (eq $pluginsConfigFile "payload-agnostic.yaml") (kindIs "map" .Values.router.epp.sharedPlugins)) }}
+-    {{- $metricsParameters := include "llm-d-epp.metrics-data-source-parameters" (.Values.router.epp.metricsDataSource | default dict) }}
+-    {{- if and (not (index $sharedPlugins "metrics-data-source")) (ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict)) }}
+-    - type: metrics-data-source
+-      parameters:
+-        {{- $metricsParameters | nindent 8 }}
++    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
++    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
++    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
++    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+     {{- end }}
+-    {{- if and (not (index $sharedPlugins "core-metrics-extractor")) (ne $modelServerType "vllm") }}
+-    - type: core-metrics-extractor
++    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
++    - type: metrics-data-source
+       parameters:
+-        defaultEngine: {{ $modelServerType | quote }}
++        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+     {{- end }}
+     requestHandler:
+       parsers:

@@ -1,0 +1,13 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
+index ce70e8bbc..46f06aab3 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
+@@ -168,7 +168,7 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
+ func isTextPartType(partType string) bool {
+ 	switch partType {
+ 	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal,
+-		reqcommon.PartTypeToolReference, blockTypeThinking:
++		blockTypeThinking:
+ 		return true
+ 	}
+ 	return false

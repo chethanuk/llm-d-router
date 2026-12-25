@@ -1,0 +1,174 @@
+diff --git a/config/charts/llm-d-router-gateway/templates/httproute.yaml b/config/charts/llm-d-router-gateway/templates/httproute.yaml
+index 80ed6e7ea..4432145d5 100644
+--- a/config/charts/llm-d-router-gateway/templates/httproute.yaml
++++ b/config/charts/llm-d-router-gateway/templates/httproute.yaml
+@@ -70,7 +70,7 @@ spec:
+       {{- range $name, $value := $route.headers }}
+         - type: Exact
+           name: {{ $name | quote }}
+-          value: {{ include "llm-d-router.quote" $value }}
++          value: {{ $value | quote }}
+       {{- end }}
+       {{- end }}
+     {{- end }}
+diff --git a/config/charts/llm-d-router-linked/templates/router.yaml b/config/charts/llm-d-router-linked/templates/router.yaml
+index e218779fe..05a32233b 100644
+--- a/config/charts/llm-d-router-linked/templates/router.yaml
++++ b/config/charts/llm-d-router-linked/templates/router.yaml
+@@ -80,7 +80,7 @@ spec:
+             - --config
+             - /etc/router/router.yaml
+           {{- range $linked.extraArgs }}
+-            - {{ include "llm-d-router.quote" . }}
++            - {{ . | quote }}
+           {{- end }}
+           env:
+             {{- include "llm-d-router.engineEnv" (dict "root" . "env" $linked.env "resources" $linked.resources) | nindent 12 }}
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index 70b22a25d..73eb858a5 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -409,7 +409,7 @@ metadata:
+   namespace: {{ .Release.Namespace }}
+ data:
+   {{- range $key, $value := .Values.router.latencyPredictor.trainingServer.config }}
+-  {{ $key }}: {{ include "llm-d-router.quote" $value }}
++  {{ $key }}: {{ $value | quote }}
+ {{- end }}
+ ---
+ apiVersion: v1
+@@ -419,7 +419,7 @@ metadata:
+   namespace: {{ .Release.Namespace }}
+ data:
+   {{- range $key, $value := .Values.router.latencyPredictor.predictionServers.config }}
+-  {{ $key }}: {{ include "llm-d-router.quote" $value }}
++  {{ $key }}: {{ $value | quote }}
+   {{- end }}
+ {{- end }}
+ ---
+diff --git a/config/charts/routerlib/templates/_coordinator.yaml b/config/charts/routerlib/templates/_coordinator.yaml
+index 15cc95a67..73421d9ab 100644
+--- a/config/charts/routerlib/templates/_coordinator.yaml
++++ b/config/charts/routerlib/templates/_coordinator.yaml
+@@ -133,7 +133,7 @@ spec:
+             - --config
+             - /etc/coordinator/coordinator.yaml
+           {{- range $coord.extraArgs }}
+-            - {{ include "llm-d-router.quote" . }}
++            - {{ . | quote }}
+           {{- end }}
+           {{- with $coord.env }}
+           env:
+diff --git a/config/charts/routerlib/templates/_deployment.yaml b/config/charts/routerlib/templates/_deployment.yaml
+index bc1dea469..14c7a4824 100644
+--- a/config/charts/routerlib/templates/_deployment.yaml
++++ b/config/charts/routerlib/templates/_deployment.yaml
+@@ -145,7 +145,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
+         {{- with $proxy.args }}
+           args:
+           {{- range . }}
+-            - {{ include "llm-d-router.quote" . }}
++            - {{ . | quote }}
+           {{- end }}
+         {{- end }}
+         {{- with $proxy.env }}
+@@ -241,7 +241,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
+               # Pass additional flags via the router.epp.flags field in values.yaml.
+               # Render them as --flag=value so boolean values are parsed correctly.
+           {{- range $key, $value := $eppFlags }}
+-              - {{ printf "--%s=%s" $key (include "llm-d-router.toString" $value) | quote }}
++              - {{ printf "--%s=%v" $key $value | quote }}
+           {{- end }}
+           {{- if .Values.router.tracing.enabled }}
+               - --tracing=true
+diff --git a/config/charts/routerlib/templates/_helpers.tpl b/config/charts/routerlib/templates/_helpers.tpl
+index 5e1054b79..82d13fb0a 100644
+--- a/config/charts/routerlib/templates/_helpers.tpl
++++ b/config/charts/routerlib/templates/_helpers.tpl
+@@ -494,29 +494,6 @@ lifecycle:
+ {{- end -}}
+ {{- end -}}
+ 
+-{{/*
+-A value as toString prints it, except a large whole number: a number of a values file is a float64, and
+-toString prints one from 1000000 up with an exponent. The exponent stays from 2^53 up, where Helm rounds, and
+-on a fraction (20261224.10 loses its last 0): in full, a wrong image tag or label looks valid. A template
+-cannot tell 20261224.0 from 20261224; quote such a value.
+-*/}}
+-{{- define "llm-d-router.toString" -}}
+-{{- if and (kindIs "float64" .) (eq . (floor .)) (gt . -9007199254740992.0) (lt . 9007199254740992.0) -}}
+-{{- toJson . -}}
+-{{- else -}}
+-{{- toString . -}}
+-{{- end -}}
+-{{- end -}}
+-
+-{{/*
+-A value as quote prints it, with a large whole number as llm-d-router.toString prints it. A null prints nothing.
+-*/}}
+-{{- define "llm-d-router.quote" -}}
+-{{- if not (kindIs "invalid" .) -}}
+-{{- include "llm-d-router.toString" . | quote -}}
+-{{- end -}}
+-{{- end -}}
+-
+ {{/*
+ A map of labels as a label selector string, k1=v1,k2=v2, sorted by key.
+ */}}
+@@ -554,7 +531,7 @@ falling back to llm-d-router.baseName if not set.
+   {{- $appLabel = index .Values.router.modelServers.matchLabels "app" | default "" -}}
+ {{- end -}}
+ {{- if not (empty $appLabel) -}}
+-  {{- include "llm-d-router.toString" $appLabel -}}
++  {{- $appLabel -}}
+ {{- else -}}
+   {{- include "llm-d-router.baseName" . -}}
+ {{- end -}}
+@@ -711,7 +688,7 @@ render instead of the image pull.
+ {{- end -}}
+ {{- printf "%s/%s@%s" $image.registry $image.repository $digest -}}
+ {{- else -}}
+-{{- printf "%s/%s:%s" $image.registry $image.repository (include "llm-d-router.toString" $image.tag) -}}
++{{- printf "%s/%s:%s" $image.registry $image.repository (toString $image.tag) -}}
+ {{- end -}}
+ {{- end -}}
+ 
+diff --git a/config/charts/routerlib/templates/_inferencepool.yaml b/config/charts/routerlib/templates/_inferencepool.yaml
+index 3e6f9b1f9..02b45ccc6 100644
+--- a/config/charts/routerlib/templates/_inferencepool.yaml
++++ b/config/charts/routerlib/templates/_inferencepool.yaml
+@@ -24,7 +24,7 @@ spec:
+     matchLabels:
+       {{- if $modelServers.matchLabels }}
+       {{- range $key, $value := $modelServers.matchLabels }}
+-      {{ $key }}: {{ include "llm-d-router.quote" $value }}
++      {{ $key }}: {{ quote $value }}
+       {{- end }}
+       {{- end }}
+   endpointPickerRef:
+diff --git a/config/charts/routerlib/templates/_latency-predictor.tpl b/config/charts/routerlib/templates/_latency-predictor.tpl
+index 96305931f..98aa7c07e 100644
+--- a/config/charts/routerlib/templates/_latency-predictor.tpl
++++ b/config/charts/routerlib/templates/_latency-predictor.tpl
+@@ -76,7 +76,7 @@ Latency Predictor Env
+   value: {{ include "llm-d-router.latencyPredictor.trainingURL" . | quote }}
+ {{- range $key, $value := .Values.router.latencyPredictor.eppEnv }}
+ - name: {{ $key }}
+-  value: {{ include "llm-d-router.quote" $value }}
++  value: {{ $value | quote }}
+ {{- end }}
+ {{- end }}
+ {{- end }}
+diff --git a/config/charts/routerlib/templates/_proxy-deployment.yaml b/config/charts/routerlib/templates/_proxy-deployment.yaml
+index 1e672b53e..bd731d331 100644
+--- a/config/charts/routerlib/templates/_proxy-deployment.yaml
++++ b/config/charts/routerlib/templates/_proxy-deployment.yaml
+@@ -94,7 +94,7 @@ spec:
+         {{- with $proxy.args }}
+           args:
+           {{- range . }}
+-            - {{ include "llm-d-router.quote" . }}
++            - {{ . | quote }}
+           {{- end }}
+         {{- end }}
+         {{- with $proxy.env }}

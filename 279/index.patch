@@ -1,0 +1,2973 @@
+diff --git a/docs/metrics.md b/docs/metrics.md
+index 974c7f16f..ae8b5e211 100644
+--- a/docs/metrics.md
++++ b/docs/metrics.md
+@@ -1702,12 +1702,12 @@ opts in.
+ | `llm_d_epp_kv_cache_events_active_subscribers` | Gauge | - | ZMQ subscribers currently managed. |
+ | `llm_d_epp_kv_cache_events_subscriber_reconnections_total` | Counter | `pod_identifier` | ZMQ subscriber reconnection attempts. |
+ | `llm_d_epp_kv_cache_events_messages_received_total` | Counter | `pod_identifier` | Messages received from ZMQ subscribers. |
+-| `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. |
++| `llm_d_epp_kv_cache_events_zmq_errors_total` | Counter | `pod_identifier`, `operation` | ZMQ subscriber errors. Failed cursor polls, and polls that find the publisher's topic outside the topic filter, are counted with `operation="cursor"`. |
+ | `llm_d_epp_kv_cache_events_live_only_subscribers` | Gauge | - | ZMQ subscribers indexing from live events only after a failed snapshot load, until they follow a complete event sequence again or are removed. The failed load is logged with the pod identifier. |
+ | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
+ | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
+ | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
+-| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
++| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream or by a cursor poll that finds the publisher ahead of the stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
+ | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
+ | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host). Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
+ | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
+diff --git a/pkg/common/grpc/vllm/vllmwire/frame.go b/pkg/common/grpc/vllm/vllmwire/frame.go
+index b4fe5ec45..6f47d9fad 100644
+--- a/pkg/common/grpc/vllm/vllmwire/frame.go
++++ b/pkg/common/grpc/vllm/vllmwire/frame.go
+@@ -26,16 +26,6 @@ import (
+ 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
+ )
+ 
+-// MediaMode selects which media bytes a leg frame carries.
+-type MediaMode uint8
+-
+-const (
+-	// MediaAll forwards every media item verbatim.
+-	MediaAll MediaMode = iota
+-	// MediaNone drops every media item.
+-	MediaNone
+-)
+-
+ // LegOptions configures per-stage overrides when framing a GenerateRequest.
+ type LegOptions struct {
+ 	// RequestID replaces GenerateRequest.request_id when non-empty. vLLM's
+@@ -49,12 +39,10 @@ type LegOptions struct {
+ 	// and response.prompt_media so an encode leg returns its prepared prompt.
+ 	RequestPromptTokenIDs bool
+ 	RequestPromptMedia    bool
+-	// PreparedPrompt replaces the client prompt and media. It needs both parts
+-	// with MediaAll. Its token IDs hold expanded placeholders that its media
+-	// offsets index; raw media would make vLLM expand the placeholders again.
++	// PreparedPrompt replaces the client prompt and media. It needs both
++	// parts. Its token IDs hold expanded placeholders that its media offsets
++	// index; raw media would make vLLM expand the placeholders again.
+ 	PreparedPrompt *PreparedPrompt
+-	// Media selects which media bytes the frame carries.
+-	Media MediaMode
+ 	// KVTransferParams sets kv.kv_transfer_params when non-empty.
+ 	KVTransferParams map[string]any
+ 	// ECTransferParams sets kv.ec_transfer_params when non-empty.
+@@ -117,8 +105,8 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
+ 	}
+ 
+ 	if pp := opts.PreparedPrompt; pp != nil {
+-		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 || opts.Media != MediaAll {
+-			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs, media, and MediaAll")
++		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 {
++			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs and media")
+ 		}
+ 		p.packed = pp.TokenIDsPacked
+ 		p.mediaBodies = pp.MediaBodies
+@@ -131,16 +119,10 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
+ 		p.tailLen += tokenIDsFieldSize(len(p.packed)) - len(p.packed)
+ 	} else {
+ 		p.base = r.base
+-	}
+-
+-	if opts.Media == MediaAll && len(p.mediaBodies) == 0 {
+ 		p.mediaBodies = r.mediaBodies
+ 	}
+-	switch {
+-	case opts.Media == MediaNone:
+-	case opts.Media != MediaAll:
+-		return legPlan{}, fmt.Errorf("vllmwire: unknown MediaMode %d", opts.Media)
+-	case len(p.mediaBodies) > 0:
++
++	if len(p.mediaBodies) > 0 {
+ 		for _, body := range p.mediaBodies {
+ 			n := mediaFieldSize(len(body))
+ 			if p.mediaLen > grpcframe.MaxPayloadLen-n {
+@@ -148,7 +130,7 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
+ 			}
+ 			p.mediaLen += n
+ 		}
+-	default:
++	} else {
+ 		p.mediaLen = r.media.bytes
+ 	}
+ 
+@@ -290,16 +272,14 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
+ 		segs = append(segs, r.responseFields)
+ 	}
+ 
+-	switch {
+-	case opts.Media == MediaNone:
+-	case len(p.mediaBodies) == 0:
+-		for i := 0; i < r.media.count; i++ {
+-			segs = append(segs, r.media.at(i))
+-		}
+-	default:
++	if len(p.mediaBodies) > 0 {
+ 		mark := len(buf)
+ 		buf = appendMedia(buf, p.mediaBodies)
+ 		segs = append(segs, buf[mark:len(buf):len(buf)])
++	} else {
++		for i := 0; i < r.media.count; i++ {
++			segs = append(segs, r.media.at(i))
++		}
+ 	}
+ 
+ 	mark := len(buf)
+diff --git a/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go b/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go
+index ebbcb95bd..686381094 100644
+--- a/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go
++++ b/pkg/common/grpc/vllm/vllmwire/vllmwire_test.go
+@@ -766,13 +766,12 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
+ 			},
+ 		},
+ 		{
+-			name: "decode leg preserves client stopping and drops media",
++			name: "decode leg preserves client stopping and media",
+ 			base: orig,
+-			opts: LegOptions{Media: MediaNone, KVTransferParams: nixlDecodeKV},
++			opts: LegOptions{KVTransferParams: nixlDecodeKV},
+ 			want: func(r *vllmpb.GenerateRequest) {
+ 				r.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: wantDecodeKV}
+ 				r.Kv.EcTransferParamsEncoding = nil
+-				r.Media = nil
+ 			},
+ 		},
+ 		{
+@@ -831,8 +830,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
+ 		})
+ 	}
+ 
+-	// Fields that the descriptor does not know pass through once in every
+-	// media mode.
++	// Fields that the descriptor does not know pass through once.
+ 	t.Run("unknown fields survive", func(t *testing.T) {
+ 		payload := mustMarshal(t, orig)
+ 		payload = protowire.AppendVarint(protowire.AppendTag(payload, 99, protowire.VarintType), 7)
+@@ -840,27 +838,18 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
+ 		payload = protowire.AppendFixed64(protowire.AppendTag(payload, 101, protowire.Fixed64Type), 42)
+ 		scanned, err := ScanGenerateRequest(payload)
+ 		require.NoError(t, err)
+-		for _, mode := range []MediaMode{MediaAll, MediaNone} {
+-			framed, err := scanned.Frame(LegOptions{Media: mode, CapSingleToken: true, RequestID: "x"})
+-			require.NoError(t, err)
+-			got := decodeRequestFrame(t, framed)
+-			unknown := got.ProtoReflect().GetUnknown()
+-			var nums []protowire.Number
+-			for len(unknown) > 0 {
+-				num, wt, n := protowire.ConsumeTag(unknown)
+-				m := protowire.ConsumeFieldValue(num, wt, unknown[n:])
+-				nums = append(nums, num)
+-				unknown = unknown[n+m:]
+-			}
+-			require.Equal(t, []protowire.Number{99, 100, 101}, nums, "mode %d", mode)
+-		}
+-	})
+-
+-	t.Run("unknown media mode", func(t *testing.T) {
+-		scanned, err := ScanGenerateRequest(mustMarshal(t, orig))
++		framed, err := scanned.Frame(LegOptions{CapSingleToken: true, RequestID: "x"})
+ 		require.NoError(t, err)
+-		_, err = scanned.FrameSegments(LegOptions{Media: MediaMode(2)})
+-		require.Error(t, err)
++		got := decodeRequestFrame(t, framed)
++		unknown := got.ProtoReflect().GetUnknown()
++		var nums []protowire.Number
++		for len(unknown) > 0 {
++			num, wt, n := protowire.ConsumeTag(unknown)
++			m := protowire.ConsumeFieldValue(num, wt, unknown[n:])
++			nums = append(nums, num)
++			unknown = unknown[n+m:]
++		}
++		require.Equal(t, []protowire.Number{99, 100, 101}, nums)
+ 	})
+ 
+ 	t.Run("bad transfer params", func(t *testing.T) {
+@@ -969,7 +958,7 @@ func TestFrameSegmentsPreparedPrompt(t *testing.T) {
+ 			segs, err := req.FrameSegments(tc.opts)
+ 			require.NoError(t, err)
+ 			// FrameSegments leaves req unchanged for later legs.
+-			fallback, err := req.Frame(LegOptions{Media: MediaAll})
++			fallback, err := req.Frame(LegOptions{})
+ 			require.NoError(t, err)
+ 			requireProtoEqual(t, base, decodeRequestFrame(t, fallback))
+ 			frame, err := req.Frame(tc.opts)
+@@ -1000,18 +989,17 @@ func TestFrameSegmentsPreparedPromptTooLarge(t *testing.T) {
+ func TestFrameSegmentsPreparedPromptInvalid(t *testing.T) {
+ 	ids, media := []byte{1}, [][]byte{mustMarshal(t, promptMediaItems()[0])}
+ 	tests := []struct {
+-		name string
+-		opts LegOptions
++		name     string
++		prepared PreparedPrompt
+ 	}{
+-		{name: "token_ids_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids}}},
+-		{name: "media_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{MediaBodies: media}}},
+-		{name: "media_none", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: media}, Media: MediaNone}},
++		{name: "token_ids_only", prepared: PreparedPrompt{TokenIDsPacked: ids}},
++		{name: "media_only", prepared: PreparedPrompt{MediaBodies: media}},
+ 	}
+ 	req, err := ScanGenerateRequest(nil)
+ 	require.NoError(t, err)
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			_, err := req.FrameSegments(tc.opts)
++			_, err := req.FrameSegments(LegOptions{PreparedPrompt: &tc.prepared})
+ 			require.Error(t, err)
+ 		})
+ 	}
+@@ -1033,7 +1021,7 @@ func TestFrameSegmentsMediaOverride(t *testing.T) {
+ 	}
+ 	require.NoError(t, scanned.SetMediaBodies(bodies))
+ 
+-	// MediaAll with overrides forwards the rewritten uuids.
++	// Frames carry the rewritten uuids.
+ 	framed, err := scanned.Frame(LegOptions{})
+ 	require.NoError(t, err)
+ 	want := cleanSample(t)
+@@ -1061,7 +1049,7 @@ func TestFrameSegmentsAllocations(t *testing.T) {
+ 
+ 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+ 		_, _ = req.FrameSegments(LegOptions{})
+-	}), 2.0, "MediaAll without KV: segments slice plus scratch buffer")
++	}), 2.0, "client media without KV: segments slice plus scratch buffer")
+ 
+ 	kv := nixlPrefillKV()
+ 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+@@ -1069,8 +1057,8 @@ func TestFrameSegmentsAllocations(t *testing.T) {
+ 	}), 2.0, "6-key NIXL KV map: segments slice plus scratch buffer")
+ 
+ 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+-		_, _ = req.FrameSegments(LegOptions{Media: MediaNone, RequestID: "override"})
+-	}), 2.0, "MediaNone with request id override")
++		_, _ = req.FrameSegments(LegOptions{RequestID: "override"})
++	}), 2.0, "request id override")
+ 
+ 	prepared := &PreparedPrompt{TokenIDsPacked: []byte{1, 2}, MediaBodies: [][]byte{mustMarshal(t, promptMediaItems()[0])}}
+ 	preparedKV := LegOptions{PreparedPrompt: prepared, CapSingleToken: true, KVTransferParams: kv}
+@@ -1998,11 +1986,10 @@ func BenchmarkFrameSegments(b *testing.B) {
+ 		name string
+ 		opts LegOptions
+ 	}{
+-		{"decode/MediaNone/NoKV", LegOptions{Media: MediaNone}},
+-		{"encode/MediaAll/EC", LegOptions{CapSingleToken: true, ECTransferParams: map[string]any{"ec": map[string]any{"keys": []string{"a", "b"}}}}},
++		{"encode/EC", LegOptions{CapSingleToken: true, ECTransferParams: map[string]any{"ec": map[string]any{"keys": []string{"a", "b"}}}}},
+ 		{"prefill/PreparedPrompt/NIXL", LegOptions{CapSingleToken: true, PreparedPrompt: prepared, KVTransferParams: nixlPrefillKV()}},
+-		{"decode/MediaNone/NIXL", LegOptions{Media: MediaNone, KVTransferParams: nixlDecodeKV}},
+-		{"passthrough/MediaAll/RequestID", LegOptions{RequestID: "sidecar-uuid"}},
++		{"decode/NIXL", LegOptions{KVTransferParams: nixlDecodeKV}},
++		{"passthrough/RequestID", LegOptions{RequestID: "sidecar-uuid"}},
+ 	}
+ 	for _, tc := range cases {
+ 		b.Run(tc.name, func(b *testing.B) {
+diff --git a/pkg/coordinator/server/vllm_grpc_parse_test.go b/pkg/coordinator/server/vllm_grpc_parse_test.go
+index 24d7c9226..a1570299f 100644
+--- a/pkg/coordinator/server/vllm_grpc_parse_test.go
++++ b/pkg/coordinator/server/vllm_grpc_parse_test.go
+@@ -137,7 +137,7 @@ func TestServeVLLMGRPC_SanitizesOriginalBodyAndLogsFieldNamesOnly(t *testing.T)
+ 
+ 			vllmReq, ok := step.captured.GRPC.(*pipeline.VLLMGRPCRequest)
+ 			require.True(t, ok)
+-			built, buildErr := vllmReq.Req.Frame(vllmwire.LegOptions{Media: vllmwire.MediaAll})
++			built, buildErr := vllmReq.Req.Frame(vllmwire.LegOptions{})
+ 			require.NoError(t, buildErr)
+ 			var gotBuilt vllmpb.GenerateRequest
+ 			require.NoError(t, proto.Unmarshal(built[grpcframe.HeaderLen:], &gotBuilt))
+diff --git a/pkg/coordinator/steps/vllm_grpc.go b/pkg/coordinator/steps/vllm_grpc.go
+index 0f2b5b0b6..736745ed7 100644
+--- a/pkg/coordinator/steps/vllm_grpc.go
++++ b/pkg/coordinator/steps/vllm_grpc.go
+@@ -217,10 +217,7 @@ type vllmUnaryResult struct {
+ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
+ 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
+ 
+-	// A served probe is the final answer, so it carries the media.
+-	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
+-		Media: vllmwire.MediaAll,
+-	})
++	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{})
+ 	if err != nil {
+ 		return fmt.Errorf("%s: build GenerateRequest: %w", ConditionalDecodeStepName, err)
+ 	}
+@@ -324,7 +321,6 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
+ 
+ 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
+ 		CapSingleToken:        true,
+-		Media:                 vllmwire.MediaAll,
+ 		RequestPromptTokenIDs: true,
+ 		RequestPromptMedia:    true,
+ 	})
+@@ -400,7 +396,7 @@ func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipel
+ 		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
+ 		prompt = nil
+ 	}
+-	return vllmwire.LegOptions{Media: vllmwire.MediaAll, PreparedPrompt: prompt, ECTransferParams: params}, nil
++	return vllmwire.LegOptions{PreparedPrompt: prompt, ECTransferParams: params}, nil
+ }
+ 
+ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
+@@ -475,7 +471,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
+ 		return fmt.Errorf("decode: vLLM gRPC Generate does not support %s connector", kv.SGLang)
+ 	}
+ 
+-	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
++	var opts vllmwire.LegOptions
+ 	if reqCtx.PrefillRan {
+ 		// Do not attach ec_transfer_params: kv-offloading uses remote_prefiller
+ 		// rather than do_remote_prefill and would otherwise also run EC lookup.
+diff --git a/pkg/coordinator/steps/vllm_grpc_test.go b/pkg/coordinator/steps/vllm_grpc_test.go
+index bff06e47a..988dfd130 100644
+--- a/pkg/coordinator/steps/vllm_grpc_test.go
++++ b/pkg/coordinator/steps/vllm_grpc_test.go
+@@ -549,7 +549,7 @@ func TestVLLMGRPC_FullMediaWithoutEncode(t *testing.T) {
+ 		require.Len(t, probeReq.GetMedia(), 2)
+ 		require.Equal(t, []byte("ipc-tensor-payload"), probeReq.GetMedia()[0].GetFeatures().GetKwargs())
+ 		require.Equal(t, []byte("raw-pixel-payload"), probeReq.GetMedia()[1].GetRawBytes())
+-		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve MediaAll")
++		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve all media")
+ 		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
+ 	})
+ }
+@@ -645,7 +645,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T)
+ 	prefillAllocs := testing.AllocsPerRun(100, func() {
+ 		segs, err := req.FrameSegments(vllmwire.LegOptions{
+ 			CapSingleToken:   true,
+-			Media:            vllmwire.MediaAll,
+ 			KVTransferParams: nixlKV,
+ 		})
+ 		if err != nil || len(segs) == 0 {
+@@ -654,7 +653,6 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T)
+ 	})
+ 	decodeAllocs := testing.AllocsPerRun(100, func() {
+ 		segs, err := req.FrameSegments(vllmwire.LegOptions{
+-			Media:            vllmwire.MediaAll,
+ 			KVTransferParams: nixlKV,
+ 		})
+ 		if err != nil || len(segs) == 0 {
+diff --git a/pkg/epp/engine/usage_salvage.go b/pkg/epp/engine/usage_salvage.go
+index 312eeeb39..b361d0811 100644
+--- a/pkg/epp/engine/usage_salvage.go
++++ b/pkg/epp/engine/usage_salvage.go
+@@ -30,8 +30,9 @@ import (
+ 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+ )
+ 
+-// maxSalvageObjectBytes caps the usage object collected from a dropped line.
+-// Every wire format reports a flat token block well below this size.
++// maxSalvageObjectBytes caps the retained bytes of a usage object collected
++// from a dropped line. Array contents inside the object are skipped, so they
++// do not count toward the cap.
+ const maxSalvageObjectBytes = 64 << 10
+ 
+ // salvageDroppedSSELine feeds the bytes of an SSE line dropped for exceeding
+@@ -96,6 +97,7 @@ type usageSalvager struct {
+ 	objInString bool
+ 	objEscape   bool
+ 	objDepth    int
++	objArrays   int
+ 	last        *fwkrequest.Usage
+ }
+ 
+@@ -178,7 +180,7 @@ func (s *usageSalvager) step(c byte) {
+ 		case '{':
+ 			s.obj = s.obj[:0]
+ 			s.obj = append(s.obj, c)
+-			s.objInString, s.objEscape, s.objDepth = false, false, 1
++			s.objInString, s.objEscape, s.objDepth, s.objArrays = false, false, 1, 0
+ 			s.state = scanCollect
+ 		case '"':
+ 			// Enter the string so its closing quote stays in phase.
+@@ -191,9 +193,13 @@ func (s *usageSalvager) step(c byte) {
+ 			s.step(c)
+ 		}
+ 	case scanCollect:
+-		s.obj = append(s.obj, c)
++		inArray := s.objArrays > 0
+ 		s.trackUsageValue(c)
++		if !inArray || s.objArrays == 0 {
++			s.obj = append(s.obj, c)
++		}
+ 		if s.objDepth == 0 {
++			s.objArrays = 0
+ 			if usage := s.decode(s.obj); usage != nil {
+ 				s.last = usage
+ 			}
+@@ -208,11 +214,14 @@ func (s *usageSalvager) step(c byte) {
+ 		if s.objDepth == 0 {
+ 			s.objInString = false
+ 			s.objEscape = false
++			s.objArrays = 0
+ 			s.state = scanOutsideString
+ 		}
+ 	}
+ }
+ 
++// trackUsageValue updates string, brace, and array-bracket depth for one byte
++// inside a usage value. The caller owns when the value ends.
+ func (s *usageSalvager) trackUsageValue(c byte) {
+ 	switch {
+ 	case s.objEscape:
+@@ -225,6 +234,12 @@ func (s *usageSalvager) trackUsageValue(c byte) {
+ 		s.objDepth++
+ 	case !s.objInString && c == '}':
+ 		s.objDepth--
++	case !s.objInString && c == '[':
++		s.objArrays++
++	case !s.objInString && c == ']':
++		if s.objArrays > 0 {
++			s.objArrays--
++		}
+ 	}
+ }
+ 
+diff --git a/pkg/epp/engine/usage_salvage_test.go b/pkg/epp/engine/usage_salvage_test.go
+index 2c212459e..cb2285131 100644
+--- a/pkg/epp/engine/usage_salvage_test.go
++++ b/pkg/epp/engine/usage_salvage_test.go
+@@ -185,12 +185,14 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	pad := strings.Repeat("x", maxSSELineBytes)
++	entry := `[-0.6931471805599453,100000,"tok\"\\]["]`
++	logprobs := strings.Repeat(entry+`,`, 2000) + entry
+ 	small := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+-	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"length"}}}` + "\n\n"
++	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"length"}}}` + "\n\n"
+ 	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
+ 		`data: {"text":"x","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n"
+ 
+-	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
++	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"stop"}}}` + "\n\n"
+ 
+ 	for name, stream := range map[string]string{
+ 		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
+@@ -277,6 +279,75 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
+ 			name: "nested_under_response",
+ 			line: `data: {"response":{"meta_info":{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}}`,
+ 		},
++		{
++			name: "arrays_before_counts",
++			line: `data: {"meta_info":{"input_token_logprobs":[[-0.5,10,"a"],[null,11,"b"]],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6},
++		},
++		{
++			name: "counts_then_arrays_then_cached",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"output_token_logprobs":[[-0.5,10,"a"],[-0.25,11,"b"]],"output_top_logprobs":[[[0.1,12]]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "arrays_with_fake_counts_and_escapes",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[["{\"meta_info\":{\"prompt_tokens\":999}}"],["\"prompt_tokens\":999"],["\\]"],["[\"x\\\"]"],["{\"a\":[1,2]}"]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "nested_arrays_and_objects_in_arrays",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_top_logprobs":[[{"a":[1,2]},{"prompt_tokens":999,"foo":{"bar":[3,4]}}]],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "repeated_empty_arrays",
++			line: `data: {"meta_info":{"a":[],"b":[],"prompt_tokens":5,"c":[],"completion_tokens":1,"d":[],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "malformed_balanced_array_yields_counts",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[1,],"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "arrays_with_finish_reason_null",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10]],"finish_reason":null}}`,
++		},
++		{
++			name: "arrays_missing_finish_reason",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10]]}}`,
++		},
++		{
++			name: "arrays_without_counts",
++			line: `data: {"meta_info":{"input_token_logprobs":[[-0.5,10]],"finish_reason":{"type":"stop"}}}`,
++		},
++		{
++			name: "nested_fake_counts_inside_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}},"cached_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2}},
++		},
++		{
++			name: "array_wrapped_meta_info",
++			line: `data: {"meta_info":[{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}]}`,
++		},
++		{
++			name: "metadata_usage_inside_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"usage":{"prompt_tokens":99,"completion_tokens":99},"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 1, TotalTokens: 6},
++		},
++		{
++			name: "escaped_meta_info_in_text",
++			line: `data: {"text":"\"meta_info\":{\"prompt_tokens\":999,\"completion_tokens\":999,\"finish_reason\":{\"type\":\"stop\"}}"}`,
++		},
++		{
++			name: "nested_debug_meta_info",
++			line: `data: {"text":"x","debug":{"meta_info":{"prompt_tokens":999,"completion_tokens":999,"finish_reason":{"type":"stop"}}}}`,
++		},
++		{
++			name: "metadata_usage_with_real_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}},"metadata":{"usage":{"prompt_tokens":99,"completion_tokens":99}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 37, CompletionTokens: 8, TotalTokens: 45},
++		},
+ 	}
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+@@ -590,3 +661,133 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
+ 	assert.Equal(t, 999, reqCtx.Usage.CompletionTokens)
+ 	assert.Equal(t, 1998, reqCtx.Usage.TotalTokens)
+ }
++
++func TestOversizedSGLangUsageLineWithLogprobsSalvaged(t *testing.T) {
++	t.Parallel()
++
++	deps := SessionDeps{
++		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
++		Director:       &noopDirector{},
++	}
++	reqCtx := &Session{
++		deps: &deps,
++		RequestContext: requestcontrol.RequestContext{
++			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
++			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
++			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
++		},
++	}
++	pad := strings.Repeat("x", maxSSELineBytes)
++	entry := `[-0.6931471805599453,100000,"tok\"\\][",{"nested":[1,2],"prompt_tokens":999}]`
++	logprobs := strings.Repeat(entry+`,`, 1500) + entry
++	meta := `{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"input_token_logprobs":[` + logprobs + `],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"finish_reason":{"type":"stop"}}`
++	stream := `data: {"text":"` + pad + `","meta_info":` + meta + `}` + "\n\ndata: [DONE]\n\n"
++	require.Greater(t, len(meta), maxSalvageObjectBytes)
++	require.Greater(t, len(stream), maxSSELineBytes)
++
++	idxTok := strings.Index(stream, `tok`)
++	require.Greater(t, idxTok, maxSSELineBytes/2)
++	cuts := []int{0, maxSSELineBytes / 2, idxTok + 2, idxTok + 20, idxTok + 30, len(stream)}
++	for i := 0; i < len(cuts)-1; i++ {
++		reqCtx.handleResponseBody(t.Context(), []byte(stream[cuts[i]:cuts[i+1]]), i == len(cuts)-2)
++	}
++
++	assert.Equal(t, fwkrequest.Usage{
++		PromptTokens:       37,
++		CompletionTokens:   8,
++		TotalTokens:        45,
++		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
++	}, reqCtx.Usage)
++}
++
++func TestOversizedSGLangScalarMetaInfoOverCapSkipped(t *testing.T) {
++	t.Parallel()
++
++	reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
++	line := `data: {"meta_info":{"id":"` + strings.Repeat("i", maxSalvageObjectBytes+32) +
++		`","prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}`
++	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line), true)
++	assert.Nil(t, reqCtx.salvagedUsage)
++}
++
++func TestSalvageMalformedSGLangObjectKeepsOuterState(t *testing.T) {
++	t.Parallel()
++
++	tests := []struct {
++		name string
++		line string
++		want *fwkrequest.Usage
++	}{
++		{
++			name: "unbalanced_close_brace_in_array",
++			line: `data: {"meta_info":{"a":[},"text":"x"}`,
++		},
++		{
++			name: "unbalanced_close_brace_in_array_then_valid_meta_info",
++			line: `data: {"meta_info":{"a":[},"meta_info":{"prompt_tokens":7,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 2, TotalTokens: 9},
++		},
++		{
++			name: "stray_close_bracket_at_zero_array_depth",
++			line: `data: {"meta_info":{"prompt_tokens":5,"a":],"completion_tokens":1,"finish_reason":{"type":"stop"}}}`,
++		},
++		{
++			name: "stray_close_bracket_then_valid_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,"a":]},"meta_info":{"prompt_tokens":9,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11},
++		},
++		{
++			name: "unclosed_array",
++			line: `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10,"a"`,
++		},
++		{
++			name: "malformed_object_then_valid_meta_info",
++			line: `data: {"meta_info":{"prompt_tokens":5,]}, "meta_info":{"prompt_tokens":9,"completion_tokens":2,"finish_reason":{"type":"stop"}}}`,
++			want: &fwkrequest.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11},
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
++			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
++			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
++		})
++	}
++}
++
++func TestSalvageTruncatedSGLangArrayAtEndOfStream(t *testing.T) {
++	t.Parallel()
++
++	reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
++	line := `data: {"meta_info":{"prompt_tokens":5,"completion_tokens":1,"input_token_logprobs":[[-0.5,10,"a"`
++	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line[:50]), false)
++	require.Nil(t, reqCtx.salvagedUsage)
++	salvageDroppedSSELine(t.Context(), reqCtx, []byte(line[50:]), true)
++	assert.Nil(t, reqCtx.salvagedUsage)
++}
++
++func TestSGLangLogprobsUsageUnderLimit(t *testing.T) {
++	t.Parallel()
++
++	parser := sglanghttp.NewSGLangHTTPParser()
++	meta := `{"prompt_tokens":37,"completion_tokens":8,"cached_tokens":12,"input_token_logprobs":[[-0.5,10,"a\"b]c"],[null,11,[1,2,{"x":1}]]],"input_top_logprobs":[[[0.1,12],[0.2,13]]],"finish_reason":{"type":"stop"}}`
++	want := &fwkrequest.Usage{
++		PromptTokens:       37,
++		CompletionTokens:   8,
++		TotalTokens:        45,
++		PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
++	}
++
++	stream := []byte(`data: {"text":"hi","meta_info":` + meta + `}` + "\n\ndata: [DONE]\n\n")
++	got, err := parser.ParseResponse(t.Context(), stream, map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}, true)
++	require.NoError(t, err)
++	require.NotNil(t, got)
++	assert.Equal(t, want, got.Usage)
++
++	body := []byte(`{"text":"hi","meta_info":` + meta + `}`)
++	got, err = parser.ParseResponse(t.Context(), body, nil, true)
++	require.NoError(t, err)
++	require.NotNil(t, got)
++	assert.Equal(t, want, got.Usage)
++}
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md b/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md
+index 3d8e055b8..5f4fd5dbe 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md
+@@ -104,9 +104,11 @@ gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+ the memory backend's counters include the window index.
+ 
+ Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
+-vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
+-to warm a pod's index from its current cache state. This is experimental: it
+-requires a vLLM build with
++the engine serves KV-event snapshots (offset by data-parallel rank like
++`socketPort`) to warm a pod's index from its current cache state. This is
++experimental: it requires an SGLang build that includes
++[sgl-project/sglang#54706](https://github.com/sgl-project/sglang/pull/54706) or
++a vLLM build with
+ [vllm-project/vllm#57789](https://github.com/vllm-project/vllm/pull/57789),
+ whose wire format can still change.
+ 
+@@ -118,7 +120,8 @@ ranks of one pod are scored separately. Without pod discovery, the index learns
+ a pod's identity from the event topic, and all ranks of a pod share one score.
+ 
+ A rank endpoint's subscriber dials `socketPort` plus the endpoint's
+-data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
++data-parallel rank, as vLLM and SGLang offset each engine's publisher and
++snapshot ports.
+ 
+ For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
+ When using `kvEventsSourceRef`, configure it on the referenced source instead.
+@@ -127,13 +130,34 @@ See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-ev
+ A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
+ the event sequence loads the snapshot, then follows live events after the
+ snapshot's sequence number. A restart shows as a sequence that moves backwards
+-or as a new publisher identity, which vLLM sends with every batch and snapshot.
+-While the snapshot fails, is unavailable or comes from another publisher
+-identity, the pod is indexed from live events alone and the load is retried
+-after a 30-second cooldown. A sequence gap clears the pod's indexed state
+-before the load, so a failed load after a gap leaves the pod to rebuild from
+-live events. A snapshot that loads replaces that state. `replaySocketPort` is
+-deprecated and ignored.
++or as a new publisher identity, which a vLLM or SGLang publisher that serves
++snapshots sends with every batch and snapshot. While the snapshot fails, is
++unavailable or comes from another publisher identity, the pod is indexed from
++live events alone and the load is retried after a 30-second cooldown. An SGLang
++publisher that reports a failed state is asked again only after it restarts
++with a new identity, and one that reports it is busy is asked again within the
++same load. A gap in the live stream clears the pod's indexed state before the
++load, so a failed load after a gap leaves the pod to rebuild from live events.
++Once an SGLang publisher has reported a failed state, no load follows a gap, and
++the pod keeps its indexed state. A snapshot that loads replaces that state.
++`replaySocketPort` is deprecated and ignored.
++
++An SGLang subscriber loads the snapshot as soon as it connects. Once the live
++stream has been silent for 5 seconds, the subscriber also asks the snapshot
++port every 5 seconds for the engine's last sequence number and publisher
++identity, so it sees a restart or a gap while the engine is idle. Unlike a gap
++in the live stream, a gap found this way keeps the pod's indexed state until a
++snapshot loads. A sequence number that keeps moving while no live frame arrives
++means the connection delivers nothing, so the subscriber reconnects and loads
++the snapshot on connect. The pod keeps its indexed state through the reconnect.
++If that load fails and its reply does not show a restart, the state stays, with
++live events added to it, until a later load replaces it.
++
++Every SGLang reply names the engine's topic. When the topic does not start with
++`topicFilter`, which drops all of that engine's live events, the subscriber logs
++an error with both values and does not load the snapshot. It keeps asking for
++the sequence number, and loads a snapshot once the engine restarts with a
++matching topic.
+ 
+ `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
+ the snapshot loads in flight across all pods. Pods beyond it wait
+diff --git a/pkg/kvevents/engineadapter/sglang_snapshot.go b/pkg/kvevents/engineadapter/sglang_snapshot.go
+new file mode 100644
+index 000000000..83e97823f
+--- /dev/null
++++ b/pkg/kvevents/engineadapter/sglang_snapshot.go
+@@ -0,0 +1,92 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package engineadapter
++
++import (
++	"fmt"
++
++	"github.com/vmihailenco/msgpack/v5"
++
++	"github.com/llm-d/llm-d-router/pkg/kvevents"
++)
++
++// sglangSnapshotFormat is the KVSnapshotHeader format this adapter reads.
++const sglangSnapshotFormat = 1
++
++// sglangSnapshotRequiredFields is the number of fields every KVSnapshotHeader
++// carries.
++const sglangSnapshotRequiredFields = 7
++
++var _ kvevents.ChunkedSnapshotDecoder = (*SGLangAdapter)(nil)
++
++// DecodeSnapshotChunk decodes one message of an SGLang snapshot reply:
++// a KVSnapshotHeader ([format, status, cursor, index, total, publisher_id,
++// topic], a msgpack array) and a KVEventBatch of BlockStored events, parents
++// before children. The status takes the values of kvevents.SnapshotStatus.
++// Fields after the topic are ignored, so the publisher can append fields
++// without a new format. The live stream resumes after the cursor.
++func (s *SGLangAdapter) DecodeSnapshotChunk(frames [][]byte) (kvevents.SnapshotChunk, error) {
++	if len(frames) != 2 {
++		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot chunk with %d frames", len(frames))
++	}
++	chunk, err := decodeSGLangSnapshotHeader(frames[0])
++	if err != nil {
++		return kvevents.SnapshotChunk{}, err
++	}
++	chunk.Batches = [][]byte{frames[1]}
++	return chunk, nil
++}
++
++// DecodeSnapshotCursor decodes the reply to a cursor request: a lone
++// KVSnapshotHeader with total 0.
++func (s *SGLangAdapter) DecodeSnapshotCursor(frames [][]byte) (kvevents.SnapshotChunk, error) {
++	if len(frames) != 1 {
++		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang cursor reply with %d frames", len(frames))
++	}
++	chunk, err := decodeSGLangSnapshotHeader(frames[0])
++	if err != nil {
++		return kvevents.SnapshotChunk{}, err
++	}
++	if chunk.Total != 0 {
++		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang cursor reply announcing %d chunks", chunk.Total)
++	}
++	return chunk, nil
++}
++
++func decodeSGLangSnapshotHeader(frame []byte) (kvevents.SnapshotChunk, error) {
++	var fields []msgpack.RawMessage
++	if err := msgpack.Unmarshal(frame, &fields); err != nil {
++		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot header: %w", err)
++	}
++	if len(fields) < sglangSnapshotRequiredFields {
++		return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot header with %d fields", len(fields))
++	}
++	var format int
++	var chunk kvevents.SnapshotChunk
++	for i, target := range []any{
++		&format, &chunk.Status, &chunk.Cut, &chunk.Index, &chunk.Total, &chunk.PublisherID,
++		&chunk.Topic,
++	} {
++		if err := msgpack.Unmarshal(fields[i], target); err != nil {
++			return kvevents.SnapshotChunk{}, fmt.Errorf("SGLang snapshot header field %d: %w", i, err)
++		}
++	}
++	if format != sglangSnapshotFormat {
++		return kvevents.SnapshotChunk{}, fmt.Errorf("unsupported SGLang snapshot format %d", format)
++	}
++	return chunk, nil
++}
+diff --git a/pkg/kvevents/engineadapter/sglang_snapshot_test.go b/pkg/kvevents/engineadapter/sglang_snapshot_test.go
+new file mode 100644
+index 000000000..5c40828d7
+--- /dev/null
++++ b/pkg/kvevents/engineadapter/sglang_snapshot_test.go
+@@ -0,0 +1,161 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package engineadapter
++
++import (
++	"bytes"
++	"encoding/hex"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vmihailenco/msgpack/v5"
++
++	"github.com/llm-d/llm-d-router/pkg/kvevents"
++)
++
++// sglangPublisherHeader returns a KVSnapshotHeader as SGLang's publisher
++// encodes it: the array header and the fields before publisher_id in hex,
++// then id (bin8) and the topic "kv@m".
++func sglangPublisherHeader(t *testing.T, fieldsHex string, id []byte) []byte {
++	t.Helper()
++	header, err := hex.DecodeString(fieldsHex)
++	require.NoError(t, err)
++	header = append(append(header, 0xc4, byte(len(id))), id...)
++	return append(header, 0xa4, 'k', 'v', '@', 'm')
++}
++
++func TestSGLangDecodeSnapshotChunk_PublisherHeader(t *testing.T) {
++	// SGLang's KVSnapshotHeader for format 1, status ok, cursor 1, chunk 0
++	// of 1, as its publisher encodes it.
++	id := bytes.Repeat([]byte{7}, 16)
++	header := sglangPublisherHeader(t, "970100010001", id)
++	batch := []byte{0x93}
++
++	chunk, err := NewSGLangAdapter().DecodeSnapshotChunk([][]byte{header, batch})
++	require.NoError(t, err)
++	assert.Equal(t, kvevents.SnapshotOK, chunk.Status)
++	assert.Equal(t, int64(1), chunk.Cut)
++	assert.Equal(t, 0, chunk.Index)
++	assert.Equal(t, 1, chunk.Total)
++	assert.Equal(t, id, chunk.PublisherID)
++	assert.Equal(t, "kv@m", chunk.Topic)
++	assert.Equal(t, [][]byte{batch}, chunk.Batches)
++}
++
++func TestSGLangDecodeSnapshotChunk_NothingPublishedYet(t *testing.T) {
++	header, err := msgpack.Marshal([]any{1, 0, -1, 0, 1, bytes.Repeat([]byte{1}, 16), ""})
++	require.NoError(t, err)
++	chunk, err := NewSGLangAdapter().DecodeSnapshotChunk([][]byte{header, {0x93}})
++	require.NoError(t, err)
++	assert.Equal(t, int64(-1), chunk.Cut)
++}
++
++func TestSGLangDecodeSnapshotChunk_FieldsAfterTopicAreIgnored(t *testing.T) {
++	header, err := msgpack.Marshal([]any{1, 1, 4, 0, 1, []byte{}, "kv@m", 7})
++	require.NoError(t, err)
++	chunk, err := NewSGLangAdapter().DecodeSnapshotChunk([][]byte{header, {0x93}})
++	require.NoError(t, err)
++	assert.Equal(t, kvevents.SnapshotFailed, chunk.Status)
++	assert.Equal(t, "kv@m", chunk.Topic)
++}
++
++func TestSGLangDecodeSnapshotChunk_Status(t *testing.T) {
++	for name, tc := range map[string]struct {
++		status int
++		want   kvevents.SnapshotStatus
++	}{
++		"ok":      {0, kvevents.SnapshotOK},
++		"failed":  {1, kvevents.SnapshotFailed},
++		"busy":    {2, kvevents.SnapshotBusy},
++		"unknown": {7, 7},
++	} {
++		t.Run(name, func(t *testing.T) {
++			header, err := msgpack.Marshal([]any{1, tc.status, 4, 0, 1, []byte{}, "kv@m"})
++			require.NoError(t, err)
++			chunk, err := NewSGLangAdapter().DecodeSnapshotChunk([][]byte{header, {0x93}})
++			require.NoError(t, err)
++			assert.Equal(t, tc.want, chunk.Status)
++		})
++	}
++}
++
++func TestSGLangDecodeSnapshotChunk_Errors(t *testing.T) {
++	adapter := NewSGLangAdapter()
++	good, err := msgpack.Marshal([]any{1, 0, 4, 0, 1, []byte{}, "kv@m"})
++	require.NoError(t, err)
++	otherFormat, err := msgpack.Marshal([]any{2, 0, 4, 0, 1, []byte{}, "kv@m"})
++	require.NoError(t, err)
++	noTopic, err := msgpack.Marshal([]any{1, 0, 4, 0, 1, []byte{}})
++	require.NoError(t, err)
++	short, err := msgpack.Marshal([]any{1, 0, 4, 0, 1})
++	require.NoError(t, err)
++	statusNotAnInt, err := msgpack.Marshal([]any{1, true, 4, 0, 1, []byte{}, "kv@m"})
++	require.NoError(t, err)
++	topicNotString, err := msgpack.Marshal([]any{1, 0, 4, 0, 1, []byte{}, 5})
++	require.NoError(t, err)
++
++	for name, frames := range map[string][][]byte{
++		"one_frame":          {good},
++		"three_frames":       {good, {0x93}, {0x93}},
++		"other_format":       {otherFormat, {0x93}},
++		"short_header":       {short, {0x93}},
++		"not_an_array":       {{0xc3}, {0x93}},
++		"vllm_like_cut":      {{0, 0, 0, 0, 0, 0, 0, 5}, {0x93}},
++		"no_topic":           {noTopic, {0x93}},
++		"topic_not_a_string": {topicNotString, {0x93}},
++		"status_not_an_int":  {statusNotAnInt, {0x93}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			_, err := adapter.DecodeSnapshotChunk(frames)
++			assert.Error(t, err)
++		})
++	}
++}
++
++func TestSGLangDecodeSnapshotCursor_PublisherReply(t *testing.T) {
++	// The reply to a cursor request at cursor 5, as SGLang's publisher
++	// encodes it: the header alone, with total 0.
++	id := bytes.Repeat([]byte{7}, 16)
++	reply := sglangPublisherHeader(t, "970100050000", id)
++
++	cursor, err := NewSGLangAdapter().DecodeSnapshotCursor([][]byte{reply})
++	require.NoError(t, err)
++	assert.Equal(t, kvevents.SnapshotOK, cursor.Status)
++	assert.Equal(t, int64(5), cursor.Cut)
++	assert.Equal(t, 0, cursor.Total)
++	assert.Equal(t, id, cursor.PublisherID)
++	assert.Equal(t, "kv@m", cursor.Topic)
++	assert.Empty(t, cursor.Batches)
++}
++
++func TestSGLangDecodeSnapshotCursor_Errors(t *testing.T) {
++	adapter := NewSGLangAdapter()
++	id := bytes.Repeat([]byte{7}, 16)
++	reply := sglangPublisherHeader(t, "970100050000", id)
++	oneChunk := sglangPublisherHeader(t, "970100050001", id)
++
++	for name, frames := range map[string][][]byte{
++		"announces_a_chunk": {oneChunk},
++		"two_frames":        {reply, {0x93}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			_, err := adapter.DecodeSnapshotCursor(frames)
++			assert.Error(t, err)
++		})
++	}
++}
+diff --git a/pkg/kvevents/export_test.go b/pkg/kvevents/export_test.go
+index c13cc7c94..151becfbf 100644
+--- a/pkg/kvevents/export_test.go
++++ b/pkg/kvevents/export_test.go
+@@ -18,6 +18,7 @@ package kvevents
+ 
+ import (
+ 	"context"
++	"time"
+ 
+ 	"github.com/cespare/xxhash/v2"
+ 
+@@ -36,6 +37,22 @@ func (p *Pool) ProcessRawMessageForTest(ctx context.Context, msg *RawMessage) {
+ 	p.processRawMessage(ctx, msg)
+ }
+ 
++// NewPoolWithSnapshotTimeoutForTest creates a Pool whose snapshot loads give up
++// after timeout, for external package tests. Zero keeps the default.
++func NewPoolWithSnapshotTimeoutForTest(
++	cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProcessor,
++	adapter EngineAdapter, timeout time.Duration,
++) (*Pool, error) {
++	pool, err := NewPool(cfg, index, tokenProcessor, adapter)
++	if err != nil {
++		return nil, err
++	}
++	if timeout > 0 {
++		pool.snapshotTimeout = timeout
++	}
++	return pool, nil
++}
++
+ // ReplayTimersForTest exposes replayTimers to external package tests.
+ type ReplayTimersForTest = replayTimers
+ 
+diff --git a/pkg/kvevents/pool.go b/pkg/kvevents/pool.go
+index 986ca07d5..7586a8ff8 100644
+--- a/pkg/kvevents/pool.go
++++ b/pkg/kvevents/pool.go
+@@ -256,8 +256,9 @@ type PodDiscoveryConfig struct {
+ 	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
+ 	// snapshot served at SnapshotSocketPort.
+ 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
+-	// SnapshotSocketPort is the port where vLLM pods serve KV cache snapshots,
+-	// offset by rank like SocketPort. Disabled when not set (0 or negative).
++	// SnapshotSocketPort is the port where vLLM or SGLang pods serve KV cache
++	// snapshots, offset by rank like SocketPort. Disabled when not set (0 or
++	// negative).
+ 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
+ 	// GrpcBasePort is the base port of the engine's per-rank GetServerInfo
+ 	// gRPC servers, offset by rank index like SocketPort. When set, the
+diff --git a/pkg/kvevents/snapshot_chunks.go b/pkg/kvevents/snapshot_chunks.go
+new file mode 100644
+index 000000000..1c22f193a
+--- /dev/null
++++ b/pkg/kvevents/snapshot_chunks.go
+@@ -0,0 +1,207 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package kvevents
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"math/rand/v2"
++	"strings"
++	"time"
++
++	"github.com/go-zeromq/zmq4"
++)
++
++// SnapshotChunk is one message of a snapshot that an engine serves in parts.
++type SnapshotChunk struct {
++	// Status is the publisher's answer to the request.
++	Status SnapshotStatus
++	// Cut is the last live sequence the snapshot covers; -1 before the first.
++	Cut int64
++	// Index numbers the chunk from 0 among Total chunks.
++	Index, Total int
++	// PublisherID is the identity the publisher's live batches carry.
++	PublisherID []byte
++	// Topic is the topic of the publisher's live frames.
++	Topic string
++	// Batches are event batch payloads, decoded like live payloads.
++	Batches [][]byte
++}
++
++// SnapshotStatus is a publisher's answer to a snapshot or cursor request.
++// Values other than SnapshotOK and SnapshotBusy count as SnapshotFailed.
++type SnapshotStatus int
++
++const (
++	// SnapshotOK is a reply that carries the snapshot or the cursor.
++	SnapshotOK SnapshotStatus = 0
++	// SnapshotFailed is a publisher whose state failed. It cannot serve a
++	// snapshot until it restarts, with a new publisher identity.
++	SnapshotFailed SnapshotStatus = 1
++	// SnapshotBusy is a publisher with too many snapshot requests waiting.
++	// SGLang answers cursor requests at once, never with this status.
++	SnapshotBusy SnapshotStatus = 2
++)
++
++// ChunkedSnapshotDecoder is implemented by an EngineAdapter whose engine
++// answers a snapshot request with several messages, each one part of the
++// snapshot. The subscriber asks over a DEALER socket and loads the snapshot
++// only once every part is in, so a load is all or nothing as with vLLM's
++// single reply.
++//
++// The engine also answers a cursor request with its stream's last sequence,
++// publisher identity and topic, and no snapshot. pollCursor reads it while
++// the stream is idle.
++type ChunkedSnapshotDecoder interface {
++	// DecodeSnapshotChunk decodes one reply message, without the empty
++	// delimiter frame.
++	DecodeSnapshotChunk(frames [][]byte) (SnapshotChunk, error)
++	// DecodeSnapshotCursor decodes a cursor reply, without the empty
++	// delimiter frame.
++	DecodeSnapshotCursor(frames [][]byte) (SnapshotChunk, error)
++}
++
++// snapshotRequest is the request frame vLLM and SGLang publishers both read.
++const snapshotRequest = "snapshot"
++
++const cursorRequest = "cursor"
++
++var (
++	// Both come with the identity of the publisher that answered, and
++	// errSnapshotFailed with its cursor.
++	errSnapshotFailed = errors.New("publisher cannot serve a snapshot until it restarts")
++	errSnapshotBusy   = errors.New("snapshot publisher busy")
++)
++
++// A wait for a busy publisher is drawn within 20% of the backoff.
++const (
++	snapshotBusyBackoff    = 500 * time.Millisecond
++	snapshotBusyBackoffMax = 4 * time.Second
++)
++
++// fetchChunkedSnapshot requests a snapshot served in numbered chunks, and asks
++// a busy publisher again. ctx bounds the whole fetch.
++func (z *zmqSubscriber) fetchChunkedSnapshot(
++	ctx context.Context, decoder ChunkedSnapshotDecoder,
++) (int64, []byte, [][]byte, error) {
++	for backoff := snapshotBusyBackoff; ; backoff = min(2*backoff, snapshotBusyBackoffMax) {
++		cut, publisherID, batches, err := z.requestChunkedSnapshot(ctx, decoder)
++		if !errors.Is(err, errSnapshotBusy) {
++			return cut, publisherID, batches, err
++		}
++		// Jitter spreads out the subscribers that a publisher turned away together.
++		wait := backoff - backoff/5 + rand.N(2*backoff/5) //#nosec G404 -- jitter
++		select {
++		case <-time.After(wait):
++		case <-ctx.Done():
++			return 0, publisherID, nil, fmt.Errorf("%w: %w", err, ctx.Err())
++		}
++	}
++}
++
++// requestChunkedSnapshot sends one snapshot request over its own connection.
++func (z *zmqSubscriber) requestChunkedSnapshot(
++	ctx context.Context, decoder ChunkedSnapshotDecoder,
++) (int64, []byte, [][]byte, error) {
++	dealer := zmq4.NewDealer(ctx, zmq4.WithTimeout(z.pool.snapshotTimeout), zmq4.WithDialerMaxRetries(0))
++	defer dealer.Close()
++	if err := dealer.Dial(z.snapshotEndpoint); err != nil {
++		return 0, nil, nil, err
++	}
++	if err := dealer.SendMulti(zmq4.NewMsgFrom([]byte{}, []byte(snapshotRequest))); err != nil {
++		return 0, nil, nil, err
++	}
++	var first SnapshotChunk
++	var batches [][]byte
++	z.snapshotTopic = ""
++	for index := 0; ; index++ {
++		msg, err := dealer.Recv()
++		if err != nil {
++			return 0, first.PublisherID, nil, fmt.Errorf("receiving snapshot chunk %d: %w", index, err)
++		}
++		frames := msg.Frames
++		if len(frames) > 0 && len(frames[0]) == 0 {
++			frames = frames[1:]
++		}
++		chunk, err := decoder.DecodeSnapshotChunk(frames)
++		if err != nil {
++			return 0, nil, nil, err
++		}
++		if err := z.checkTopic(chunk.Topic); err != nil {
++			return 0, chunk.PublisherID, nil, err
++		}
++		if chunk.Status == SnapshotBusy {
++			return 0, chunk.PublisherID, nil, errSnapshotBusy
++		}
++		if chunk.Status != SnapshotOK {
++			return chunk.Cut, chunk.PublisherID, nil, errSnapshotFailed
++		}
++		if index == 0 {
++			if chunk.Total < 1 {
++				return 0, nil, nil, fmt.Errorf("snapshot of %d chunks", chunk.Total)
++			}
++			first = chunk
++		}
++		if chunk.Index != index || chunk.Total != first.Total || chunk.Cut != first.Cut ||
++			!bytes.Equal(chunk.PublisherID, first.PublisherID) {
++			return 0, nil, nil, fmt.Errorf(
++				"snapshot chunk %d of %d at cut %d does not follow chunk %d of %d at cut %d",
++				chunk.Index, chunk.Total, chunk.Cut, index-1, first.Total, first.Cut)
++		}
++		batches = append(batches, chunk.Batches...)
++		if index == first.Total-1 {
++			z.snapshotTopic = first.Topic
++			return first.Cut, first.PublisherID, batches, nil
++		}
++	}
++}
++
++// checkTopic rejects a publisher whose live frames the topic filter drops. No
++// event would follow its snapshot, and its cursor would stay ahead of the
++// stream.
++func (z *zmqSubscriber) checkTopic(topic string) error {
++	if !strings.HasPrefix(topic, z.topicFilter) {
++		return fmt.Errorf("publisher topic %q does not start with topicFilter %q", topic, z.topicFilter)
++	}
++	return nil
++}
++
++const cursorTimeout = 2 * time.Second
++
++func (z *zmqSubscriber) fetchCursor(ctx context.Context, decoder ChunkedSnapshotDecoder) (SnapshotChunk, error) {
++	ctx, cancel := context.WithTimeout(ctx, cursorTimeout)
++	defer cancel()
++	dealer := zmq4.NewDealer(ctx, zmq4.WithTimeout(cursorTimeout), zmq4.WithDialerMaxRetries(0))
++	defer dealer.Close()
++	if err := dealer.Dial(z.snapshotEndpoint); err != nil {
++		return SnapshotChunk{}, err
++	}
++	if err := dealer.SendMulti(zmq4.NewMsgFrom([]byte{}, []byte(cursorRequest))); err != nil {
++		return SnapshotChunk{}, err
++	}
++	msg, err := dealer.Recv()
++	if err != nil {
++		return SnapshotChunk{}, err
++	}
++	frames := msg.Frames
++	if len(frames) > 0 && len(frames[0]) == 0 {
++		frames = frames[1:]
++	}
++	return decoder.DecodeSnapshotCursor(frames)
++}
+diff --git a/pkg/kvevents/zmq_subscriber.go b/pkg/kvevents/zmq_subscriber.go
+index b85e8ceee..4d5c25a7b 100644
+--- a/pkg/kvevents/zmq_subscriber.go
++++ b/pkg/kvevents/zmq_subscriber.go
+@@ -18,6 +18,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"encoding/binary"
++	"errors"
+ 	"fmt"
+ 	"sync"
+ 	"sync/atomic"
+@@ -34,24 +35,37 @@ import (
+ )
+ 
+ const (
+-	retryInterval         = 5 * time.Second
+-	defaultReplayCooldown = 30 * time.Second
+-	snapshotTimeout       = 30 * time.Second
+-	publisherIDSize       = 16
++	retryInterval             = 5 * time.Second
++	defaultReplayCooldown     = 30 * time.Second
++	snapshotTimeout           = 30 * time.Second
++	publisherIDSize           = 16
++	defaultCursorPollInterval = 5 * time.Second
+ )
+ 
+-// replayTimers configures the snapshot cooldown. A zero or negative Cooldown
+-// falls back to the package default.
++// replayTimers configures the snapshot cooldown, the cursor poll and the wait
++// before a reconnect. Zero or negative fields fall back to the package
++// defaults.
+ type replayTimers struct {
+ 	// Cooldown is the minimum interval after a failed snapshot before the next
+ 	// attempt, and between endpoint resyncs.
+ 	Cooldown time.Duration
++	// CursorPoll is how long a stream from a ChunkedSnapshotDecoder engine stays silent
++	// before the subscriber asks the publisher for its cursor.
++	CursorPoll time.Duration
++	// RetryInterval is how long Start waits before it connects again.
++	RetryInterval time.Duration
+ }
+ 
+ func (t replayTimers) withDefaults() replayTimers {
+ 	if t.Cooldown <= 0 {
+ 		t.Cooldown = defaultReplayCooldown
+ 	}
++	if t.CursorPoll <= 0 {
++		t.CursorPoll = defaultCursorPollInterval
++	}
++	if t.RetryInterval <= 0 {
++		t.RetryInterval = retryInterval
++	}
+ 	return t
+ }
+ 
+@@ -82,6 +96,21 @@ type zmqSubscriber struct {
+ 	// publisherID identifies the engine process behind the live stream; it
+ 	// changes only when the engine restarts.
+ 	publisherID []byte
++	// failedPublisher is the last publisher that answered with SnapshotFailed.
++	failedPublisher []byte
++	// snapshotTopic is the topic the last chunked snapshot named.
++	snapshotTopic string
++	// lastFrameAt is when the last live frame arrived.
++	lastFrameAt time.Time
++	// cursorAhead is a cursor beyond lastSeq that a poll found, -1 for none.
++	cursorAhead int64
++	// countedCursor is the publisher's cursor through which batches are
++	// accounted for: counted as missed by a poll, or published before a failed
++	// publisher's first reply. -1 is none.
++	countedCursor int64
++	// cursorFailing is set from a failed cursor poll until one succeeds, so a
++	// run of failures is logged once.
++	cursorFailing bool
+ 
+ 	// resync is set when a consumer dropped its state for this endpoint while
+ 	// the stream stayed continuous, so only a rebuild restores that state.
+@@ -109,6 +138,8 @@ func newZMQSubscriber(
+ 		remote:           remote,
+ 		topicFilter:      topicFilter,
+ 		replayTimers:     (replayTimers{}).withDefaults(),
++		cursorAhead:      -1,
++		countedCursor:    -1,
+ 	}
+ }
+ 
+@@ -157,7 +188,7 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
+ 			z.runSubscriber(ctx)
+ 			// wait before retrying, unless the context has been canceled.
+ 			select {
+-			case <-time.After(retryInterval):
++			case <-time.After(z.replayTimers.RetryInterval):
+ 				metrics.SubscriberReconnections.WithLabelValues(z.podIdentifier).Inc()
+ 				logger.Info("retrying zmq-subscriber")
+ 			case <-ctx.Done():
+@@ -203,17 +234,66 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
+ 		return
+ 	}
+ 
++	// A ChunkedSnapshotDecoder engine names its topic in the snapshot, so the
++	// load need not wait for a live frame, which an idle engine never sends.
++	// Batches published before the subscription took effect show up as a gap
++	// at the first live frame or at a cursor poll.
++	decoder, polls := z.pool.adapter.(ChunkedSnapshotDecoder)
++	polls = polls && z.snapshotEndpoint != ""
++	if polls && !z.hasLastSeq && z.canAttemptReplay() {
++		logger.Info("Requesting snapshot on connect",
++			"endpoint", z.endpoint, "snapshotEndpoint", z.snapshotEndpoint)
++		z.requestSnapshot(ctx, "", true)
++	}
++
++	frames := make(chan zmq4.Msg)
++	recvErr := make(chan error, 1)
++	stop := make(chan struct{})
++	defer close(stop)
++	go func() {
++		for {
++			msg, err := sub.Recv()
++			if err != nil {
++				recvErr <- err
++				return
++			}
++			select {
++			case frames <- msg:
++			case <-stop:
++				return
++			}
++		}
++	}()
++	var poll <-chan time.Time
++	if polls {
++		ticker := time.NewTicker(z.replayTimers.CursorPoll)
++		defer ticker.Stop()
++		poll = ticker.C
++	}
++	z.lastFrameAt = time.Now()
++
+ 	debugLogger := logger.V(logging.DEBUG)
+ 	for {
+-		msg, err := sub.Recv()
+-		if err != nil {
++		var msg zmq4.Msg
++		select {
++		case msg = <-frames:
++		case err := <-recvErr:
+ 			if ctx.Err() != nil {
+ 				return
+ 			}
+ 			metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "recv").Inc()
+ 			debugLogger.Error(err, "Failed to receive message from zmq subscriber", "endpoint", z.endpoint)
+ 			return
++		case <-poll:
++			if z.pollCursor(ctx, decoder) {
++				// Start reconnects, and the snapshot loads on connect.
++				return
++			}
++			continue
++		case <-ctx.Done():
++			return
+ 		}
++		z.lastFrameAt = time.Now()
+ 		metrics.MessagesReceived.WithLabelValues(z.podIdentifier).Inc()
+ 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
+ 		if !ok {
+@@ -257,7 +337,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
+ 			z.hasLastLiveSeq = false
+ 			z.lastReplayFailure = time.Time{}
+ 			snapshotAttempted = true
+-			z.requestSnapshot(ctx, topic)
++			z.requestSnapshot(ctx, topic, false)
++			// Gaps in the new stream are measured from this frame. A failed
++			// reply's cursor can be past frames that are still to arrive.
++			z.countedCursor = -1
+ 		} else if z.takeResync() {
+ 			logger.Info("Rebuilding endpoint state for consumers that requested a resync",
+ 				"lastSeq", z.lastSeq, "lastLiveSeq", z.lastLiveSeq, "endpoint", z.endpoint)
+@@ -269,6 +352,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
+ 			continue
+ 		}
+ 		prevLiveSeq, hadLiveSeq := z.lastLiveSeq, z.hasLastLiveSeq
++		seen, known := z.countedThrough()
+ 		z.lastLiveSeq = seq
+ 		z.hasLastLiveSeq = true
+ 
+@@ -288,6 +372,13 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
+ 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+ 				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
+ 			}
++			if z.snapshotsFailed() {
++				// No snapshot can fill the gap, so the pod follows live events alone.
++				z.hasLastSeq = false
++				z.setLiveOnly(true)
++				z.addTask(ctx, topic, seq, payload)
++				continue
++			}
+ 			if !z.canAttemptReplay() {
+ 				metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
+ 				debugLogger.Info("Dropping event while the snapshot is in cooldown",
+@@ -301,7 +392,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
+ 			snapshotAttempted = true
+ 			z.resetForSource(topic)
+ 			z.hasLastSeq = false
+-			z.requestSnapshot(ctx, topic)
++			z.requestSnapshot(ctx, topic, false)
+ 		}
+ 
+ 		if !z.hasLastSeq && seq > 0 {
+@@ -309,11 +400,15 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
+ 			if !snapshotAttempted && z.canAttemptReplay() {
+ 				logger.Info("Joining mid-stream, loading snapshot",
+ 					"currentSeq", seq, "endpoint", z.endpoint)
+-				rebuilt = z.requestSnapshot(ctx, topic)
++				rebuilt = z.requestSnapshot(ctx, topic, false)
+ 			}
+ 			if !rebuilt {
+ 				// Without a base the pod is indexed from live events alone,
+ 				// as it is without a snapshot endpoint.
++				if !snapshotAttempted && z.snapshotsFailed() && known && seq > seen+1 {
++					metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
++					metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - seen - 1))
++				}
+ 				z.setLiveOnly(true)
+ 				z.addTask(ctx, topic, seq, payload)
+ 				continue
+@@ -412,7 +507,7 @@ func (z *zmqSubscriber) resyncConsumers(ctx context.Context, topic string) {
+ 	}
+ 	z.resyncing, z.resyncThrough = true, through
+ 	defer func() { z.resyncing = false }()
+-	if !z.requestSnapshot(ctx, topic) {
++	if !z.requestSnapshot(ctx, topic, false) {
+ 		z.resync.Store(true)
+ 	}
+ }
+@@ -449,7 +544,44 @@ func (z *zmqSubscriber) takeResync() bool {
+ }
+ 
+ func (z *zmqSubscriber) canAttemptReplay() bool {
+-	return z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown
++	return !z.snapshotsFailed() &&
++		(z.lastReplayFailure.IsZero() || time.Since(z.lastReplayFailure) >= z.replayTimers.Cooldown)
++}
++
++// snapshotsFailed reports whether the live stream's publisher answered with
++// SnapshotFailed.
++func (z *zmqSubscriber) snapshotsFailed() bool {
++	return z.failedPublisher != nil && bytes.Equal(z.failedPublisher, z.publisherID)
++}
++
++// markSnapshotFailed holds off snapshot requests to publisherID. A stream
++// whose publisher is not known yet takes this one, so a different identity
++// later shows as a restart. Gaps in a stream without a known sequence are
++// measured from cut, the publisher's cursor.
++func (z *zmqSubscriber) markSnapshotFailed(publisherID []byte, cut int64) {
++	if z.publisherID == nil {
++		z.publisherID = bytes.Clone(publisherID)
++	}
++	z.failedPublisher = bytes.Clone(publisherID)
++	if _, known := z.countedThrough(); !known && cut >= 0 {
++		z.countedCursor = cut
++	}
++}
++
++// countedThrough returns the sequence through which the batches of the live
++// stream's publisher are accounted for, and whether there is one.
++func (z *zmqSubscriber) countedThrough() (uint64, bool) {
++	seq, known := uint64(0), false
++	if z.countedCursor >= 0 {
++		seq, known = uint64(z.countedCursor), true
++	}
++	if z.hasLastSeq {
++		seq, known = max(seq, z.lastSeq), true
++	}
++	if z.hasLastLiveSeq {
++		seq, known = max(seq, z.lastLiveSeq), true
++	}
++	return seq, known
+ }
+ 
+ // setLiveOnly moves LiveOnlySubscribers when liveOnly changes.
+@@ -465,19 +597,147 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
+ 	}
+ }
+ 
++// pollCursor checks the cursor of a silent publisher. A different
++// publisher identity is a restart. A cursor ahead of the stream is a gap if,
++// at the next poll the publisher answers, the stream is still behind it:
++// batches in flight at the first poll would have arrived by then. If the
++// cursor is the same at both polls, batches were lost before the publisher
++// went idle, and a new snapshot fills them. If it moved, pollCursor returns
++// true for the subscriber to reconnect. A publisher that cannot serve a
++// snapshot is still polled, and its gaps are counted without one.
++func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotDecoder) bool {
++	failed := z.snapshotsFailed()
++	if time.Since(z.lastFrameAt) < z.replayTimers.CursorPoll || (!failed && !z.canAttemptReplay()) {
++		return false
++	}
++	logger := log.FromContext(ctx).WithName("zmq-cursor").WithValues("podIdentifier", z.podIdentifier)
++	state, err := z.fetchCursor(ctx, decoder)
++	restarted := err == nil && z.publisherID != nil && !bytes.Equal(state.PublisherID, z.publisherID)
++	if err == nil && !restarted {
++		err = z.checkTopic(state.Topic)
++	}
++	if err != nil {
++		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "cursor").Inc()
++		if !z.cursorFailing {
++			logger.Error(err, "Failed to poll cursor", "snapshotEndpoint", z.snapshotEndpoint)
++		}
++		z.cursorFailing = true
++		return false
++	}
++	z.cursorFailing = false
++	topic := state.Topic
++	if restarted {
++		logger.Info("Cursor shows a restarted publisher, rebuilding index",
++			"lastSeq", z.lastSeq, "cursor", state.Cut, "endpoint", z.endpoint)
++		z.resetForSource(topic)
++		z.lastSeq, z.hasLastSeq, z.hasLastLiveSeq = 0, false, false
++		z.publisherID = nil
++		z.cursorAhead, z.countedCursor = -1, -1
++		z.lastReplayFailure = time.Time{}
++		z.requestSnapshot(ctx, topic, false)
++		return false
++	}
++	if state.Status != SnapshotOK && state.Status != SnapshotBusy {
++		z.markSnapshotFailed(state.PublisherID, state.Cut)
++		failed = true
++	}
++	if !failed && state.Status != SnapshotOK {
++		return false
++	}
++	if !failed && !z.hasLastSeq {
++		// No base yet: the load on connect did not happen or failed.
++		switch {
++		case state.Cut < 0:
++			z.cursorAhead = -1
++		case z.cursorAhead < 0:
++			z.cursorAhead = state.Cut
++		default:
++			z.cursorAhead = -1
++			logger.Info("Cursor found a stream without a base, rebuilding index",
++				"cursor", state.Cut, "endpoint", z.endpoint)
++			z.requestSnapshot(ctx, topic, false)
++		}
++		return false
++	}
++	seen, known := z.lastSeq, z.hasLastSeq
++	if failed {
++		// No snapshot replaces the base, so each gap is measured from the last one.
++		seen, known = z.countedThrough()
++	}
++	if !known || state.Cut < 0 || uint64(state.Cut) <= seen {
++		z.cursorAhead = -1
++		return false
++	}
++	if z.cursorAhead < 0 || uint64(z.cursorAhead) <= seen {
++		z.cursorAhead = state.Cut
++		return false
++	}
++	missed := uint64(state.Cut) - seen
++	// Frames dropped in cooldown leave lastSeq behind, and the sequences up to
++	// the last of them are already counted.
++	counted, _ := z.countedThrough()
++	z.countedCursor = state.Cut
++	moved := state.Cut != z.cursorAhead
++	z.cursorAhead = -1
++	if uint64(state.Cut) > counted {
++		metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
++		metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(uint64(state.Cut) - counted))
++	}
++	if moved {
++		// A snapshot loaded over this connection would fall behind again.
++		logger.Info("Cursor moved while the live stream stayed silent, reconnecting",
++			"lastSeq", z.lastSeq, "cursor", state.Cut, "missed", missed, "endpoint", z.endpoint)
++		z.hasLastSeq = false
++		return true
++	}
++	if failed {
++		logger.Info("Cursor is ahead of the idle stream, and the publisher cannot serve a snapshot",
++			"lastLiveSeq", z.lastLiveSeq, "cursor", state.Cut, "missed", missed, "endpoint", z.endpoint)
++		z.hasLastSeq = false
++		return false
++	}
++	logger.Info("Cursor is ahead of the idle stream, rebuilding index",
++		"lastSeq", z.lastSeq, "cursor", state.Cut, "missed", missed, "endpoint", z.endpoint)
++	// Without a reset first, a failed load keeps the pod's blocks.
++	z.hasLastSeq = false
++	z.requestSnapshot(ctx, topic, false)
++	return false
++}
++
+ // requestSnapshot queues the publisher's snapshot, event batches that rebuild
+ // its cache state up to a sequence cut, and resumes the stream after the cut.
+-// A failure starts the cooldown.
+-func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool {
++// A failure starts the cooldown; a SnapshotFailed reply marks the publisher
++// instead.
++func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onConnect bool) bool {
+ 	logger := log.FromContext(ctx).WithName("zmq-snapshot").WithValues("podIdentifier", z.podIdentifier)
+ 	started := time.Now()
+ 	cut, publisherID, batches, err := z.fetchSnapshot(ctx)
++	if onConnect && len(publisherID) > 0 && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {
++		// The engine restarted while the subscriber was away; no live frame on
++		// this connection has shown it.
++		logger.Info("Snapshot on connect shows a restarted publisher, rebuilding index",
++			"endpoint", z.endpoint)
++		z.resetForSource(z.snapshotTopic)
++		z.publisherID = nil
++		z.hasLastLiveSeq = false
++		z.cursorAhead, z.countedCursor = -1, -1
++	}
++	if err == nil && onConnect {
++		topic = z.snapshotTopic
++	}
+ 	if err == nil && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {
+ 		err = fmt.Errorf("snapshot from publisher %x while the live stream is from %x", publisherID, z.publisherID)
+ 	}
+ 	if err == nil && z.resyncing && cut < int64(z.resyncThrough) { //nolint:gosec // wire sequences fit int64
+ 		err = fmt.Errorf("snapshot cut %d is behind the stream at %d", cut, z.resyncThrough)
+ 	}
++	if errors.Is(err, errSnapshotFailed) && len(publisherID) > 0 &&
++		(z.publisherID == nil || bytes.Equal(publisherID, z.publisherID)) {
++		z.markSnapshotFailed(publisherID, cut)
++		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "snapshot").Inc()
++		logger.Error(err, "Failed to load snapshot", "snapshotEndpoint", z.snapshotEndpoint)
++		return false
++	}
+ 	if err != nil {
+ 		z.lastReplayFailure = time.Now()
+ 		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "snapshot").Inc()
+@@ -520,7 +780,8 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string) bool
+ 
+ // fetchSnapshot requests the snapshot. The reply frames are an 8-byte signed
+ // sequence cut, the 16-byte publisher identity and the event batches; a cut
+-// below -1 means the publisher cannot serve one.
++// below -1 means the publisher cannot serve one. An engine adapter that
++// implements ChunkedSnapshotDecoder reads its engine's chunked reply instead.
+ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]byte, error) {
+ 	// The wait for a slot is bounded by the loads ahead of it, each of which
+ 	// holds its slot for at most snapshotTimeout.
+@@ -530,13 +791,16 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
+ 	defer z.pool.replayLimiter.Release(1)
+ 	ctx, cancel := context.WithTimeout(ctx, z.pool.snapshotTimeout)
+ 	defer cancel()
++	if decoder, ok := z.pool.adapter.(ChunkedSnapshotDecoder); ok {
++		return z.fetchChunkedSnapshot(ctx, decoder)
++	}
+ 
+ 	req := zmq4.NewReq(ctx, zmq4.WithTimeout(z.pool.snapshotTimeout), zmq4.WithDialerMaxRetries(0))
+ 	defer req.Close()
+ 	if err := req.Dial(z.snapshotEndpoint); err != nil {
+ 		return 0, nil, nil, err
+ 	}
+-	if err := req.Send(zmq4.NewMsgString("snapshot")); err != nil {
++	if err := req.Send(zmq4.NewMsgString(snapshotRequest)); err != nil {
+ 		return 0, nil, nil, err
+ 	}
+ 	msg, err := req.Recv()
+diff --git a/pkg/kvevents/zmq_subscriber_chunked_snapshot_test.go b/pkg/kvevents/zmq_subscriber_chunked_snapshot_test.go
+new file mode 100644
+index 000000000..c4302f844
+--- /dev/null
++++ b/pkg/kvevents/zmq_subscriber_chunked_snapshot_test.go
+@@ -0,0 +1,1096 @@
++/*
++Copyright 2026 The llm-d Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package kvevents_test
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/go-zeromq/zmq4"
++	"github.com/prometheus/client_golang/prometheus/testutil"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vmihailenco/msgpack/v5"
++
++	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
++	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
++	"github.com/llm-d/llm-d-router/pkg/kvevents"
++	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
++)
++
++// chunkedSnapshotServer answers snapshot requests as SGLang's publisher does:
++// a ROUTER socket that sends one [header, batch] message per chunk.
++type chunkedSnapshotServer struct {
++	mu        sync.Mutex
++	status    kvevents.SnapshotStatus
++	cursor    int64
++	publisher []byte
++	batches   [][]byte // one batch per chunk
++	// busyReplies is how many snapshot requests are answered busy before the
++	// snapshot is served.
++	busyReplies int
++	// sent bounds how many chunks go out, to cut a reply short; 0 sends all.
++	sent int
++	// hangUp closes the socket after a reply, as a publisher that exits
++	// mid-reply.
++	hangUp bool
++	// gate, when set, holds each snapshot reply until it is closed.
++	gate chan struct{}
++	// laterCursor, when set, is the cursor of every chunk after the first.
++	laterCursor *int64
++	// cursorStep is added to cursor after each cursor reply, as by an engine
++	// that keeps publishing.
++	cursorStep int64
++	// topic is named in every header; the harness sets it to the live topic.
++	topic string
++	// withoutTopic serves six-field headers, without the topic, and ignores
++	// cursor requests.
++	withoutTopic bool
++	requests     atomic.Int32
++	cursors      atomic.Int32
++}
++
++// header encodes a KVSnapshotHeader. The caller holds mu.
++func (s *chunkedSnapshotServer) header(
++	status kvevents.SnapshotStatus, cursor int64, index, total int,
++) ([]byte, error) {
++	fields := []any{1, status, cursor, index, total, s.publisher}
++	if !s.withoutTopic {
++		fields = append(fields, s.topic)
++	}
++	return msgpack.Marshal(fields)
++}
++
++func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnapshotServer, string) {
++	t.Helper()
++	server := &chunkedSnapshotServer{publisher: publisherID(0)}
++	router := zmq4.NewRouter(ctx)
++	endpoint := listenEphemeral(t, router)
++	t.Cleanup(func() { router.Close() })
++	emptyBatch := buildEventPayload(t)
++	go func() {
++		for {
++			msg, err := router.Recv()
++			if err != nil {
++				return
++			}
++			if len(msg.Frames) != 3 {
++				continue
++			}
++			client := msg.Frames[0]
++			if string(msg.Frames[2]) == "cursor" {
++				server.mu.Lock()
++				withoutTopic := server.withoutTopic
++				header, err := server.header(server.status, server.cursor, 0, 0)
++				server.cursor += server.cursorStep
++				server.mu.Unlock()
++				if !assert.NoError(t, err) {
++					return
++				}
++				if withoutTopic {
++					continue
++				}
++				server.cursors.Add(1)
++				if err := router.Send(zmq4.NewMsgFrom(client, []byte{}, header)); err != nil {
++					return
++				}
++				continue
++			}
++			if string(msg.Frames[2]) != "snapshot" {
++				continue
++			}
++			server.requests.Add(1)
++			server.mu.Lock()
++			status := server.status
++			if server.busyReplies > 0 {
++				server.busyReplies--
++				status = kvevents.SnapshotBusy
++			}
++			batches := server.batches
++			if status != kvevents.SnapshotOK || len(batches) == 0 {
++				batches = [][]byte{emptyBatch}
++			}
++			total := len(batches)
++			sent := total
++			if server.sent > 0 {
++				sent = server.sent
++			}
++			replies := make([]zmq4.Msg, 0, sent)
++			for index, batch := range batches[:sent] {
++				cursor := server.cursor
++				if index > 0 && server.laterCursor != nil {
++					cursor = *server.laterCursor
++				}
++				header, err := server.header(status, cursor, index, total)
++				if !assert.NoError(t, err) {
++					server.mu.Unlock()
++					return
++				}
++				replies = append(replies, zmq4.NewMsgFrom(client, []byte{}, header, batch))
++			}
++			hangUp, gate := server.hangUp, server.gate
++			server.mu.Unlock()
++			if gate != nil {
++				select {
++				case <-gate:
++				case <-ctx.Done():
++					return
++				}
++			}
++			for _, reply := range replies {
++				if err := router.Send(reply); err != nil {
++					return
++				}
++			}
++			if hangUp {
++				_ = router.Close()
++				return
++			}
++		}
++	}()
++	return server, endpoint
++}
++
++// buildSGLangStoredPayload is an SGLang batch with one BlockStored of
++// blockHash: [type, hashes, parent, tokens, block_size, lora_id, medium].
++func buildSGLangStoredPayload(t *testing.T, blockHash uint64) []byte {
++	t.Helper()
++	return buildEventPayload(t, []any{
++		string(kvevents.EventTypeBlockStored),
++		[]uint64{blockHash},
++		nil,
++		makeTestTokens(blockHash),
++		64,
++		nil,
++		"GPU",
++	})
++}
++
++func newChunkedSnapshotHarness(
++	t *testing.T, configure func(*chunkedSnapshotServer),
++) (*subscriberHarness, *chunkedSnapshotServer) {
++	t.Helper()
++	return newChunkedSnapshotHarnessWithTimers(t, kvevents.ReplayTimersForTest{}, configure)
++}
++
++func newChunkedSnapshotHarnessWithTimers(
++	t *testing.T, timers kvevents.ReplayTimersForTest,
++	configure func(*chunkedSnapshotServer),
++) (*subscriberHarness, *chunkedSnapshotServer) {
++	t.Helper()
++	return newChunkedSnapshotHarnessWithTopic(t, timers, "kv@", sglangTestTopic, configure)
++}
++
++func newChunkedSnapshotHarnessWithTopic(
++	t *testing.T, timers kvevents.ReplayTimersForTest,
++	topicFilter, topic string, configure func(*chunkedSnapshotServer),
++) (*subscriberHarness, *chunkedSnapshotServer) {
++	t.Helper()
++	return newChunkedSnapshotHarnessWithTimeout(t, timers, 0, topicFilter, topic, configure)
++}
++
++func newChunkedSnapshotHarnessWithTimeout(
++	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration,
++	topicFilter, topic string, configure func(*chunkedSnapshotServer),
++) (*subscriberHarness, *chunkedSnapshotServer) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
++
++	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
++	require.NoError(t, err)
++	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
++	require.NoError(t, err)
++	pool, err := kvevents.NewPoolWithSnapshotTimeoutForTest(
++		kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewSGLangAdapter(), snapshotTimeout)
++	require.NoError(t, err)
++	pool.Start(ctx)
++
++	pub := zmq4.NewPub(ctx)
++	pubEndpoint := listenEphemeral(t, pub)
++	server, snapshotEndpoint := startChunkedSnapshotServer(t, ctx)
++	server.mu.Lock()
++	server.topic = topic
++	configure(server)
++	server.mu.Unlock()
++
++	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
++	require.NoError(t, subManager.EnsureSubscriber(
++		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, snapshotEndpoint, topicFilter, true))
++	t.Cleanup(func() {
++		_ = pub.Close()
++		shutdownSubscriberManager(ctx, subManager)
++		pool.Shutdown(ctx)
++		cancel()
++	})
++	topics, ok := pub.(zmq4.Topics)
++	require.True(t, ok)
++	require.Eventually(t, func() bool { return len(topics.Topics()) > 0 }, 5*time.Second, 10*time.Millisecond,
++		"the subscription must reach the publisher before frames are sent")
++	return &subscriberHarness{
++		ctx: ctx, index: index, pub: pub, subManager: subManager,
++		topic: []byte(topic),
++	}, server
++}
++
++func TestSGLangChunkedSnapshot_LoadsEveryChunkAndResumesAfterCursor(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{
++			buildSGLangStoredPayload(t, 100),
++			buildSGLangStoredPayload(t, 101),
++			buildSGLangStoredPayload(t, 102),
++		}
++	})
++
++	// The snapshot loads on connect. The first frame is inside it and is not applied.
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	require.Eventually(t, func() bool { return h.indexed(100) && h.indexed(101) && h.indexed(102) },
++		5*time.Second, 50*time.Millisecond, "every chunk of the snapshot must be loaded")
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return h.indexed(200) }, 5*time.Second, 50*time.Millisecond)
++	assert.False(t, h.indexed(999), "a frame at or before the cursor is already in the snapshot")
++	assert.Equal(t, int32(1), server.requests.Load())
++}
++
++func TestSGLangChunkedSnapshot_EmptyPublisherResumesFromTheStart(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = -1
++	})
++
++	// A stream that starts at sequence 0 is complete: no snapshot is needed
++	// beyond the one loaded on connect.
++	h.send(t, 0, identified(t, buildSGLangStoredPayload(t, 300), 0))
++	require.Eventually(t, func() bool { return h.indexed(300) }, 5*time.Second, 50*time.Millisecond)
++	assert.Equal(t, int32(1), server.requests.Load(), "a stream that starts at 0 needs no snapshot beyond the one loaded on connect")
++}
++
++func TestSGLangChunkedSnapshot_FailedPublisherIndexesLiveEvents(t *testing.T) {
++	for name, status := range map[string]kvevents.SnapshotStatus{
++		"failed":         kvevents.SnapshotFailed,
++		"unknown_status": 7,
++	} {
++		t.Run(name, func(t *testing.T) {
++			h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++				s.status = status
++				s.cursor = 5
++			})
++
++			h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 400), 0))
++			h.send(t, 7, identified(t, buildSGLangStoredPayload(t, 401), 0))
++			require.Eventually(t, func() bool { return h.indexed(400) && h.indexed(401) },
++				5*time.Second, 50*time.Millisecond, "live frames must be indexed while the publisher cannot serve a snapshot")
++			assert.Equal(t, int32(1), server.requests.Load(), "a failed publisher is not asked again")
++		})
++	}
++}
++
++func TestSGLangChunkedSnapshot_FailedPublisherIsAskedAgainAfterARestart(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.status = kvevents.SnapshotFailed
++		s.cursor = 5
++	})
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 400), 0))
++	require.Eventually(t, func() bool { return h.indexed(400) }, 5*time.Second, 50*time.Millisecond)
++
++	// The engine restarts, and its live batches carry a new publisher identity.
++	server.mu.Lock()
++	server.status = kvevents.SnapshotOK
++	server.publisher = publisherID(1)
++	server.cursor = 3
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
++	server.mu.Unlock()
++	h.send(t, 3, identified(t, buildSGLangStoredPayload(t, 998), 1))
++	require.Eventually(t, func() bool { return h.indexed(901) },
++		5*time.Second, 50*time.Millisecond, "a restarted publisher must be asked for a snapshot")
++
++	// A gap loads a snapshot again.
++	server.mu.Lock()
++	server.cursor = 6
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901), buildSGLangStoredPayload(t, 902)}
++	server.mu.Unlock()
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 999), 1))
++	require.Eventually(t, func() bool { return h.indexed(902) }, 5*time.Second, 50*time.Millisecond)
++	assert.False(t, h.indexed(999), "a frame at or before the cursor is already in the snapshot")
++	assert.Equal(t, int32(3), server.requests.Load())
++}
++
++func TestSGLangChunkedSnapshot_BusyPublisherIsAskedAgain(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.busyReplies = 3
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++	failures := testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(t.Name(), "snapshot"))
++
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	// A failed load would leave the snapshot to the 30-second cooldown.
++	require.Eventually(t, func() bool { return h.indexed(100) && h.indexed(200) },
++		10*time.Second, 50*time.Millisecond, "a busy publisher must be asked again within the fetch")
++	assert.False(t, h.indexed(999), "a frame at or before the cursor is already in the snapshot")
++	assert.Equal(t, int32(4), server.requests.Load())
++	assert.Equal(t, failures, testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(t.Name(), "snapshot")),
++		"a busy reply is not a failed load")
++}
++
++func TestSGLangChunkedSnapshot_BusyWaitEndsWithTheSubscriber(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.busyReplies = 100
++		s.cursor = 5
++	})
++
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	// After the third busy reply, the subscriber waits about two seconds.
++	require.Eventually(t, func() bool { return server.requests.Load() >= 3 }, 5*time.Second, 10*time.Millisecond)
++	started := time.Now()
++	shutdownSubscriberManager(h.ctx, h.subManager)
++	assert.Less(t, time.Since(started), time.Second, "a subscriber that stops must not wait out the backoff")
++}
++
++func TestSGLangChunkedSnapshot_IncompleteReplyIsNotLoaded(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 500), buildSGLangStoredPayload(t, 501)}
++		s.sent = 1
++		s.hangUp = true
++	})
++
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 600), 0))
++	require.Eventually(t, func() bool { return h.indexed(600) },
++		5*time.Second, 50*time.Millisecond, "live frames must be indexed after a failed load")
++	assert.False(t, h.indexed(500), "a snapshot is loaded only when every chunk is in")
++	assert.Equal(t, int32(1), server.requests.Load())
++}
++
++func TestSGLangChunkedSnapshot_ChunksFromAnotherCursorAreRejected(t *testing.T) {
++	later := int64(9)
++	h, _ := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 700), buildSGLangStoredPayload(t, 701)}
++		s.laterCursor = &later
++	})
++
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 800), 0))
++	require.Eventually(t, func() bool { return h.indexed(800) }, 5*time.Second, 50*time.Millisecond)
++	assert.False(t, h.indexed(700), "chunks of different snapshots must not be loaded")
++}
++
++func TestSGLangChunkedSnapshot_PublisherRestartReloads(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
++	})
++
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	require.Eventually(t, func() bool { return h.indexed(900) }, 5*time.Second, 50*time.Millisecond)
++	oldRequestKey, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", 900))
++	require.NoError(t, err)
++
++	// The engine restarts.
++	server.mu.Lock()
++	server.publisher = publisherID(1)
++	server.cursor = 3
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
++	server.mu.Unlock()
++	h.send(t, 3, identified(t, buildSGLangStoredPayload(t, 998), 1))
++	require.Eventually(t, func() bool {
++		oldHits, lookupErr := h.index.Lookup(h.ctx, []kvblock.BlockHash{oldRequestKey}, nil)
++		return lookupErr == nil && len(oldHits[oldRequestKey]) == 0 && h.indexed(901)
++	}, 5*time.Second, 50*time.Millisecond, "a restart must replace the pod's state with the new snapshot")
++	assert.Equal(t, int32(2), server.requests.Load())
++}
++
++// resident reports whether the pod holds the block, as the scorer sees it.
++func resident(h *subscriberHarness, hash uint64) bool {
++	key, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", hash))
++	if err != nil {
++		return false
++	}
++	hits, err := h.index.Lookup(h.ctx, []kvblock.BlockHash{key}, nil)
++	return err == nil && len(hits[key]) > 0
++}
++
++const sglangTestTopic = "kv@10.0.0.1:8000@TestModel"
++
++var fastCursorPoll = kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond}
++
++func TestSGLangChunkedSnapshot_LoadsOnConnectWithoutALiveFrame(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
++	})
++
++	// An idle engine sends no live frame; the snapshot names the topic.
++	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 101) },
++		5*time.Second, 50*time.Millisecond, "the snapshot must load on connect")
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
++	assert.False(t, h.indexed(999), "a frame at or before the cursor is already in the snapshot")
++	assert.Equal(t, int32(1), server.requests.Load())
++}
++
++func TestSGLangChunkedSnapshot_IdleCursorAtTheStreamChangesNothing(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++
++	require.Eventually(t, func() bool { return server.cursors.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
++	assert.True(t, resident(h, 100))
++	assert.Equal(t, int32(1), server.requests.Load(), "a cursor the stream has reached needs no reload")
++}
++
++func TestSGLangChunkedSnapshot_IdleCursorAheadReloads(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 101) }, 5*time.Second, 50*time.Millisecond)
++
++	// Batches 6 and 7 (101 evicted, 102 stored) never reach the subscriber,
++	// and the engine stays idle.
++	server.mu.Lock()
++	server.cursor = 7
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 102)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 101) && resident(h, 102) && resident(h, 100) },
++		5*time.Second, 20*time.Millisecond, "a cursor that stays ahead must bring the pod up to it")
++	assert.Equal(t, int32(2), server.requests.Load())
++
++	// The stream continues after the reloaded cursor.
++	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 300), 0))
++	require.Eventually(t, func() bool { return resident(h, 300) }, 5*time.Second, 50*time.Millisecond)
++}
++
++func TestSGLangChunkedSnapshot_IdleCursorAheadKeepsBlocksWhenTheLoadFails(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 101) },
++		5*time.Second, 50*time.Millisecond)
++	gaps := testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name()))
++
++	// Batches 6 and 7 never reach the subscriber, and the publisher exits in
++	// the middle of the next snapshot reply.
++	server.mu.Lock()
++	server.cursor = 7
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 102)}
++	server.sent = 1
++	server.hangUp = true
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return server.requests.Load() == 2 }, 5*time.Second, 20*time.Millisecond)
++
++	// A live frame queued after the failed load is indexed after anything the
++	// subscriber queued before it.
++	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 300), 0))
++	require.Eventually(t, func() bool { return resident(h, 300) }, 5*time.Second, 50*time.Millisecond)
++	assert.True(t, resident(h, 100) && resident(h, 101), "a failed load must keep the pod's blocks")
++	assert.False(t, resident(h, 102))
++	assert.Equal(t, gaps+1, testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name())))
++}
++
++func TestSGLangChunkedSnapshot_UnreachableCursorKeepsTheStream(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++		s.hangUp = true
++	})
++	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
++	require.Eventually(t, func() bool {
++		return testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(t.Name(), "cursor")) >= 3
++	}, 5*time.Second, 20*time.Millisecond, "every failed poll is counted")
++
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 20*time.Millisecond)
++	assert.True(t, resident(h, 100), "a failed poll keeps the pod's blocks")
++	assert.Equal(t, int32(1), server.requests.Load())
++	assert.Zero(t, testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(t.Name())))
++}
++
++func TestSGLangChunkedSnapshot_IdleCursorShowsARestart(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 50*time.Millisecond)
++
++	// The engine restarts while idle.
++	server.mu.Lock()
++	server.publisher = publisherID(1)
++	server.cursor = 0
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 900) && resident(h, 901) },
++		5*time.Second, 20*time.Millisecond, "a restart found by the cursor must replace the pod's state")
++	assert.Equal(t, int32(2), server.requests.Load())
++}
++
++func TestSGLangChunkedSnapshot_FailedPublisherIsAskedAgainOnlyAfterARestart(t *testing.T) {
++	timers := kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: 200 * time.Millisecond}
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		s.status = kvevents.SnapshotFailed
++		s.cursor = 5
++	})
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 400), 0))
++	require.Eventually(t, func() bool { return resident(h, 400) }, 5*time.Second, 50*time.Millisecond)
++
++	// The cursor is still polled, and past the cooldown no snapshot is requested.
++	polls := server.cursors.Load()
++	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+5 }, 5*time.Second, 20*time.Millisecond)
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 401), 0))
++	require.Eventually(t, func() bool { return resident(h, 401) }, 5*time.Second, 50*time.Millisecond)
++	assert.Equal(t, int32(1), server.requests.Load(), "a failed publisher must not be asked again")
++
++	// The engine restarts while idle; the cursor shows the new publisher.
++	server.mu.Lock()
++	server.status = kvevents.SnapshotOK
++	server.publisher = publisherID(1)
++	server.cursor = 3
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 400) && resident(h, 901) },
++		5*time.Second, 20*time.Millisecond, "a restarted publisher must be asked for a snapshot")
++
++	// Its snapshots fill a gap again.
++	server.mu.Lock()
++	server.cursor = 5
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901), buildSGLangStoredPayload(t, 902)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return resident(h, 902) }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, int32(3), server.requests.Load())
++}
++
++func TestSGLangChunkedSnapshot_FailedPublisherIsPolledWithoutACooldown(t *testing.T) {
++	_, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.status = kvevents.SnapshotFailed
++		s.cursor = 5
++	})
++
++	// A cooldown after the failed load would stop the polls until it ends.
++	require.Eventually(t, func() bool { return server.requests.Load() == 1 && server.cursors.Load() >= 3 },
++		2*time.Second, 20*time.Millisecond, "the cursor of a publisher whose state failed must still be polled")
++}
++
++func TestSGLangChunkedSnapshot_FailedPublisherStillCountsGaps(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 50*time.Millisecond)
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
++	gaps := func() float64 { return testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name())) }
++	missed := func() float64 { return testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())) }
++	gaps0, missed0 := gaps(), missed()
++
++	// The publisher's state fails while the engine is idle.
++	server.mu.Lock()
++	server.status = kvevents.SnapshotFailed
++	server.cursor = 6
++	server.mu.Unlock()
++	polls := server.cursors.Load()
++	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+2 }, 5*time.Second, 20*time.Millisecond)
++
++	// Batch 7 is lost: the live gap is counted, and live events are indexed.
++	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 300), 0))
++	require.Eventually(t, func() bool { return resident(h, 300) }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, gaps0+1, gaps())
++
++	// Batches 9 and 10 are lost while the engine is idle: the cursor counts
++	// them, once.
++	server.mu.Lock()
++	server.cursor = 10
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return gaps() == gaps0+2 }, 5*time.Second, 20*time.Millisecond)
++	polls = server.cursors.Load()
++	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+3 }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, gaps0+2, gaps(), "a gap is counted once")
++	assert.Equal(t, missed0+3, missed())
++
++	// The live stream continues after the cursor, then loses 12 and 13.
++	h.send(t, 11, identified(t, buildSGLangStoredPayload(t, 301), 0))
++	h.send(t, 14, identified(t, buildSGLangStoredPayload(t, 302), 0))
++	require.Eventually(t, func() bool { return resident(h, 302) }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, gaps0+3, gaps())
++	assert.Equal(t, missed0+5, missed())
++	assert.True(t, resident(h, 100), "without a snapshot the pod keeps its blocks")
++	assert.Equal(t, int32(1), server.requests.Load(), "a failed publisher is not asked for a snapshot")
++
++	// The engine restarts at a lower sequence, and its state fails too. Batch 5
++	// is lost.
++	server.mu.Lock()
++	server.publisher = publisherID(1)
++	server.cursor = 3
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
++	h.send(t, 4, identified(t, buildSGLangStoredPayload(t, 303), 1))
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 304), 1))
++	require.Eventually(t, func() bool { return resident(h, 304) }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, gaps0+4, gaps(), "gaps after a restart are measured in the new stream")
++	assert.Equal(t, missed0+6, missed())
++}
++
++func TestSGLangChunkedSnapshot_RestartInALiveFrameMeasuresGapsInTheNewStream(t *testing.T) {
++	// The restart must show in a live frame, before the next cursor poll.
++	timers := kvevents.ReplayTimersForTest{CursorPoll: time.Second}
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		s.status = kvevents.SnapshotFailed
++		s.cursor = 5
++	})
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 20*time.Millisecond)
++	missed := func() float64 { return testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())) }
++	missed0 := missed()
++	server.mu.Lock()
++	server.cursor = 20
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return missed() == missed0+14 }, 5*time.Second, 20*time.Millisecond)
++
++	// The new engine has published 6 batches past the first one that arrives.
++	// Batch 5 is lost.
++	polls := server.cursors.Load()
++	server.mu.Lock()
++	server.publisher = publisherID(1)
++	server.cursor = 10
++	server.mu.Unlock()
++	h.send(t, 4, identified(t, buildSGLangStoredPayload(t, 300), 1))
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 301), 1))
++	require.Eventually(t, func() bool { return resident(h, 301) }, 5*time.Second, 10*time.Millisecond)
++	assert.Equal(t, polls, server.cursors.Load(), "the live frame must show the restart")
++	assert.False(t, resident(h, 200))
++	assert.Equal(t, missed0+15, missed())
++}
++
++func TestSGLangChunkedSnapshot_GapCountedInCooldownIsNotCountedByAPoll(t *testing.T) {
++	timers := kvevents.ReplayTimersForTest{CursorPoll: 100 * time.Millisecond, Cooldown: time.Second}
++	anotherCursor := int64(9)
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		// The chunks do not match, so the load on connect fails.
++		s.cursor = -1
++		s.laterCursor = &anotherCursor
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
++	})
++	gaps := func() float64 { return testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name())) }
++
++	// Batch 2 is lost, and batch 3 is dropped in the cooldown.
++	for _, seq := range []uint64{0, 1, 3} {
++		h.send(t, seq, identified(t, buildSGLangStoredPayload(t, 200+seq), 0))
++	}
++	require.Eventually(t, func() bool { return gaps() == 1 }, 5*time.Second, 5*time.Millisecond)
++	assert.Equal(t, int32(1), server.requests.Load())
++
++	// The engine goes idle, and a poll after the cooldown loads its snapshot.
++	server.mu.Lock()
++	server.cursor = 3
++	server.laterCursor = nil
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return resident(h, 101) }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, 1.0, gaps())
++	assert.Equal(t, 1.0, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
++}
++
++func TestSGLangChunkedSnapshot_GapThatFindsAFailedPublisherIsCountedOnce(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
++	gaps := testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name()))
++	missed := testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name()))
++
++	server.mu.Lock()
++	server.status = kvevents.SnapshotFailed
++	server.mu.Unlock()
++	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 300), 0))
++	require.Eventually(t, func() bool { return resident(h, 300) }, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, int32(2), server.requests.Load())
++	assert.Equal(t, gaps+1, testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(t.Name())))
++	assert.Equal(t, missed+1, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
++}
++
++func TestSGLangChunkedSnapshot_LiveGapReloads(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 100) && resident(h, 101) },
++		5*time.Second, 50*time.Millisecond)
++	h.send(t, 6, identified(t, buildSGLangStoredPayload(t, 200), 0))
++	require.Eventually(t, func() bool { return resident(h, 200) }, 5*time.Second, 50*time.Millisecond)
++
++	// Batch 7 (101 evicted, 300 stored) is lost, and batch 8 shows the gap.
++	server.mu.Lock()
++	server.cursor = 8
++	server.batches = [][]byte{
++		buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 200),
++		buildSGLangStoredPayload(t, 300), buildSGLangStoredPayload(t, 400),
++	}
++	server.mu.Unlock()
++	h.send(t, 8, identified(t, buildSGLangStoredPayload(t, 400), 0))
++	require.Eventually(t, func() bool { return !resident(h, 101) && resident(h, 300) && resident(h, 400) },
++		5*time.Second, 20*time.Millisecond, "a gap must replace the pod's state with a new snapshot")
++	assert.Equal(t, int32(2), server.requests.Load())
++
++	// The stream continues after the reloaded cursor.
++	h.send(t, 9, identified(t, buildSGLangStoredPayload(t, 500), 0))
++	require.Eventually(t, func() bool { return resident(h, 500) }, 5*time.Second, 50*time.Millisecond)
++}
++
++func TestSGLangChunkedSnapshot_SilentStreamWithMovingCursorReconnects(t *testing.T) {
++	timers := fastCursorPoll
++	timers.RetryInterval = 500 * time.Millisecond
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 50*time.Millisecond)
++	reconnects := testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(t.Name()))
++
++	// The publisher keeps publishing, and none of its batches reach the
++	// subscriber, as over a half-open connection: the cursor moves between
++	// every two polls. The gate holds the next snapshot reply.
++	gate := make(chan struct{})
++	server.mu.Lock()
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
++	server.gate = gate
++	server.mu.Unlock()
++	stop := make(chan struct{})
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		ticker := time.NewTicker(timers.CursorPoll / 2)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-stop:
++				return
++			case <-ticker.C:
++				server.mu.Lock()
++				server.cursor++
++				server.mu.Unlock()
++			}
++		}
++	}()
++	t.Cleanup(func() {
++		close(stop)
++		<-done
++	})
++
++	// The next snapshot is requested on a new connection, and the pod keeps
++	// its blocks until that snapshot replaces them.
++	require.Eventually(t, func() bool { return server.requests.Load() >= 2 }, 3*time.Second, 20*time.Millisecond)
++	assert.Greater(t, testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(t.Name())), reconnects,
++		"a moving cursor must not reload over the silent connection")
++	assert.True(t, resident(h, 100), "the pod keeps its blocks until the snapshot on connect replaces them")
++	close(gate)
++	require.Eventually(t, func() bool { return resident(h, 101) }, 3*time.Second, 50*time.Millisecond,
++		"the snapshot on connect must load")
++}
++
++func TestSGLangChunkedSnapshot_FailedPublisherReconnectsWithoutALiveFrame(t *testing.T) {
++	timers := fastCursorPoll
++	timers.RetryInterval = 500 * time.Millisecond
++	for name, statusWhileConnected := range map[string]kvevents.SnapshotStatus{
++		"failed_while_connected":    kvevents.SnapshotFailed,
++		"failed_while_reconnecting": kvevents.SnapshotOK,
++	} {
++		t.Run(name, func(t *testing.T) {
++			h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++				s.cursor = 5
++				s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++			})
++			require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
++			server.mu.Lock()
++			server.status = statusWhileConnected
++			server.mu.Unlock()
++
++			loseBatchesOfAFailedPublisher(t, h, server, 5)
++			assert.True(t, resident(h, 100), "without a snapshot the pod keeps its blocks")
++		})
++	}
++}
++
++func TestSGLangChunkedSnapshot_PublisherFailedOnConnectReconnectsWithoutALiveFrame(t *testing.T) {
++	timers := fastCursorPoll
++	timers.RetryInterval = 500 * time.Millisecond
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		s.status = kvevents.SnapshotFailed
++		s.cursor = 5
++	})
++	require.Eventually(t, func() bool { return server.cursors.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
++	assert.Zero(t, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())),
++		"batches published before the first reply are not missed")
++
++	loseBatchesOfAFailedPublisher(t, h, server, 5)
++}
++
++// loseBatchesOfAFailedPublisher publishes batches after seen that never arrive,
++// and checks that the subscriber reconnects and counts each of them once.
++func loseBatchesOfAFailedPublisher(t *testing.T, h *subscriberHarness, server *chunkedSnapshotServer, seen int64) {
++	t.Helper()
++	dropConnection(t, h, server)
++	server.mu.Lock()
++	server.status = kvevents.SnapshotFailed
++	server.cursor += 3
++	cursor := server.cursor
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return connected(h) }, 3*time.Second, 10*time.Millisecond)
++
++	missed := func() float64 { return testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())) }
++	require.Eventually(t, func() bool { return missed() == float64(cursor-seen) }, 3*time.Second, 20*time.Millisecond,
++		"every lost batch must count as missed")
++	polls := server.cursors.Load()
++	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+3 }, 3*time.Second, 20*time.Millisecond)
++	h.send(t, uint64(cursor)+1, identified(t, buildSGLangStoredPayload(t, 300), 0))
++	require.Eventually(t, func() bool { return resident(h, 300) }, 3*time.Second, 20*time.Millisecond)
++	assert.Equal(t, float64(cursor-seen), missed(), "a missed batch is counted once")
++}
++
++func TestSGLangChunkedSnapshot_RestartWhileReconnectingMeasuresGapsInTheNewStream(t *testing.T) {
++	timers := fastCursorPoll
++	timers.RetryInterval = 500 * time.Millisecond
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		s.cursor = 50
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
++	dropConnection(t, h, server)
++	missed := testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name()))
++
++	// The engine restarts before the subscriber connects again, and its state
++	// fails. Batch 3 is lost.
++	server.mu.Lock()
++	server.status = kvevents.SnapshotFailed
++	server.publisher = publisherID(1)
++	server.cursor = 2
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 100) && connected(h) }, 3*time.Second, 10*time.Millisecond)
++	h.send(t, 4, identified(t, buildSGLangStoredPayload(t, 300), 1))
++	require.Eventually(t, func() bool { return resident(h, 300) }, 3*time.Second, 20*time.Millisecond)
++	assert.Equal(t, missed+1, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
++}
++
++func TestSGLangChunkedSnapshot_RestartWhileReconnectingReloadsOnConnect(t *testing.T) {
++	timers := fastCursorPoll
++	timers.RetryInterval = 500 * time.Millisecond
++	h, server := newChunkedSnapshotHarnessWithTimers(t, timers, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 50*time.Millisecond)
++
++	// The cursor moves while the stream stays silent, so the subscriber
++	// disconnects to connect again.
++	stop := make(chan struct{})
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		ticker := time.NewTicker(timers.CursorPoll / 2)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-stop:
++				return
++			case <-ticker.C:
++				server.mu.Lock()
++				server.cursor++
++				server.mu.Unlock()
++			}
++		}
++	}()
++	var once sync.Once
++	stopMoving := func() { once.Do(func() { close(stop); <-done }) }
++	t.Cleanup(stopMoving)
++	topics, ok := h.pub.(zmq4.Topics)
++	require.True(t, ok)
++	require.Eventually(t, func() bool { return len(topics.Topics()) == 0 }, 3*time.Second, 10*time.Millisecond)
++	stopMoving()
++
++	// The engine restarts before the subscriber connects again.
++	server.mu.Lock()
++	server.publisher = publisherID(1)
++	server.cursor = 2
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 900) && resident(h, 901) },
++		3*time.Second, 20*time.Millisecond, "the snapshot on connect must replace a restarted publisher's state")
++}
++
++// dropConnection moves the cursor while the stream stays silent, until the
++// subscriber disconnects to connect again.
++func dropConnection(t *testing.T, h *subscriberHarness, server *chunkedSnapshotServer) {
++	t.Helper()
++	server.mu.Lock()
++	server.cursorStep = 1
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !connected(h) }, 3*time.Second, 10*time.Millisecond,
++		"a moving cursor on a silent stream must reconnect")
++	server.mu.Lock()
++	server.cursorStep = 0
++	server.mu.Unlock()
++}
++
++// connected runs in the goroutine of require.Eventually, so it cannot fail the
++// test. The harness has checked that the publisher lists its topics.
++func connected(h *subscriberHarness) bool {
++	topics, ok := h.pub.(zmq4.Topics)
++	return ok && len(topics.Topics()) > 0
++}
++
++func TestSGLangChunkedSnapshot_RestartWhileReconnectingClearsBlocksWhenTheLoadFails(t *testing.T) {
++	timers := fastCursorPoll
++	timers.RetryInterval = 500 * time.Millisecond
++	for name, tc := range map[string]struct {
++		busyReplies, sent int
++		hangUp            bool
++	}{
++		"busy_until_the_timeout": {busyReplies: 100},
++		"reply_cut_short":        {sent: 1, hangUp: true},
++	} {
++		t.Run(name, func(t *testing.T) {
++			h, server := newChunkedSnapshotHarnessWithTimeout(t, timers, time.Second, "kv@", sglangTestTopic,
++				func(s *chunkedSnapshotServer) {
++					s.cursor = 5
++					s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
++				})
++			require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 20*time.Millisecond)
++			dropConnection(t, h, server)
++
++			// The engine restarts before the subscriber connects again.
++			server.mu.Lock()
++			server.publisher = publisherID(1)
++			server.cursor = 2
++			server.batches = [][]byte{buildSGLangStoredPayload(t, 901), buildSGLangStoredPayload(t, 902)}
++			server.busyReplies, server.sent, server.hangUp = tc.busyReplies, tc.sent, tc.hangUp
++			server.mu.Unlock()
++			require.Eventually(t, func() bool { return !resident(h, 900) }, 5*time.Second, 20*time.Millisecond,
++				"a reply on connect must clear a restarted publisher's old blocks")
++			assert.False(t, resident(h, 901), "a snapshot is loaded only when every chunk is in")
++		})
++	}
++}
++
++func TestSGLangChunkedSnapshot_HeaderWithoutTopicIsRejected(t *testing.T) {
++	h, server := newChunkedSnapshotHarness(t, func(s *chunkedSnapshotServer) {
++		s.withoutTopic = true
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++	})
++
++	// The adapter rejects a header without the topic, so the pod is indexed
++	// from live events alone, including a frame the snapshot would cover.
++	h.send(t, 5, identified(t, buildSGLangStoredPayload(t, 999), 0))
++	require.Eventually(t, func() bool { return h.indexed(999) }, 5*time.Second, 50*time.Millisecond)
++	assert.False(t, h.indexed(100), "a snapshot whose header has no topic must not be loaded")
++	assert.Equal(t, int32(1), server.requests.Load(), "the snapshot is retried only after the cooldown")
++}
++
++func TestSGLangChunkedSnapshot_EmptyTopicLoadsOnConnectOnly(t *testing.T) {
++	// With an empty topic filter and SGLang's default empty topic, the live
++	// frames and the snapshot name the empty topic. The snapshot loads on
++	// connect, and the frames after it follow the stream.
++	h, server := newChunkedSnapshotHarnessWithTopic(t, kvevents.ReplayTimersForTest{}, "", "",
++		func(s *chunkedSnapshotServer) {
++			s.cursor = 5
++			s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++		})
++
++	// Frame 16 is taken in only after frame 15 is handled, snapshot request
++	// included.
++	received := testutil.ToFloat64(metrics.MessagesReceived.WithLabelValues(t.Name()))
++	for seq := uint64(6); seq <= 16; seq++ {
++		h.send(t, seq, identified(t, buildSGLangStoredPayload(t, 200+seq), 0))
++	}
++	require.Eventually(t, func() bool {
++		return testutil.ToFloat64(metrics.MessagesReceived.WithLabelValues(t.Name())) >= received+11
++	}, 5*time.Second, 20*time.Millisecond)
++	assert.Equal(t, int32(1), server.requests.Load(), "one request, on connect")
++	_, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("", 100))
++	assert.NoError(t, err, "the snapshot must load")
++}
++
++// topicMismatchTimers let a poll follow a failed load and a reconnect at once.
++var topicMismatchTimers = kvevents.ReplayTimersForTest{
++	CursorPoll:    100 * time.Millisecond,
++	Cooldown:      100 * time.Millisecond,
++	RetryInterval: 100 * time.Millisecond,
++}
++
++func TestSGLangChunkedSnapshot_TopicOutsideTheFilterIsNotLoaded(t *testing.T) {
++	for name, tc := range map[string]struct {
++		topic      string
++		cursorStep int64
++	}{
++		"default_topic_busy_engine": {topic: "", cursorStep: 1},
++		"model_topic_idle_engine":   {topic: "kv-events@TestModel"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			h, server := newChunkedSnapshotHarnessWithTopic(t, topicMismatchTimers, "kv@", tc.topic,
++				func(s *chunkedSnapshotServer) {
++					s.cursor = 5
++					s.cursorStep = tc.cursorStep
++					s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
++				})
++
++			require.Eventually(t, func() bool { return server.cursors.Load() >= 6 }, 5*time.Second, 20*time.Millisecond,
++				"the cursor must still be polled")
++			assert.Equal(t, int32(1), server.requests.Load(), "the snapshot is requested on connect only")
++			assert.False(t, resident(h, 100), "a snapshot that no live frame can follow must not be loaded")
++			assert.Equal(t, 1.0, testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(t.Name(), "snapshot")))
++			assert.GreaterOrEqual(t, testutil.ToFloat64(metrics.ZMQErrors.WithLabelValues(t.Name(), "cursor")), 5.0,
++				"every poll that finds the topic outside the filter is counted")
++		})
++	}
++}
++
++func TestSGLangChunkedSnapshot_RestartWithAnotherTopic(t *testing.T) {
++	h, server := newChunkedSnapshotHarnessWithTimers(t, topicMismatchTimers, func(s *chunkedSnapshotServer) {
++		s.cursor = 5
++		s.batches = [][]byte{buildSGLangStoredPayload(t, 900)}
++	})
++	require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 20*time.Millisecond)
++
++	// The engine restarts with a topic outside the filter.
++	server.mu.Lock()
++	server.publisher = publisherID(1)
++	server.topic = "kv-events@TestModel"
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return !resident(h, 900) }, 5*time.Second, 20*time.Millisecond,
++		"a restart must clear the pod's blocks whatever its topic")
++	polls := server.cursors.Load()
++	require.Eventually(t, func() bool { return server.cursors.Load() >= polls+4 }, 5*time.Second, 20*time.Millisecond)
++	assert.False(t, resident(h, 901), "a snapshot that no live frame can follow must not be loaded")
++	assert.Equal(t, int32(2), server.requests.Load())
++
++	// The engine restarts with the topic corrected.
++	server.mu.Lock()
++	server.publisher = publisherID(2)
++	server.topic = sglangTestTopic
++	server.batches = [][]byte{buildSGLangStoredPayload(t, 902)}
++	server.mu.Unlock()
++	require.Eventually(t, func() bool { return resident(h, 902) }, 5*time.Second, 20*time.Millisecond,
++		"a topic that starts with the filter must load again")
++}
+diff --git a/pkg/sidecar/proxy/vllm_grpc.go b/pkg/sidecar/proxy/vllm_grpc.go
+index 1609d613c..e3e631f3d 100644
+--- a/pkg/sidecar/proxy/vllm_grpc.go
++++ b/pkg/sidecar/proxy/vllm_grpc.go
+@@ -110,7 +110,6 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
+ 		return r, false
+ 	}
+ 	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: params,
+ 	})
+ 	if !ok {
+@@ -167,9 +166,7 @@ func (s *Server) prepareVLLMGRPCP2PSource(
+ // rebuildSanitizedVLLMGRPCRequest clones r over a clean frame without client
+ // transfer params when a decoder-only request bypasses P2P source pull.
+ func (s *Server) rebuildSanitizedVLLMGRPCRequest(w http.ResponseWriter, r *http.Request, req *vllmwire.Request) (*http.Request, bool) {
+-	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{
+-		Media: vllmwire.MediaAll,
+-	})
++	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{})
+ 	if !ok {
+ 		return r, false
+ 	}
+@@ -467,7 +464,6 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
+ 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
+ 		RequestID:        uuidStr,
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   l.p2p.preparedPrompt,
+ 		KVTransferParams: prefillKV,
+ 		ECTransferParams: l.p2p.ecParams,
+@@ -562,7 +558,6 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
+ 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
+ 		RequestID:        uuidStr,
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   prepared,
+ 		KVTransferParams: kvParams,
+ 	})
+@@ -659,7 +654,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
+ 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 			RequestID:        uuidStr,
+ 			CapSingleToken:   true,
+-			Media:            vllmwire.MediaAll,
+ 			PreparedPrompt:   p2p.preparedPrompt,
+ 			KVTransferParams: prefillKV,
+ 			ECTransferParams: p2p.ecParams,
+@@ -670,7 +664,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
+ 		dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 			RequestID:        uuidStr,
+ 			CapSingleToken:   false,
+-			Media:            vllmwire.MediaAll,
+ 			KVTransferParams: decodeKV,
+ 		})
+ 		if !dok {
+@@ -709,7 +702,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request,
+ 
+ 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		KVTransferParams: prefillKV,
+ 		ECTransferParams: p2p.ecParams,
+@@ -719,7 +711,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request,
+ 	}
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: decodeKV,
+ 	})
+ 	if !dok {
+@@ -827,7 +818,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
+ 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:        reqIDOverride,
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		KVTransferParams: prefillKV,
+ 		ECTransferParams: p2p.ecParams,
+@@ -838,7 +828,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:        reqIDOverride,
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: decodeKV,
+ 	})
+ 	if !dok {
+@@ -870,7 +859,6 @@ func (s *Server) decodeWithP2PSourceVLLMGRPC(w http.ResponseWriter, r *http.Requ
+ 
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		KVTransferParams: decodeKV,
+ 		ECTransferParams: p2p.ecParams,
+@@ -899,7 +887,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
+ 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:        reqIDOverride,
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		ECTransferParams: p2p.ecParams,
+ 	})
+@@ -909,7 +896,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
+ 		RequestID:      reqIDOverride,
+ 		CapSingleToken: false,
+-		Media:          vllmwire.MediaAll,
+ 	})
+ 	if !dok {
+ 		return
+@@ -1016,7 +1002,6 @@ func (s *Server) fanoutVLLMEncoder(
+ 			CapSingleToken:        true,
+ 			RequestPromptTokenIDs: true,
+ 			RequestPromptMedia:    true,
+-			Media:                 vllmwire.MediaAll,
+ 			ECTransferParams:      ecParams,
+ 		})
+ 		if err != nil {
+@@ -1563,7 +1548,6 @@ func (s *Server) runVLLMGRPCPDPipeline(
+ 
+ 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, pdRequest, scanned, vllmwire.LegOptions{
+ 		CapSingleToken:   false,
+-		Media:            vllmwire.MediaAll,
+ 		PreparedPrompt:   p2p.preparedPrompt,
+ 		ECTransferParams: p2p.ecParams,
+ 	})
+diff --git a/pkg/sidecar/proxy/vllm_grpc_test.go b/pkg/sidecar/proxy/vllm_grpc_test.go
+index 8de2d25e3..17988d8d2 100644
+--- a/pkg/sidecar/proxy/vllm_grpc_test.go
++++ b/pkg/sidecar/proxy/vllm_grpc_test.go
+@@ -189,7 +189,6 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
+ 	opts := vllmwire.LegOptions{
+ 		RequestID:        "req-override-1",
+ 		CapSingleToken:   true,
+-		Media:            vllmwire.MediaAll,
+ 		KVTransferParams: map[string]any{"do_remote_decode": true, "do_remote_prefill": false},
+ 	}
+ 
+@@ -232,9 +231,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
+ 	assert.Equal(t, "img-1", decodedLeg.GetMedia()[0].GetUuid())
+ 
+ 	segAllocs := testing.AllocsPerRun(100, func() {
+-		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{
+-			Media: vllmwire.MediaAll,
+-		})
++		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{})
+ 		if buildErr != nil {
+ 			t.Fatal(buildErr)
+ 		}
+@@ -991,7 +988,7 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
+ 	require.Len(t, calls[0].Request.GetMedia(), 1)
+ 	assert.Equal(t, []byte("src-pixels"), calls[0].Request.GetMedia()[0].GetRawBytes())
+ 
+-	// Rejected source must be completely absent while MediaAll stays intact.
++	// Rejected source must be completely absent while all media stays intact.
+ 	assert.Equal(t, "s2", calls[1].Request.GetKv().GetCacheSalt())
+ 	assert.Nil(t, calls[1].Request.GetKv().GetKvTransferParams())
+ 	require.Len(t, calls[1].Request.GetMedia(), 1)

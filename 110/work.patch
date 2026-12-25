@@ -1,0 +1,108 @@
+diff --git a/pkg/common/observability/logging/options.go b/pkg/common/observability/logging/options.go
+index d4da0614..8f2e3f27 100644
+--- a/pkg/common/observability/logging/options.go
++++ b/pkg/common/observability/logging/options.go
+@@ -66,6 +66,10 @@ func (opts *LoggingOptions) AddFlags(fs *pflag.FlagSet) {
+ // Complete performs post-processing of parsed command-line arguments.
+ // Derives the zap log level from the -v flag when --zap-log-level is not set explicitly.
+ func (opts *LoggingOptions) Complete() error {
++	// Reset here as well as in Validate, because the level below is derived from it.
++	if opts.LogVerbosity < 0 {
++		opts.LogVerbosity = DEFAULT
++	}
+ 	zapLogLevelFlag := opts.loggingFS.Lookup(ZapLogLevelFlagName)
+ 	if zapLogLevelFlag != nil && !zapLogLevelFlag.Changed {
+ 		// See https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/log/zap#Options.Level
+diff --git a/pkg/common/observability/logging/options_test.go b/pkg/common/observability/logging/options_test.go
+index 6069a869..44b0c14e 100644
+--- a/pkg/common/observability/logging/options_test.go
++++ b/pkg/common/observability/logging/options_test.go
+@@ -73,6 +73,13 @@ func TestComplete(t *testing.T) {
+ 			expectedZapLevel:  zapcore.InfoLevel,
+ 			zapShouldDerive:   false,
+ 		},
++		{
++			name:              "negative_verbosity_falls_back_to_default",
++			args:              []string{"-v=-1"},
++			expectedVerbosity: DEFAULT,
++			expectedZapLevel:  zapcore.Level(-DEFAULT),
++			zapShouldDerive:   true,
++		},
+ 	}
+ 
+ 	for _, tt := range tests {
+diff --git a/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin.go b/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin.go
+index fbdc49a6..01119180 100644
+--- a/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin.go
++++ b/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin.go
+@@ -22,6 +22,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"math"
+ 
+ 	"github.com/google/cel-go/cel"
+ 	"google.golang.org/protobuf/types/known/structpb"
+@@ -245,6 +246,11 @@ func (p *Plugin) calculateValue(ctx context.Context, celData any) (int64, error)
+ 		}
+ 		doubleVal = float64(int64Val)
+ 	}
++	// The conversion below is only defined for values that fit in an int64.
++	if math.IsNaN(doubleVal) || doubleVal < math.MinInt64 || doubleVal >= math.MaxInt64 {
++		log.FromContext(ctx).V(logutil.DEBUG).Info("Expression result does not fit in an int64", "expression", p.config.Attributes[0].Expression, "result", doubleVal)
++		return 0, errors.New("value out of int64 range")
++	}
+ 	return int64(doubleVal), nil
+ }
+ 
+diff --git a/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin_test.go b/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin_test.go
+index b0e2f740..292cb516 100644
+--- a/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/requestattributereporter/plugin_test.go
+@@ -405,6 +405,46 @@ func TestValueReporting(t *testing.T) {
+ 				},
+ 			},
+ 		},
++		{
++			name: "expression_evaluates_to_zero_over_zero",
++			config: Config{
++				Attributes: []Attribute{{Key: AttributeKey{Name: "ratio"}, Expression: "usage.completion_tokens / usage.prompt_tokens"}},
++			},
++			response:   &fwkrh.Response{Usage: fwkrequest.Usage{}},
++			wantResult: nil, // Expect no result, error logged
++		},
++		{
++			name: "expression_evaluates_to_positive_over_zero",
++			config: Config{
++				Attributes: []Attribute{{Key: AttributeKey{Name: "ratio"}, Expression: "usage.completion_tokens / usage.prompt_tokens"}},
++			},
++			response:   &fwkrh.Response{Usage: fwkrequest.Usage{CompletionTokens: 10}},
++			wantResult: nil, // Expect no result, error logged
++		},
++		{
++			name: "expression_evaluates_to_negative_over_zero",
++			config: Config{
++				Attributes: []Attribute{{Key: AttributeKey{Name: "ratio"}, Expression: "-usage.completion_tokens / usage.prompt_tokens"}},
++			},
++			response:   &fwkrh.Response{Usage: fwkrequest.Usage{CompletionTokens: 10}},
++			wantResult: nil, // Expect no result, error logged
++		},
++		{
++			name: "expression_evaluates_to_above_int64_range",
++			config: Config{
++				Attributes: []Attribute{{Key: AttributeKey{Name: "ratio"}, Expression: "9223372036854775808.0"}},
++			},
++			response:   &fwkrh.Response{Usage: fwkrequest.Usage{}},
++			wantResult: nil, // Expect no result, error logged
++		},
++		{
++			name: "expression_evaluates_to_below_int64_range",
++			config: Config{
++				Attributes: []Attribute{{Key: AttributeKey{Name: "ratio"}, Expression: "-9223372036854777856.0"}},
++			},
++			response:   &fwkrh.Response{Usage: fwkrequest.Usage{}},
++			wantResult: nil, // Expect no result, error logged
++		},
+ 		{
+ 			name: "expression_evaluates_to_negative_one",
+ 			config: Config{

@@ -1,0 +1,45 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
+index 622549d..0b7db6a 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens.go
+@@ -150,7 +150,8 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
+ 					if !ok {
+ 						continue
+ 					}
+-					if partType, _ := partMap[reqcommon.FieldType].(string); !isTextPartType(partType) {
++					// vLLM reads Responses reasoning items' parts without a type check, so reasoning_text counts here only.
++					if partType, _ := partMap[reqcommon.FieldType].(string); !isTextPartType(partType) && partType != "reasoning_text" {
+ 						return false
+ 					}
+ 				}
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go
+index 296e221..369f535 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go
+@@ -195,6 +195,9 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
+ 				map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
+ 			}}},
+ 		}},
++		"chat reasoning_text part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
++			Messages: []fwkrequest.Message{{Role: "assistant", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: "reasoning_text", Text: "thinking"}}}}},
++		}},
+ 	}
+ 	for name, body := range tests {
+ 		t.Run(name, func(t *testing.T) {
+@@ -236,6 +239,16 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
+ 				map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
+ 			}}},
+ 		}},
++		"responses reasoning item with reasoning_text part": {Responses: &fwkrequest.ResponsesRequest{
++			Input: []any{
++				map[string]any{"type": "reasoning", "summary": []any{}, "content": []any{
++					map[string]any{"type": "reasoning_text", "text": "thinking"},
++				}},
++				map[string]any{"role": "user", "content": []any{
++					map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
++				}},
++			},
++		}},
+ 	}
+ 	for name, body := range tests {
+ 		t.Run(name, func(t *testing.T) {

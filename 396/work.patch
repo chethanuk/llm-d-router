@@ -1,0 +1,13 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+index 768989dbc..ece77213b 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal/prerequest.go
+@@ -168,7 +168,7 @@ func (p *Producer) completePlacements(requestID string, placements []podPlacemen
+ 			continue
+ 		}
+ 		for _, hash := range placement.acquired {
+-			cache.release(requestID, hash, outcome == outcomeFailed)
++			cache.release(requestID, hash, false)
+ 		}
+ 		if outcome == outcomeSucceeded {
+ 			for _, item := range placement.pending {

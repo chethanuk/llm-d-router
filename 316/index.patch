@@ -1,0 +1,16 @@
+diff --git a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go
+index 296e221e1..5f40c494c 100644
+--- a/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go
++++ b/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/client_tokens_test.go
+@@ -226,6 +226,11 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
+ 				{Type: blockTypeThinking},
+ 			}}}},
+ 		}},
++		"chat tool reference part": {ChatCompletions: &fwkrequest.ChatCompletionsRequest{
++			Messages: []fwkrequest.Message{{Role: "tool", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
++				{Type: "tool_reference"},
++			}}}},
++		}},
+ 		"messages text block": {Messages: &fwkrequest.MessagesRequest{
+ 			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+ 				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},

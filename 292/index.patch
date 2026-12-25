@@ -1,0 +1,121 @@
+diff --git a/pkg/epp/engine/eviction_grace_test.go b/pkg/epp/engine/eviction_grace_test.go
+index 1707017c6..d62324a65 100644
+--- a/pkg/epp/engine/eviction_grace_test.go
++++ b/pkg/epp/engine/eviction_grace_test.go
+@@ -18,6 +18,7 @@ package engine
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"testing"
+ 	"time"
+ 
+@@ -27,6 +28,7 @@ import (
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+ 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+ 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
++	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+ 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+ )
+@@ -44,10 +46,27 @@ func (f *fakeSaturationDetector) Saturation(context.Context, []datalayer.Endpoin
+ 	return 0
+ }
+ 
++// maxSaturationDetector returns a max-saturation-detector over the given children.
++func maxSaturationDetector(t *testing.T, children ...fwkfc.SaturationDetector) fwkfc.SaturationDetector {
++	t.Helper()
++	handle := fwkplugin.NewEppHandle(t.Context(), nil)
++	names := make([]string, 0, len(children))
++	for _, child := range children {
++		name := child.TypedName().Name
++		handle.AddPlugin(name, child)
++		names = append(names, name)
++	}
++	params, err := json.Marshal(map[string]any{"detectors": names})
++	require.NoError(t, err)
++	plugin, err := composite.MaxSaturationDetectorFactory("pool-saturation", fwkplugin.StrictDecoder(params), handle)
++	require.NoError(t, err)
++	return plugin.(fwkfc.SaturationDetector)
++}
++
+ // TestDeriveEvictionConfirmationGrace checks the grace for each detector kind with
+ // --refresh-metrics-interval 50ms and --metrics-staleness-threshold 2s. The utilization detector's
+-// grace uses the larger of the flag and its own metricsStalenessThreshold; other scraped detectors
+-// keep the flag.
++// grace uses the larger of the flag and its own metricsStalenessThreshold, also as a child of a
++// max-saturation-detector; other scraped detectors keep the flag.
+ func TestDeriveEvictionConfirmationGrace(t *testing.T) {
+ 	tests := []struct {
+ 		name     string
+@@ -76,6 +95,28 @@ func TestDeriveEvictionConfirmationGrace(t *testing.T) {
+ 			detector: &fakeSaturationDetector{pluginType: "custom-detector"},
+ 			want:     2300 * time.Millisecond,
+ 		},
++		{
++			name: "composite_child_threshold_below_flag",
++			detector: maxSaturationDetector(t,
++				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType},
++				utilization.NewDetector("pool-queue",
++					utilization.Config{MetricsStalenessThreshold: 200 * time.Millisecond}, logr.Discard())),
++			want: 2300 * time.Millisecond,
++		},
++		{
++			name: "composite_child_threshold_above_flag",
++			detector: maxSaturationDetector(t,
++				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType},
++				utilization.NewDetector("pool-queue",
++					utilization.Config{MetricsStalenessThreshold: 5 * time.Second}, logr.Discard())),
++			want: 5300 * time.Millisecond,
++		},
++		{
++			name: "composite_of_concurrency_uses_flag",
++			detector: maxSaturationDetector(t,
++				&fakeSaturationDetector{pluginType: concurrency.ConcurrencyDetectorType}),
++			want: 2300 * time.Millisecond,
++		},
+ 	}
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+diff --git a/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector_test.go b/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector_test.go
+index be7baf239..e726ec90d 100644
+--- a/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector_test.go
++++ b/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector_test.go
+@@ -451,3 +451,37 @@ func TestFactory_RequiredStages(t *testing.T) {
+ 	require.NoError(t, err)
+ 	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
+ }
++
++func TestMetricsStalenessThreshold(t *testing.T) {
++	t.Parallel()
++
++	silent := mockDetector("silent", 0.5)
++	short := utilization.NewDetector("short",
++		utilization.Config{MetricsStalenessThreshold: 200 * time.Millisecond}, logr.Discard())
++	long := utilization.NewDetector("long",
++		utilization.Config{MetricsStalenessThreshold: 5 * time.Second}, logr.Discard())
++	nested := newDetector("nested", []string{"silent", "long"},
++		[]flowcontrol.SaturationDetector{silent, long}, [][]string{nil, {flowcontrol.SaturationStageDecode}}, logr.Discard())
++
++	tests := []struct {
++		name     string
++		children []flowcontrol.SaturationDetector
++		want     time.Duration
++	}{
++		{name: "no_children", want: 0},
++		{name: "no_reporting_child", children: []flowcontrol.SaturationDetector{silent}, want: 0},
++		{name: "one_child", children: []flowcontrol.SaturationDetector{short}, want: 200 * time.Millisecond},
++		{name: "reporting_child_after_silent_child", children: []flowcontrol.SaturationDetector{silent, short}, want: 200 * time.Millisecond},
++		{name: "largest_first", children: []flowcontrol.SaturationDetector{long, short}, want: 5 * time.Second},
++		{name: "largest_last", children: []flowcontrol.SaturationDetector{short, long}, want: 5 * time.Second},
++		{name: "nested_composite_with_stage_scoped_child", children: []flowcontrol.SaturationDetector{short, nested}, want: 5 * time.Second},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			d := newDetector("combined", make([]string, len(tc.children)), tc.children,
++				make([][]string, len(tc.children)), logr.Discard())
++			assert.Equal(t, tc.want, d.MetricsStalenessThreshold())
++		})
++	}
++}

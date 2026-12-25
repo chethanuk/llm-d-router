@@ -1,0 +1,228 @@
+diff --git a/config/charts/llm-d-router-gateway/templates/istio.yaml b/config/charts/llm-d-router-gateway/templates/istio.yaml
+index fde74676..d1299586 100644
+--- a/config/charts/llm-d-router-gateway/templates/istio.yaml
++++ b/config/charts/llm-d-router-gateway/templates/istio.yaml
+@@ -7,7 +7,7 @@ kind: DestinationRule
+ metadata:
+   name: {{ include "llm-d-router.name" . }}
+ spec:
+-  host: {{ (index $dr "host") | default (printf "%s.%s.svc.cluster.local" (include "llm-d-router.name" .) .Release.Namespace) }}
++  host: {{ (index $dr "host") | default (printf "%s.%s.svc.%s" (include "llm-d-router.name" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local")) }}
+   trafficPolicy:
+     tls:
+       mode: SIMPLE
+diff --git a/config/charts/routerlib/templates/_config.yaml b/config/charts/routerlib/templates/_config.yaml
+index 73eb858a..01ed9187 100644
+--- a/config/charts/routerlib/templates/_config.yaml
++++ b/config/charts/routerlib/templates/_config.yaml
+@@ -39,6 +39,35 @@ grpcAllowedMethods:
+ {{- end }}
+ {{- end -}}
+ 
++{{/*
++Parameters of the metrics-data-source plugin in the built-in EPP configs. Takes
++router.epp.metricsDataSource.
++*/}}
++{{- define "llm-d-epp.metrics-data-source-parameters" -}}
++{{- $metricsDataSource := . -}}
++scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
++path: {{ $metricsDataSource.path | default "/metrics" | quote }}
++{{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
++{{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
++{{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
++{{- end }}
++{{- $metricsPort := int $metricsPortStr }}
++{{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
++{{- end }}
++port: {{ $metricsPort }}
++{{- end }}
++{{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
++{{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
++{{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
++{{- end }}
++filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
++{{- end }}
++{{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
++insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
++{{- end -}}
++
+ {{- define "llm-d-epp.plugins-config-data" -}}
+ {{- with .root -}}
+ {{- $pluginsConfig := .Values.router.epp.pluginsConfig | default dict }}
+@@ -109,28 +138,7 @@ grpcAllowedMethods:
+     {{- end }}
+     - type: metrics-data-source
+       parameters:
+-        {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+-        scheme: {{ $metricsDataSource.scheme | default "http" | quote }}
+-        path: {{ $metricsDataSource.path | default "/metrics" | quote }}
+-        {{- if and (hasKey $metricsDataSource "port") (not (kindIs "invalid" $metricsDataSource.port)) }}
+-        {{- $metricsPortStr := trim (toString $metricsDataSource.port) }}
+-        {{- if not (regexMatch "^[0-9]+$" $metricsPortStr) }}
+-        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be numeric, got %q" $metricsPortStr) }}
+-        {{- end }}
+-        {{- $metricsPort := int $metricsPortStr }}
+-        {{- if or (lt $metricsPort 1) (gt $metricsPort 65535) }}
+-        {{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
+-        {{- end }}
+-        port: {{ $metricsPort }}
+-        {{- end }}
+-        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+-        {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+-        {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+-        {{- end }}
+-        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+-        {{- end }}
+-        {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
+-        insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
++        {{- include "llm-d-epp.metrics-data-source-parameters" (.Values.router.epp.metricsDataSource | default dict) | nindent 8 }}
+     - type: core-metrics-extractor
+       {{- if ne $modelServerType "vllm" }}
+       parameters:
+@@ -250,15 +258,18 @@ grpcAllowedMethods:
+     - type: passthrough-parser
+     - type: active-request-scorer
+     - type: session-affinity-scorer
+-    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+-    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+-    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+-    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+-    {{- end }}
+-    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
++    {{- /* The loader adds both plugins with their defaults, so only other values are rendered. */}}
++    {{- $metricsParameters := include "llm-d-epp.metrics-data-source-parameters" (.Values.router.epp.metricsDataSource | default dict) }}
++    {{- if ne $metricsParameters (include "llm-d-epp.metrics-data-source-parameters" dict) }}
+     - type: metrics-data-source
+       parameters:
+-        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
++        {{- $metricsParameters | nindent 8 }}
++    {{- end }}
++    {{- $modelServerType := lower ((.Values.router.modelServers | default dict).type | default "vllm") }}
++    {{- if ne $modelServerType "vllm" }}
++    - type: core-metrics-extractor
++      parameters:
++        defaultEngine: {{ $modelServerType | quote }}
+     {{- end }}
+     requestHandler:
+       parsers:
+diff --git a/config/charts/routerlib/templates/_latency-predictor.tpl b/config/charts/routerlib/templates/_latency-predictor.tpl
+index 98aa7c07..ba160cb8 100644
+--- a/config/charts/routerlib/templates/_latency-predictor.tpl
++++ b/config/charts/routerlib/templates/_latency-predictor.tpl
+@@ -154,19 +154,11 @@ Prediction server container. Takes a dict with "root" (the chart context) and
+   ports:
+   - containerPort: {{ $port }}
+     name: predict-port-{{ $ordinal }}
++  {{- /* Each server listens on its own port, so the probe port is not configurable. */}}
+   livenessProbe:
+-    httpGet:
+-      path: {{ $ps.livenessProbe.httpGet.path }}
+-      port: {{ $port }}
+-    initialDelaySeconds: {{ $ps.livenessProbe.initialDelaySeconds }}
+-    periodSeconds: {{ $ps.livenessProbe.periodSeconds }}
++    {{- toYaml (merge (dict "httpGet" (dict "port" $port)) $ps.livenessProbe) | nindent 4 }}
+   readinessProbe:
+-    httpGet:
+-      path: {{ $ps.readinessProbe.httpGet.path }}
+-      port: {{ $port }}
+-    initialDelaySeconds: {{ $ps.readinessProbe.initialDelaySeconds }}
+-    periodSeconds: {{ $ps.readinessProbe.periodSeconds }}
+-    failureThreshold: {{ $ps.readinessProbe.failureThreshold }}
++    {{- toYaml (merge (dict "httpGet" (dict "port" $port)) $ps.readinessProbe) | nindent 4 }}
+   resources:
+     {{- toYaml $ps.resources | nindent 4 }}
+   envFrom:
+diff --git a/hack/verify-helm.sh b/hack/verify-helm.sh
+index 28d00dd3..f018d046 100755
+--- a/hack/verify-helm.sh
++++ b/hack/verify-helm.sh
+@@ -1732,6 +1732,29 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
+   done
+ done
+ 
++echo "Verifying payload-agnostic.yaml follows router.epp.metricsDataSource and router.modelServers.type..."
++for chart in llm-d-router-gateway llm-d-router-standalone; do
++  for payload_case in \
++    'default|{}|vllm|[]' \
++    'engine|{}|SGLang|[{"parameters":{"defaultEngine":"sglang"},"type":"core-metrics-extractor"}]' \
++    'port|{"port":8000}|vllm|[{"parameters":{"insecureSkipVerify":true,"path":"/metrics","port":8000,"scheme":"http"},"type":"metrics-data-source"}]' \
++    'https|{"scheme":"https","path":"/m","insecureSkipVerify":false}|vllm|[{"parameters":{"insecureSkipVerify":false,"path":"/m","scheme":"https"},"type":"metrics-data-source"}]'; do
++    IFS='|' read -r payload_name payload_source payload_engine payload_want <<< "${payload_case}"
++    payload_output="${TEMP_DIR}/${chart}-payload-agnostic-${payload_name}-render.yaml"
++    "${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" \
++      --set router.modelServers.matchLabels.app=llm-instance-gateway \
++      --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
++      --set "router.modelServers.type=${payload_engine}" \
++      --set-json "router.epp.metricsDataSource=${payload_source}" > "${payload_output}" || exit 1
++    payload_got=$("${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("payload-agnostic.yaml"))) | .data."payload-agnostic.yaml"' "${payload_output}" \
++      | "${YQ}" -o=json -I=0 '[.plugins[] | select(.type == "metrics-data-source" or .type == "core-metrics-extractor")] | sort_keys(..)') || exit 1
++    if [ "${payload_got}" != "${payload_want}" ]; then
++      echo "${chart} (${payload_name}): expected payload-agnostic.yaml metrics plugins ${payload_want}, got ${payload_got}"
++      exit 1
++    fi
++  done
++done
++
+ echo "Verifying router.modelServers.type and protocol case normalization..."
+ for chart in llm-d-router-gateway llm-d-router-standalone; do
+   for engine_case in \
+@@ -2376,6 +2399,23 @@ if grep -q -- 'inference_pool_fallback\|gw-epp-model-servers\|early_header_mutat
+   exit 1
+ fi
+ 
++echo "Verifying the Istio DestinationRule host follows router.clusterDomain..."
++for host_case in \
++  "default::gw-epp.gw-ns.svc.cluster.local" \
++  "domain:--set router.clusterDomain=example.internal:gw-epp.gw-ns.svc.example.internal" \
++  "host:--set router.clusterDomain=example.internal --set provider.istio.destinationRule.host=custom.host:custom.host"; do
++  IFS=: read -r host_name host_args host_want <<< "${host_case}"
++  host_output="${TEMP_DIR}/llm-d-router-gateway-istio-host-${host_name}-render.yaml"
++  # shellcheck disable=SC2086 # host_args holds flags and their values.
++  "${HELM}" template gw "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --namespace gw-ns \
++    --set router.modelServers.matchLabels.app=llm-instance-gateway --set provider.name=istio ${host_args} > "${host_output}" || exit 1
++  host_got=$("${YQ}" -N 'select(.kind == "DestinationRule") | .spec.host' "${host_output}") || exit 1
++  if [ "${host_got}" != "${host_want}" ]; then
++    echo "DestinationRule (${host_name}): expected host ${host_want}, got ${host_got}"
++    exit 1
++  fi
++done
++
+ echo "Verifying llm-d-router-standalone agentgateway in service mode reaches EPP over the Service..."
+ agentgateway_service_mode_output="${TEMP_DIR}/llm-d-router-standalone-agentgateway-service-render.yaml"
+ agentgateway_service_mode_command="${HELM} template ag-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace ag-ns --set router.proxy.proxyType=agentgateway --set router.proxy.mode=service --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000' > ${agentgateway_service_mode_output}"
+@@ -2693,6 +2733,33 @@ for probe in '{"tcpSocket":{"port":8081}}' \
+   esac
+ done
+ 
++echo "Verifying the prediction server probes render every configured field..."
++for predictor_mode in sidecar service; do
++  predictor_output="${TEMP_DIR}/llm-d-router-gateway-predictor-probes-${predictor_mode}-render.yaml"
++  "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" \
++    --set router.modelServers.matchLabels.app=llm-instance-gateway \
++    --set router.latencyPredictor.enabled=true --set "router.latencyPredictor.mode=${predictor_mode}" \
++    --set router.latencyPredictor.predictionServers.count=2 \
++    --set router.latencyPredictor.predictionServers.readinessProbe.timeoutSeconds=9 > "${predictor_output}" || exit 1
++  predictor_ports="8001 8002"
++  if [ "${predictor_mode}" = service ]; then predictor_ports="8001"; fi
++  for predictor_port in ${predictor_ports}; do
++    predictor_name="prediction-server-$((predictor_port - 8000))"
++    for predictor_case in \
++      'livenessProbe|{"failureThreshold":5,"httpGet":{"path":"/healthz","port":PORT},"initialDelaySeconds":15,"periodSeconds":15,"timeoutSeconds":5}' \
++      'readinessProbe|{"failureThreshold":30,"httpGet":{"path":"/readyz","port":PORT},"initialDelaySeconds":10,"periodSeconds":10,"timeoutSeconds":9}'; do
++      IFS='|' read -r predictor_probe predictor_want <<< "${predictor_case}"
++      predictor_want="${predictor_want/PORT/${predictor_port}}"
++      predictor_got=$("${YQ}" -N -o=json -I=0 "select(.kind == \"Deployment\") | .spec.template.spec.containers[]
++        | select(.name == \"${predictor_name}\") | .${predictor_probe} | sort_keys(..)" "${predictor_output}") || exit 1
++      if [ "${predictor_got}" != "${predictor_want}" ]; then
++        echo "${predictor_mode} ${predictor_name}: expected ${predictor_probe}=${predictor_want}, got ${predictor_got}"
++        exit 1
++      fi
++    done
++  done
++done
++
+ echo "Verifying llm-d-router-standalone Envoy ext_proc HTTP/2 keepalive..."
+ # #4203: without PING keepalive a killed EPP hangs in-flight streamed responses until message_timeout.
+ for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_output}"; do
