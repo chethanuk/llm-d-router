@@ -442,6 +442,33 @@ if [ "$(grep -c -- '- key: dedicated' "${lp_tolerations_render}")" -ne 3 ]; then
   exit 1
 fi
 
+echo "Verifying the host and traffic policy of the Istio DestinationRule..."
+# kubectl-validate has no DestinationRule schema, so yq checks these renders. Each line is the expected host, the
+# rest of the expected spec with sorted keys, and the flags that produce them. "none none" means no rule.
+istio_tls='"tls":{"insecureSkipVerify":true,"mode":"SIMPLE"}'
+istio_pool='"connectionPool":{"http":{"maxRequestsPerConnection":7}}'
+istio_rule='{"trafficPolicy":{"portLevelSettings":[{"port":{"number":9002},'"${istio_tls}"'}]}}'
+istio_pool_flag='--set provider.istio.destinationRule.trafficPolicy.connectionPool.http.maxRequestsPerConnection=7'
+while read -r want_host want_spec istio_flags; do
+  got_rule=$(set -o pipefail; "${HELM}" template gw "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --namespace gw-ns --set provider.name=istio \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway ${istio_flags} | "${YQ}" -N 'select(.kind == "DestinationRule") | .spec | sort_keys(..) | .host + " " + (del(.host) | to_json(0))') || exit 1
+  if [ "${got_rule:-none none}" != "${want_host} ${want_spec}" ]; then
+    echo "The Istio DestinationRule is '${got_rule:-none none}', expected '${want_host} ${want_spec}' with flags: ${istio_flags}"
+    exit 1
+  fi
+done <<EOF_ISTIO_HOST
+gw-epp.gw-ns.svc.cluster.local ${istio_rule}
+gw-epp.gw-ns.svc.cluster.local ${istio_rule} --set router.clusterDomain=
+gw-epp.gw-ns.svc.example.internal ${istio_rule} --set router.clusterDomain=example.internal
+my-epp.example ${istio_rule} --set router.clusterDomain=example.internal --set provider.istio.destinationRule.host=my-epp.example
+gw-epp.gw-ns.svc.cluster.local {"trafficPolicy":{"portLevelSettings":[{"port":{"number":9011},${istio_tls}}]}} --set router.epp.flags.grpc-port=9011
+gw-epp.gw-ns.svc.cluster.local {"trafficPolicy":{${istio_pool},"portLevelSettings":[{${istio_pool},"port":{"number":9002},${istio_tls}}]}} ${istio_pool_flag}
+gw-epp.gw-ns.svc.cluster.local {"trafficPolicy":{${istio_pool}}} --set router.epp.flags.secure-serving=false ${istio_pool_flag}
+none none --set router.epp.flags.secure-serving=false
+none none --set router.epp.flags.secure-serving=0
+none none --set-string router.epp.flags.secure-serving=False
+EOF_ISTIO_HOST
+
 echo "Verifying GKE Gateway monitoring defaults to Prometheus Operator..."
 gke_monitoring_render_output="${TEMP_DIR}/llm-d-router-gateway-gke-monitoring-render.yaml"
 gke_monitoring_render_command="${HELM} template gke-monitoring ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false > ${gke_monitoring_render_output}"
@@ -1356,12 +1383,13 @@ expect_reject llm-d-router-gateway 'eppTopology=perRole does not support provide
 expect_reject llm-d-router-gateway 'router.proxy="bad" is not supported in the llm-d-router-gateway chart' ${coordinator_gateway_flags} --set router.proxy=bad
 "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set router.proxy=null > /dev/null \
   || { echo "eppTopology=perRole rejected router.proxy=null"; exit 1; }
-# Each DestinationRule has the TLS mode of its EPP and a host in router.clusterDomain.
+# Only the TLS-enabled role emits a rule, and its policy uses that role's gRPC port.
 key=coordinator-per-role-istio
-expect_per_role "the hosts and the TLS modes of the DestinationRules" "$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio \
-  --set router.clusterDomain=test.local --set router.coordinator.roles.prefill.epp.flags.secure-serving=false \
-  | "${YQ}" -N 'select(.kind == "DestinationRule") | .spec.host + " " + .spec.trafficPolicy.tls.mode' | sort | tr '\n' ',')" \
-  "release-name-decode-epp.default.svc.test.local SIMPLE,release-name-prefill-epp.default.svc.test.local DISABLE,"
+output=$("${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} "${per_role_flags[@]}" --set provider.name=istio \
+  --set router.clusterDomain=test.local --set-string router.coordinator.roles.prefill.epp.flags.secure-serving=False \
+  --set router.coordinator.roles.decode.epp.flags.grpc-port=9011) || exit 1
+expect_per_role "the DestinationRule host and TLS port" "$("${YQ}" -N 'select(.kind == "DestinationRule") | .spec.host + " " + (.spec.trafficPolicy.portLevelSettings[0].port.number | tostring) + " " + .spec.trafficPolicy.portLevelSettings[0].tls.mode' <<<"${output}")" \
+  "release-name-decode-epp.default.svc.test.local 9011 SIMPLE"
 expect_reject llm-d-router-standalone 'eppTopology=perRole does not support an omni-stage step' "${coordinator_args[@]}" "${per_role_flags[@]}" \
   --set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=decode'
 expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.epp.haMode=priority-routing' "${coordinator_args[@]}" "${per_role_flags[@]}" \
