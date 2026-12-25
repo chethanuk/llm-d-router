@@ -244,7 +244,7 @@ func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResp
 // activateStreamPeer registers a v2 peer stream as the active stream for
 // replicaID, rejecting peers past maxPeers and superseded streams.
 func (s *P2PSyncer) activateStreamPeer(replicaID, pod string, streamSeq uint64, now time.Time) error {
-	if waited := s.lockIdlePeer(replicaID); waited != nil {
+	if waited := s.lockIdlePeer(&fullMessage{replica: replicaID}); waited != nil {
 		delete(s.receiving, waited)
 	}
 	defer s.recvMu.Unlock()

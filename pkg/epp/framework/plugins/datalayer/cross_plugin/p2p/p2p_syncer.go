@@ -274,6 +274,16 @@ type fullMessage struct {
 	now          time.Time
 }
 
+func (m *fullMessage) hasValue(key fwkdl.StateKey, endpointID string) bool {
+	if m.key != key {
+		return false
+	}
+	if _, ok := m.values[endpointID]; ok {
+		return true
+	}
+	return slices.ContainsFunc(m.snapshot, func(ev *v2pb.EndpointValue) bool { return ev.GetEndpointId() == endpointID })
+}
+
 type peerState struct {
 	pod     string
 	heardAt time.Time
@@ -286,14 +296,16 @@ type peerState struct {
 type receivingMessage struct {
 	// started is when the message began to wait or decode.
 	started time.Time
-	// peer is the record marked as decoding. Leaving can drop it from s.peers.
+	// in is the received message, or only its replica for a v2 Hello.
+	in fullMessage
+	// peer is the record marked as decoding, or nil while the message waits.
+	// Leaving can drop it from s.peers.
 	peer *peerState
-	// deleted holds the cache keys that Delete removed in that time. The
-	// message's values for them are dropped, even if they were set again.
-	deleted map[[2]string]struct{}
-	// key and changed are set while the message decodes. The decode writes to
-	// changed without recvMu, so others may read only its endpoint IDs.
-	key     fwkdl.StateKey
+	// deleted holds the endpoints of the message's values that Delete removed in
+	// that time. Those values are dropped, even if the endpoints were set again.
+	deleted map[string]struct{}
+	// changed is set while the message decodes. The decode writes to it without
+	// recvMu, so others may read only its endpoint IDs.
 	changed []undecodedValue
 }
 
@@ -922,10 +934,13 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	// This covers only messages already read. One read after the endpoint is set
 	// again can still bring the old value back.
 	for msg := range s.receiving {
-		if msg.deleted == nil {
-			msg.deleted = make(map[[2]string]struct{})
+		if !msg.in.hasValue(key, endpointID) {
+			continue
 		}
-		msg.deleted[s.cacheKey(key, endpointID)] = struct{}{}
+		if msg.deleted == nil {
+			msg.deleted = make(map[string]struct{})
+		}
+		msg.deleted[endpointID] = struct{}{}
 	}
 	s.recvMu.Unlock()
 	// Queue the delete under sendMu so a later publish cannot commit and
@@ -1118,7 +1133,7 @@ func (s *P2PSyncer) applyMessage(in *fullMessage) (active, registered bool) {
 		if c.received == nil {
 			continue
 		}
-		if _, ok := msg.deleted[s.cacheKey(in.key, c.endpointID)]; ok {
+		if _, ok := msg.deleted[c.endpointID]; ok {
 			continue
 		}
 		// This message or other peers may have filled the key since the first check.
@@ -1148,7 +1163,7 @@ func (s *P2PSyncer) applyMessage(in *fullMessage) (active, registered bool) {
 // nothing to decode; an accepted message is then already applied. Otherwise the
 // peer is marked as decoding until finishDecodeLocked.
 func (s *P2PSyncer) changedValues(in *fullMessage) (msg *receivingMessage, ks *keySpec, changed []undecodedValue, active, registered bool) {
-	waited := s.lockIdlePeer(in.replica)
+	waited := s.lockIdlePeer(in)
 	defer func() {
 		if msg == nil && waited != nil {
 			delete(s.receiving, waited)
@@ -1166,11 +1181,11 @@ func (s *P2PSyncer) changedValues(in *fullMessage) (msg *receivingMessage, ks *k
 	}
 	msg = waited
 	if msg == nil {
-		msg = s.trackMessageLocked()
+		msg = s.trackMessageLocked(in)
 	}
 	msg.peer = s.peers[in.replica]
 	msg.peer.decoding = make(chan struct{})
-	msg.key, msg.changed = in.key, changed
+	msg.changed = changed
 	return msg, ks, changed, true, registered
 }
 
@@ -1178,7 +1193,7 @@ func (s *P2PSyncer) changedValuesLocked(waited *receivingMessage, ks *keySpec, i
 	byEndpoint := s.received[in.key]
 	add := func(endpointID string, raw []byte, rawHash uint64, unchanged bool) {
 		if waited != nil {
-			if _, ok := waited.deleted[s.cacheKey(in.key, endpointID)]; ok {
+			if _, ok := waited.deleted[endpointID]; ok {
 				return
 			}
 		}
@@ -1264,18 +1279,18 @@ func (s *P2PSyncer) checkValueLocked(
 	return rawHash, valueChanged
 }
 
-// lockIdlePeer locks recvMu once no message from replica is decoding, so the
-// messages of one replica apply in order. If it had to wait, it returns the
+// lockIdlePeer locks recvMu once no message from in's replica is decoding, so
+// the messages of one replica apply in order. If it had to wait, it returns the
 // record that Delete marked meanwhile; the caller removes it from s.receiving.
-func (s *P2PSyncer) lockIdlePeer(replica string) (waited *receivingMessage) {
+func (s *P2PSyncer) lockIdlePeer(in *fullMessage) (waited *receivingMessage) {
 	s.recvMu.Lock()
 	// Every decoding message is in s.receiving.
 	if len(s.receiving) == 0 {
 		return nil
 	}
-	for peer := s.peers[replica]; peer != nil && peer.decoding != nil; peer = s.peers[replica] {
+	for peer := s.peers[in.replica]; peer != nil && peer.decoding != nil; peer = s.peers[in.replica] {
 		if waited == nil {
-			waited = s.trackMessageLocked()
+			waited = s.trackMessageLocked(in)
 		}
 		done := peer.decoding
 		s.recvMu.Unlock()
@@ -1285,8 +1300,8 @@ func (s *P2PSyncer) lockIdlePeer(replica string) (waited *receivingMessage) {
 	return waited
 }
 
-func (s *P2PSyncer) trackMessageLocked() *receivingMessage {
-	msg := &receivingMessage{started: time.Now()}
+func (s *P2PSyncer) trackMessageLocked(in *fullMessage) *receivingMessage {
+	msg := &receivingMessage{started: time.Now(), in: *in}
 	s.receiving[msg] = struct{}{}
 	return msg
 }
@@ -1466,7 +1481,7 @@ func (s *P2PSyncer) evictOverLimitLocked(key fwkdl.StateKey, byEndpoint map[stri
 	decoding := make(map[string]struct{})
 	keep := free
 	for msg := range s.receiving {
-		if msg.key != key {
+		if msg.peer == nil || msg.in.key != key {
 			continue
 		}
 		keep++
