@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
@@ -120,6 +121,45 @@ func TestBuildReload(t *testing.T) {
 		_, err := BuildReload([]byte(startupText), weightedSource, weightedProfiles, weightedHandle)
 		require.NoError(t, err)
 	})
+}
+
+func TestScorerWeightSign(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	base := strings.Replace(successSchedulerConfigText, "- name: default", "- name: decode", 1)
+
+	t.Run("negative_scorer_weight_is_rejected", func(t *testing.T) {
+		startupSource, startupProfiles, handle := reloadStartup(t, base)
+		text := strings.Replace(base, "weight: 50", "weight: -2.5", 1)
+
+		logger := logging.NewTestLogger()
+		raw, _, startupErr := LoadRawConfig([]byte(text), logger)
+		if startupErr == nil {
+			_, startupErr = InstantiateAndConfigure(raw, testutils.NewTestHandle(t.Context()), logger)
+		}
+		_, reloadErr := BuildReload([]byte(text), startupSource, startupProfiles, handle)
+
+		for _, want := range []string{"decode", "testScorer", "-2.5"} {
+			assert.ErrorContains(t, startupErr, want, "startup")
+			assert.ErrorContains(t, reloadErr, want, "reload")
+		}
+	})
+
+	for _, tc := range []struct{ name, old, new string }{
+		{name: "zero_weight_on_only_scorer_loads", old: "weight: 50", new: "weight: 0"},
+		{name: "negative_weight_on_picker_loads", old: "pluginRef: maxScorePicker\n", new: "pluginRef: maxScorePicker\n    weight: -1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := strings.Replace(base, tc.old, tc.new, 1)
+			require.NotEqual(t, base, text)
+			startupSource, startupProfiles, handle := reloadStartup(t, text)
+
+			_, err := BuildReload([]byte(text), startupSource, startupProfiles, handle)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestBuildReloadRetainsSaturationFilter(t *testing.T) {
