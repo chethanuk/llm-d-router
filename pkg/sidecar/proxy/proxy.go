@@ -127,6 +127,9 @@ type Config struct {
 	// through the proxy. Takes precedence over the MORIIO_METRICS_ADDR env
 	// var (kept for backward compatibility).
 	MetricsPort int
+	// metricsDisabled is set when --metrics-port is given without a positive
+	// port, which rules out the MORIIO_METRICS_ADDR fallback.
+	metricsDisabled bool
 	// MetricsCertDir is the directory holding tls.crt and tls.key for the
 	// metrics endpoint. Empty (the default) serves metrics over plain HTTP.
 	// Independent of SecureServing/CertPath, which apply to the data-plane
