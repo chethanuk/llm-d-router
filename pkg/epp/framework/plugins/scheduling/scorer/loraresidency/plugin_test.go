@@ -554,6 +554,69 @@ func TestActiveModelsProtectResidentAdapter(t *testing.T) {
 	}
 }
 
+// Each Score replaces a pod's active set: an adapter the pod stops reporting
+// loses its protection, and no pod takes on another's.
+func TestScoreReplacesActiveAdapters(t *testing.T) {
+	r := newRig(t, nil, 2, "p0", "p1")
+	for _, pod := range r.order {
+		r.serve("a", pod)
+		r.serve("b", pod) // a is the least recent
+	}
+	blocked := residency.Admission{Blocked: true}
+	evictsA := residency.Admission{CPUVictim: "a"}
+	evictsB := residency.Admission{CPUVictim: "b"}
+	for _, step := range []struct {
+		name             string
+		active0, active1 map[string]int
+		want0, want1     residency.Admission
+	}{
+		{"p0 full, p1 idle", map[string]int{"a": 1, "b": 1}, map[string]int{}, blocked, evictsA},
+		{"p0 shrinks, p1 fills", map[string]int{"a": 1}, map[string]int{"a": 1, "b": 1}, evictsB, blocked},
+		{"p0 empties, p1 shrinks", map[string]int{}, map[string]int{"a": 1}, evictsA, evictsB},
+	} {
+		r.metrics("p0").ActiveModels = step.active0
+		r.metrics("p1").ActiveModels = step.active1
+		r.score("c")
+		if got := r.admit("p0", "c"); got != step.want0 {
+			t.Errorf("%s: p0 Admit(c) = %+v, want %+v", step.name, got, step.want0)
+		}
+		if got := r.admit("p1", "c"); got != step.want1 {
+			t.Errorf("%s: p1 Admit(c) = %+v, want %+v", step.name, got, step.want1)
+		}
+	}
+}
+
+func TestScoreDoesNotAllocatePerActiveAdapterSet(t *testing.T) {
+	const pods = 100
+	names := make([]string, pods)
+	for i := range names {
+		names[i] = "p" + strconv.Itoa(i)
+	}
+	// AllocsPerRun discards its first call, so it measures repeated scoring.
+	scoreAllocs := func(t *testing.T, active int) float64 {
+		t.Helper()
+		r := newRig(t, nil, 1, names...)
+		for _, name := range names {
+			for i := range active {
+				r.metrics(name).ActiveModels["adapter-"+strconv.Itoa(i)] = 1
+			}
+		}
+		_, list := r.snapshot()
+		req := &fwksched.InferenceRequest{TargetModel: "a"}
+		return testing.AllocsPerRun(20, func() { r.p.Score(ctx, req, list) })
+	}
+	idle := scoreAllocs(t, 0)
+	for _, active := range []int{1, 8, 32} {
+		t.Run("active_"+strconv.Itoa(active), func(t *testing.T) {
+			got := scoreAllocs(t, active)
+			t.Logf("allocations per Score: %v, %v with no active adapters", got, idle)
+			if limit := idle + pods/2; got > limit {
+				t.Errorf("allocations per Score = %v, want at most %v", got, limit)
+			}
+		})
+	}
+}
+
 func TestCapacityComesFromMaxActiveModels(t *testing.T) {
 	r := newRig(t, nil, 2, "p0")
 	r.serve("a", "p0")
