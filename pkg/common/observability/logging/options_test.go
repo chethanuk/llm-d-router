@@ -73,6 +73,34 @@ func TestComplete(t *testing.T) {
 			expectedZapLevel:  zapcore.InfoLevel,
 			zapShouldDerive:   false,
 		},
+		{
+			name:              "zero_verbosity_is_kept",
+			args:              []string{"-v=0"},
+			expectedVerbosity: 0,
+			expectedZapLevel:  zapcore.InfoLevel,
+			zapShouldDerive:   true,
+		},
+		{
+			name:              "negative_verbosity_falls_back_to_default",
+			args:              []string{"-v=-1"},
+			expectedVerbosity: DEFAULT,
+			expectedZapLevel:  zapcore.Level(-DEFAULT),
+			zapShouldDerive:   true,
+		},
+		{
+			name:              "error_hiding_verbosity_falls_back_to_default",
+			args:              []string{"-v=-3"},
+			expectedVerbosity: DEFAULT,
+			expectedZapLevel:  zapcore.Level(-DEFAULT),
+			zapShouldDerive:   true,
+		},
+		{
+			name:              "explicit_zap_level_wins_over_negative_verbosity",
+			args:              []string{"-v=-3", "--zap-log-level=error"},
+			expectedVerbosity: DEFAULT,
+			expectedZapLevel:  zapcore.ErrorLevel,
+			zapShouldDerive:   false,
+		},
 	}
 
 	for _, tt := range tests {

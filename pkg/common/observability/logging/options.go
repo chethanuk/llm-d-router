@@ -66,6 +66,10 @@ func (opts *LoggingOptions) AddFlags(fs *pflag.FlagSet) {
 // Complete performs post-processing of parsed command-line arguments.
 // Derives the zap log level from the -v flag when --zap-log-level is not set explicitly.
 func (opts *LoggingOptions) Complete() error {
+	// Reset before deriving the zap level: a negative -v would hide info logs, and errors from -3 down.
+	if opts.LogVerbosity < 0 {
+		opts.LogVerbosity = DEFAULT
+	}
 	zapLogLevelFlag := opts.loggingFS.Lookup(ZapLogLevelFlagName)
 	if zapLogLevelFlag != nil && !zapLogLevelFlag.Changed {
 		// See https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/log/zap#Options.Level
