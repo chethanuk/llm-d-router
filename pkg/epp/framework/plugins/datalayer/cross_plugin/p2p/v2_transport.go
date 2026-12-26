@@ -211,6 +211,8 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 }
 
 func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64, now time.Time) error {
+	s.lockAllKeys()
+	defer s.unlockAllKeys()
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	// Keep the stream watermark until endInboundStream retires it. An older
@@ -238,27 +240,22 @@ func (s *P2PSyncer) applySnapshotV2(
 	now time.Time,
 ) bool {
 	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
 	accepted, active, _ := s.acceptPeerStreamLocked(linkProtocolV2, replica, pod, streamSeq, false, now)
 	if !accepted || !active {
+		s.recvMu.Unlock()
 		return active
 	}
 	ks := s.specs[key]
 	if ks == nil || (len(values) == 0 && len(deleted) == 0) {
+		s.recvMu.Unlock()
 		return true
 	}
-	byEndpoint := s.ensureReceivedLocked(key)
-	var ids [16]string
-	changed := ids[:0]
+	s.recvMu.Unlock()
+	raws := make(map[string][]byte, len(values))
 	for _, ev := range values {
-		if s.applyValueLocked(linkProtocolV2, key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
-			changed = append(changed, ev.GetEndpointId())
-		}
+		raws[ev.GetEndpointId()] = ev.GetPayload()
 	}
-	changed = s.applyDeletesLocked(replica, byEndpoint, deleted, now, changed)
-	s.evictOverLimitLocked(linkProtocolV2, key, byEndpoint)
-	s.refreshAggregatesLocked(key, changed)
-	return true
+	return s.applyValues(key, linkProtocolV2, replica, ks, raws, deleted, now)
 }
 
 func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse], timeout time.Duration) (*v2pb.SyncRequest, error) {
