@@ -55,6 +55,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
+var debugProbe = false
+
 const (
 	P2PSyncerType          = "p2p-syncer"
 	defaultRefreshInterval = 100 * time.Millisecond
@@ -193,6 +195,10 @@ type P2PSyncer struct {
 	seqLimits     sequencedLimits
 	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
+	// recvGen increments whenever received state changes.
+	recvGen atomic.Uint64
+	// endpointGens counts writes per received endpoint.
+	endpointGens sync.Map
 	// peerStreams tracks the highest stream sequence per replica while any stream
 	// for that replica is open or an older inbound stream has not yet identified
 	// itself, so expiry cannot revive a superseded stream.
@@ -253,6 +259,30 @@ type receivedValue struct {
 	rawLen     int
 	receivedAt time.Time
 	seq        *sequencedState
+}
+
+// fullMessage is one inbound message of full values or a delete.
+type fullMessage struct {
+	key          fwkdl.StateKey
+	replica, pod string
+	values       map[string][]byte
+	snapshot     []*v2pb.EndpointValue
+	deleted      []string
+	protocol     int32
+	streamSeq    uint64
+	register     bool
+	now          time.Time
+}
+
+// pendingValue is one changed value that decodes without recvMu.
+type pendingValue struct {
+	endpointID string
+	raw        []byte
+	rawHash    uint64
+	rawLen     int
+	unchanged  bool
+	usable     bool
+	decoded    any
 }
 
 type peerState struct {
@@ -493,19 +523,20 @@ func newP2PSyncerWithTLS(ctx context.Context, name, podName, listenAddress, port
 		seqPeerBytes:     map[string]int64{},
 		seqLimits:        defaultSequencedLimits(),
 		peers:            map[string]*peerState{},
-		peerStreams:      map[string]*replicaStreamState{},
-		queueFullLog:     rate.Sometimes{Interval: errorLogPeriod},
-		decodeLog:        rate.Sometimes{Interval: errorLogPeriod},
-		dialLog:          rate.Sometimes{Interval: errorLogPeriod},
-		newPeerLog:       rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
-		lostPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
-		peerLimitLog:     rate.Sometimes{Interval: errorLogPeriod},
-		refusedLog:       rate.Sometimes{Interval: errorLogPeriod},
-		addressLog:       rate.Sometimes{Interval: errorLogPeriod},
-		entryLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
-		v1OversizeLog:    rate.Sometimes{Interval: errorLogPeriod},
-		seqLimitLog:      rate.Sometimes{Interval: errorLogPeriod},
-		identityLog:      rate.Sometimes{Interval: errorLogPeriod},
+
+		peerStreams:   map[string]*replicaStreamState{},
+		queueFullLog:  rate.Sometimes{Interval: errorLogPeriod},
+		decodeLog:     rate.Sometimes{Interval: errorLogPeriod},
+		dialLog:       rate.Sometimes{Interval: errorLogPeriod},
+		newPeerLog:    rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
+		lostPeerLog:   rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
+		peerLimitLog:  rate.Sometimes{Interval: errorLogPeriod},
+		refusedLog:    rate.Sometimes{Interval: errorLogPeriod},
+		addressLog:    rate.Sometimes{Interval: errorLogPeriod},
+		entryLimitLog: rate.Sometimes{Interval: errorLogPeriod},
+		v1OversizeLog: rate.Sometimes{Interval: errorLogPeriod},
+		seqLimitLog:   rate.Sometimes{Interval: errorLogPeriod},
+		identityLog:   rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
 	serverOpts := []grpc.ServerOption{
@@ -615,6 +646,19 @@ func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {
 }
 
 // Either component can contain a colon. Keep them separate for membership checks.
+func (s *P2PSyncer) endpointGen(key fwkdl.StateKey, endpointID string) uint64 {
+	if v, ok := s.endpointGens.Load([2]string{string(key), endpointID}); ok {
+		return v.(*atomic.Uint64).Load()
+	}
+	return 0
+}
+
+func (s *P2PSyncer) bumpEndpointGen(key fwkdl.StateKey, endpointID string) {
+	ck := [2]string{string(key), endpointID}
+	v, _ := s.endpointGens.LoadOrStore(ck, &atomic.Uint64{})
+	v.(*atomic.Uint64).Add(1)
+}
+
 func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) [2]string {
 	return [2]string{string(key), endpointID}
 }
@@ -766,8 +810,12 @@ func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byt
 		if _, failed := failures[endpointID]; failed {
 			continue
 		}
+		prev := s.sent[key][endpointID]
 		s.sent[key][endpointID] = &sentValue{data: data, sentAt: now}
 		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
+		if prev == nil || !bytes.Equal(prev.data, data) {
+			s.bumpEndpointGen(key, endpointID)
+		}
 		queued++
 	}
 	return queued
@@ -944,6 +992,8 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	delete(s.sent[key], endpointID)
 	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
+	s.bumpEndpointGen(key, endpointID)
+	s.recvGen.Add(1)
 	s.recvMu.Unlock()
 	// Queue the delete under sendMu so a later publish cannot commit and
 	// enqueue a newer epoch before this delete reaches every peer queue.
@@ -1089,28 +1139,219 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 	if env.Replica == s.replicaID {
 		return true, false
 	}
+	return s.applyMessage(&fullMessage{
+		key: key, replica: env.Replica, pod: env.Pod, values: env.Values, deleted: env.Deleted,
+		protocol: linkProtocolV1, streamSeq: streamSeq, register: register, now: now,
+	})
+}
+
+// applyMessage applies one message of full values. It decodes changed values
+// without recvMu. No message waits for another; a commit whose generation
+// changed rechecks the stored values and drops or replaces them.
+func (s *P2PSyncer) applyMessage(in *fullMessage) (active, registered bool) {
+	start := time.Now()
+	defer func() { if debugProbe { println("applyMessage", string(in.key), in.replica, len(in.values), len(in.snapshot), len(in.deleted), active, registered) } }()
 	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
-	accepted, active, registered := s.acceptPeerStreamLocked(linkProtocolV1, env.Replica, env.Pod, streamSeq, register, now)
+	accepted, active, registered := s.acceptPeerStreamLocked(in.protocol, in.replica, in.pod, in.streamSeq, in.register, in.now)
 	if !accepted || !active {
+		s.recvMu.Unlock()
 		return active, registered
 	}
-	ks := s.specs[key]
-	if ks == nil || (len(env.Values) == 0 && len(env.Deleted) == 0) {
+	ks := s.specs[in.key]
+	if ks == nil || (len(in.values) == 0 && len(in.snapshot) == 0 && len(in.deleted) == 0) {
+		s.recvMu.Unlock()
 		return true, registered
 	}
-	byEndpoint := s.ensureReceivedLocked(key)
-	// Most messages change only a few endpoints, so keep their IDs on the stack.
+	peer := s.peers[in.replica]
+	byEndpoint := s.received[in.key]
+	epGen := make(map[string]uint64, len(in.values)+len(in.snapshot))
+	for endpointID := range in.values {
+		epGen[endpointID] = s.endpointGen(in.key, endpointID)
+	}
+	for _, ev := range in.snapshot {
+		epGen[ev.GetEndpointId()] = s.endpointGen(in.key, ev.GetEndpointId())
+	}
+	sequenced := false
+	if _, ok := ks.prototype.(fwkdl.SequencedValue); ok {
+		sequenced = true
+	}
+	// Most messages change only a few endpoints. Keep them on the stack.
+	var stack [16]pendingValue
+	pending := stack[:0]
+	for endpointID, raw := range in.values {
+		epGen[endpointID] = s.endpointGen(in.key, endpointID)
+		if slices.Contains(in.deleted, endpointID) {
+			continue
+		}
+		if _, ok := s.cache.Load(s.cacheKey(in.key, endpointID)); !ok {
+			continue
+		}
+		rawHash := xxhash.Sum64(raw)
+		ep := byEndpoint[endpointID]
+		if existing := ep.byReplica[in.replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+			existing.receivedAt = in.now
+			if in.now.After(ep.newestAt) {
+				ep.newestAt = in.now
+				byEndpoint[endpointID] = ep
+			}
+			continue
+		}
+		if sequenced && s.deferNewEndpointLocked(in.protocol, in.key, byEndpoint, endpointID) {
+			continue
+		}
+		pending = append(pending, pendingValue{endpointID: endpointID, raw: raw, rawHash: rawHash, rawLen: len(raw)})
+	}
+	for _, ev := range in.snapshot {
+		endpointID := ev.GetEndpointId()
+		epGen[endpointID] = s.endpointGen(in.key, endpointID)
+		if slices.Contains(in.deleted, endpointID) {
+			continue
+		}
+		if _, ok := s.cache.Load(s.cacheKey(in.key, endpointID)); !ok {
+			continue
+		}
+		raw := ev.GetPayload()
+		rawHash := xxhash.Sum64(raw)
+		ep := byEndpoint[endpointID]
+		if existing := ep.byReplica[in.replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+			existing.receivedAt = in.now
+			if in.now.After(ep.newestAt) {
+				ep.newestAt = in.now
+				byEndpoint[endpointID] = ep
+			}
+			pending = append(pending, pendingValue{endpointID: endpointID, rawHash: rawHash, rawLen: len(raw), unchanged: true})
+			continue
+		}
+		if sequenced && s.deferNewEndpointLocked(in.protocol, in.key, byEndpoint, endpointID) {
+			continue
+		}
+		pending = append(pending, pendingValue{endpointID: endpointID, raw: raw, rawHash: rawHash, rawLen: len(raw)})
+	}
 	var ids [16]string
-	changed := ids[:0]
-	for endpointID, raw := range env.Values {
-		if s.applyValueLocked(linkProtocolV1, key, env.Replica, ks, byEndpoint, endpointID, raw, now) {
-			changed = append(changed, endpointID)
+	if len(in.deleted) > 0 {
+		changed := s.applyDeletesLocked(in.replica, byEndpoint, in.deleted, in.now, ids[:0])
+		if len(changed) > 0 {
+			for _, ep := range changed {
+				s.bumpEndpointGen(in.key, ep)
+			}
+			s.recvGen.Add(1)
+			s.refreshAggregatesLocked(in.key, changed)
 		}
 	}
-	changed = s.applyDeletesLocked(env.Replica, byEndpoint, env.Deleted, now, changed)
-	s.evictOverLimitLocked(linkProtocolV1, key, byEndpoint)
-	s.refreshAggregatesLocked(key, changed)
+	gen := s.recvGen.Load()
+	if len(pending) == 0 {
+		s.recvMu.Unlock()
+		return true, registered
+	}
+	s.recvMu.Unlock()
+
+	// Decode outside recvMu. A v2 snapshot names the last usable value of a
+	// repeated endpoint.
+	var seen map[string]struct{}
+	if len(in.snapshot) > 1 && len(pending) > 1 {
+		seen = make(map[string]struct{}, len(pending))
+	}
+	for i := len(pending) - 1; i >= 0; i-- {
+		p := &pending[i]
+		if seen != nil {
+			if _, dup := seen[p.endpointID]; dup {
+				continue
+			}
+		}
+		if !p.unchanged {
+			value, err := crossreplica.DecodeValue(p.raw, ks.prototype)
+			if err != nil {
+				s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(in.key)) })
+				continue
+			}
+			p.decoded = value
+		}
+		p.usable = true
+		if seen != nil {
+			seen[p.endpointID] = struct{}{}
+		}
+	}
+
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	if time.Since(start) > ks.ttl {
+		return true, registered
+	}
+	if peer != nil && s.peers[in.replica] != peer {
+		s.evictOverLimitLocked(in.protocol, in.key, s.received[in.key])
+		return true, registered
+	}
+	byEndpoint = s.received[in.key]
+	matched := s.recvGen.Load() == gen
+	if debugProbe { println("commit", string(in.key), in.replica, "matched", matched, "lenPending", len(pending)) }
+	var refreshBuf [16]string
+	refresh := refreshBuf[:0]
+	committed := false
+	for i := range pending {
+		p := &pending[i]
+		if !p.usable {
+			continue
+		}
+		if _, ok := s.cache.Load(s.cacheKey(in.key, p.endpointID)); !ok {
+			continue
+		}
+		if epGen[p.endpointID] != s.endpointGen(in.key, p.endpointID) {
+			if debugProbe { println("skip epGen", p.endpointID, epGen[p.endpointID], s.endpointGen(in.key, p.endpointID)) }
+			continue
+		}
+		ep := byEndpoint[p.endpointID]
+		if p.unchanged {
+			existing := ep.byReplica[in.replica]
+			if !matched && (existing == nil || existing.seq != nil || existing.rawHash != p.rawHash || existing.rawLen != p.rawLen) {
+				continue
+			}
+			if existing != nil && in.now.After(existing.receivedAt) {
+				existing.receivedAt = in.now
+			}
+			if existing != nil && in.now.After(ep.newestAt) {
+				ep.newestAt = in.now
+				byEndpoint[p.endpointID] = ep
+			}
+			continue
+		}
+		if sequenced && s.deferNewEndpointLocked(in.protocol, in.key, byEndpoint, p.endpointID) {
+			continue
+		}
+		if !matched {
+			existing := ep.byReplica[in.replica]
+			if existing != nil && existing.seq == nil && existing.rawHash == p.rawHash && existing.rawLen == p.rawLen {
+				existing.receivedAt = in.now
+				if in.now.After(ep.newestAt) {
+					ep.newestAt = in.now
+					byEndpoint[p.endpointID] = ep
+				}
+				continue
+			}
+		}
+		if byEndpoint == nil {
+			byEndpoint = make(map[string]receivedEndpoint)
+			s.received[in.key] = byEndpoint
+		}
+		ep = byEndpoint[p.endpointID]
+		if ep.byReplica == nil {
+			ep.byReplica = make(map[string]*receivedValue)
+		}
+		s.releaseSequencedBytesLocked(in.replica, ep.byReplica[in.replica])
+		ep.byReplica[in.replica] = &receivedValue{value: p.decoded, rawHash: p.rawHash, rawLen: p.rawLen, receivedAt: in.now}
+		if in.now.After(ep.newestAt) {
+			ep.newestAt = in.now
+		}
+		byEndpoint[p.endpointID] = ep
+		s.bumpEndpointGen(in.key, p.endpointID)
+		refresh = append(refresh, p.endpointID)
+		committed = true
+	}
+	if committed {
+		s.recvGen.Add(1)
+	}
+	// Refresh last, so that readers never see a value that eviction removes.
+	s.evictOverLimitLocked(in.protocol, in.key, byEndpoint)
+	s.refreshAggregatesLocked(in.key, refresh)
 	return true, registered
 }
 
@@ -1237,54 +1478,6 @@ func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]received
 		s.received[key] = byEndpoint
 	}
 	return byEndpoint
-}
-
-// applyValueLocked stores one value and reports whether it changed. The caller
-// refreshes the aggregate after deletes and eviction, so that readers never
-// see a value the same message removes.
-func (s *P2PSyncer) applyValueLocked(
-	protocol int32,
-	key fwkdl.StateKey,
-	replica string,
-	ks *keySpec,
-	byEndpoint map[string]receivedEndpoint,
-	endpointID string,
-	raw []byte,
-	now time.Time,
-) bool {
-	// recordSent and receiveOnly create even an empty snapshot. Delete removes it
-	// under recvMu, so this check stays valid until we finish the update.
-	if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
-		return false
-	}
-	ep := byEndpoint[endpointID]
-	rawHash := xxhash.Sum64(raw)
-	if existing := ep.byReplica[replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
-		existing.receivedAt = now
-		if now.After(ep.newestAt) {
-			ep.newestAt = now
-			byEndpoint[endpointID] = ep
-		}
-		return false
-	}
-	if _, sequenced := ks.prototype.(fwkdl.SequencedValue); sequenced && s.deferNewEndpointLocked(protocol, key, byEndpoint, endpointID) {
-		return false
-	}
-	value, err := crossreplica.DecodeValue(raw, ks.prototype)
-	if err != nil {
-		s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
-		return false
-	}
-	if ep.byReplica == nil {
-		ep.byReplica = make(map[string]*receivedValue)
-	}
-	s.releaseSequencedBytesLocked(replica, ep.byReplica[replica])
-	ep.byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
-	if now.After(ep.newestAt) {
-		ep.newestAt = now
-	}
-	byEndpoint[endpointID] = ep
-	return true
 }
 
 // deferNewEndpointLocked reports whether a sequenced key is full and holds
@@ -1449,6 +1642,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	retained := make(map[string]struct{})
+	mutated := false
 	for key, byEndpoint := range s.received {
 		ttl := s.specs[key].ttl
 		for endpointID, ep := range byEndpoint {
@@ -1461,6 +1655,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 						expired = true
 					}
 					delete(ep.byReplica, replica)
+					mutated = true
 				} else if age > s.stateTTL && rv.value != nil {
 					retained[replica] = struct{}{}
 				}
@@ -1476,11 +1671,15 @@ func (s *P2PSyncer) expire(now time.Time) {
 	for replica, peer := range s.peers {
 		if _, keep := retained[replica]; !keep && now.Sub(peer.heardAt) > s.stateTTL {
 			delete(s.peers, replica)
+			mutated = true
 			s.lostPeerLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,
 					"stateTTL", s.stateTTL)
 			})
 		}
+	}
+	if mutated {
+		s.recvGen.Add(1)
 	}
 }
 
