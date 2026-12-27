@@ -25,9 +25,18 @@ Messages, or Responses request, which vLLM's chat path consumes in place of
 templating and tokenizing the messages. The EPP drops a client-supplied
 `kv_transfer_params` before this plugin runs unless
 `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`, so only a
-trusted caller or an EPP plugin supplies these IDs. A request with media content or `echo`
-set is rendered, since vLLM then ignores the field; for media, the render also
-supplies the multimodal features. The supplied IDs are stored in
+trusted caller or an EPP plugin supplies these IDs. A request with media content
+or `echo` set skips the supplied IDs, since vLLM then ignores the field; for media,
+the render also supplies the multimodal features.
+
+Starting with vLLM v0.34.1rc0, `return_prompt_text` can also force a render.
+Chat Completions parses the field as a boolean, so `"false"` keeps the supplied
+IDs. Responses uses Python truth values. A nonempty string such as `"false"`
+forces a render. The values `false`, `null`, `0`, `""`, `[]` and `{}` keep the
+supplied IDs. Run the renderer and workers on the same side of that version.
+
+When the IDs are skipped, the configured backend renders, estimates, or
+publishes no tokens. The supplied IDs are stored in
 `TokenizedRequest` as sent, so other engine-side preprocessing such as
 `add_special_tokens` is not reflected. Multi-modal features are flattened into the upstream
 list shape, sorted by placeholder offset.
@@ -310,7 +319,14 @@ non-LLM endpoints, and requests with omitted or server-side prompt fields
 (`documents`, `prompt_embeds`, `truncate_prompt_tokens`, chat
 `reasoning`/`reasoning_content`, Responses `previous_response_id`/`conversation`/
 `truncation` other than `"disabled"`/unpacked `reasoning` content, or unknown
-block types) are excluded from both observation and scaling. Streaming pools need
+block types) are excluded from both observation and scaling.
+
+The same exclusion applies when a Chat Completions or Responses request asks
+for prompt text and supplies `kv_transfer_params.prompt_token_ids`. Workers
+before vLLM v0.34.1rc0 may report usage for those IDs instead of the text
+that the plugin estimates.
+
+Streaming pools need
 response usage enabled (for example via `requestHandler.requestStreamUsage: true`
 or the engine's forced-usage flag) for streamed requests to contribute samples;
 without usage, the scale remains `1.0`. Pools mixing models with different
