@@ -999,8 +999,8 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	delete(s.sent[key], endpointID)
 	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
-	// This covers only messages already read. One read after the endpoint is set
-	// again can still bring the old value back.
+	// This covers only messages that wait or decode. One read after the endpoint
+	// is set again can still bring the old value back.
 	for msg := range s.receiving {
 		if !msg.in.hasValue(key, endpointID) {
 			continue
@@ -1161,8 +1161,9 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 	})
 }
 
-// applyMessage applies one message of full values from a peer. It decodes changed values without recvMu, so other peers do
-// not wait for the decode. Later messages of the same peer do.
+// applyMessage applies one message of full values from a peer. It decodes
+// changed values without recvMu, so other peers do not wait for the decode.
+// Later messages of the same peer do.
 func (s *P2PSyncer) applyMessage(in *fullMessage) (active, registered bool) {
 	msg, ks, changed, active, registered := s.changedValues(in)
 	if msg == nil {

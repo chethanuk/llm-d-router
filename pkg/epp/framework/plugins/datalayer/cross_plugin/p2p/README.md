@@ -216,9 +216,8 @@ before.
 While messages decode new values for endpoints due for eviction, the pass keeps
 up to 1/16 of the limit plus one endpoint per decoding message. This can leave
 the key over the limit by at most one endpoint per decoding message, until the
-decodes end. A replica that leaves and rejoins during a decode counts again each
-time. The pass evicts decoding endpoints beyond that number. Other peers' values
-for them are then missing until those peers send them again.
+decodes end. The pass evicts decoding endpoints beyond that number. Other
+peers' values for them are then missing until those peers send them again.
 
 A key with sequenced windows, such as the one of `approx-prefix-cache-producer`,
 never evicts. At the limit it ignores endpoints it does not hold yet: it stores

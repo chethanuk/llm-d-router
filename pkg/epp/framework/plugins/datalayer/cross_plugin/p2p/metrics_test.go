@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -30,6 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
@@ -390,4 +393,37 @@ func TestMetricsSendsAndResends(t *testing.T) {
 			"peer_links/connected":   2,
 		}, gatherNonzero(t, reg))
 	}, eventually, tick)
+}
+
+// TestMetricsEndpointLimitCountsADeferredValueOnce checks that a sequenced
+// message that waits for its peer's decode counts the endpoint limit drop for
+// a deferred endpoint once, not once for each lock section.
+func TestMetricsEndpointLimitCountsADeferredValueOnce(t *testing.T) {
+	resetMetrics(t)
+	synctest.Test(t, func(t *testing.T) {
+		reg := prometheus.NewRegistry()
+		s := newMetricsSyncer(t, reg)
+		s.maxEntriesPerKey = 1
+		h := newPrefixHarness()
+		registerPrefixEndpoints(t, s, h, "held", "deferred")
+		require.NoError(t, s.Set(t.Context(), gatedSpec(), testEndpointID))
+
+		// A slow decode of peer holds back its next message.
+		finish := startDecode(t, s, receivePaths["v1"],
+			envelope{Replica: "peer", Values: map[string][]byte{testEndpointID: encodeGated(t, gatedPayload)}})
+		raw, err := crossreplica.EncodeValue(&attrprefix.PrefixHashSet{Prompts: [][]uint64{{42}}})
+		require.NoError(t, err)
+		waiting := make(chan bool, 1)
+		go func() {
+			waiting <- s.applySnapshotV2(testPrefixStateKey, "peer", "peer",
+				[]*v2pb.EndpointValue{{EndpointId: "deferred", Payload: raw}}, nil, 1, at(1))
+		}()
+		synctest.Wait()
+		// Another peer fills the key while the message waits.
+		applyPrefixPage(t, s, "peer-2", "held", at(0))
+		finish()
+		require.True(t, <-waiting)
+
+		require.Equal(t, map[string]float64{"drops_total/v2/endpoint_limit": 1}, gatherNonzero(t, reg))
+	})
 }
