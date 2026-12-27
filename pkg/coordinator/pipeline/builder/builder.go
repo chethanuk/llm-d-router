@@ -201,19 +201,37 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 // are resolved.
 func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) error {
 	encodeEC, prefillKV := "", ""
+	// An encode replaces the previous descriptors. Track whether a consumer
+	// has used them separately from the connector that produced them.
+	pendingEC := false
 	for _, step := range pipelineSteps {
 		switch s := step.(type) {
 		case *steps.EncodeStep:
+			if pendingEC && dropsEC(encodeEC, s.ECConnectorName()) {
+				return fmt.Errorf("the %q step with %s=%s overwrites unconsumed descriptors from an earlier %q step with %s=%s",
+					s.Name(), steps.ParamECConnector, s.ECConnectorName(), s.Name(), steps.ParamECConnector, encodeEC)
+			}
 			encodeEC = s.ECConnectorName()
+			pendingEC = encodeEC == ec.NIXL
 		case *steps.PrefillStep:
 			if dropsEC(encodeEC, s.ECConnectorName()) {
 				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
 			}
+			pendingEC = false
 			prefillKV = s.KVConnectorName()
 		case *steps.DecodeStep:
 			// Decode reads ec_transfer_params only when no prefill step ran.
+			if prefillKV != "" && pendingEC {
+				return fmt.Errorf("the %q step skips descriptors from an %q step with %s=%s after %q",
+					s.Name(), steps.EncodeStepName, steps.ParamECConnector, encodeEC, steps.PrefillStepName)
+			}
 			if prefillKV == "" && dropsEC(encodeEC, s.ECConnectorName()) {
 				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
+			}
+			pendingEC = false
+			if workerProtocol == config.WorkerProtocolGRPC && prefillKV == kv.NIXL && s.KVConnectorName() == kv.SGLang {
+				return fmt.Errorf("worker_protocol=%s cannot use %s on %q after %s on %q: vLLM gRPC rejects the decode connector",
+					workerProtocol, kv.SGLang, s.Name(), prefillKV, steps.PrefillStepName)
 			}
 			if dropsKV(prefillKV, s.KVConnectorName(), workerProtocol) {
 				return handoffError(steps.ParamKVConnector, steps.PrefillStepName, prefillKV, s.Name(), s.KVConnectorName())
