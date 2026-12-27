@@ -1291,9 +1291,6 @@ func (s *P2PSyncer) changedValuesLocked(waited *receivingMessage, ks *keySpec, i
 				return
 			}
 		}
-		if changed == nil {
-			changed = make([]undecodedValue, 0, len(in.values)+len(in.snapshot))
-		}
 		changed = append(changed, undecodedValue{endpointID: endpointID, raw: raw, rawHash: rawHash, unchanged: unchanged})
 	}
 	// A message that waited past the TTL only applies its deletes.
