@@ -332,7 +332,8 @@ protocol limit ends its stream, and a received message that does not decode is
 skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
-messages at once.
+messages at once. If a connection closes while its message waits for a decode,
+the message stays in memory until that decode ends.
 
 The listener accepts a connection only when its source IP is the address of a
 peer in the peer set, unless `acceptAnyAddress` is set. Other connections are

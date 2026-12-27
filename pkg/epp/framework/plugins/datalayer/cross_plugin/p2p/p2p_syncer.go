@@ -304,7 +304,6 @@ type receivingMessage struct {
 	// in is the received message, or only its replica for a v2 Hello.
 	in fullMessage
 	// peer is the record marked as decoding, or nil while the message waits.
-	// Leaving can drop it from s.peers.
 	peer *peerState
 	// deleted holds the endpoints of the message's values that Delete removed in
 	// that time. Those values are dropped, even if the endpoints were set again.
@@ -999,8 +998,8 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	delete(s.sent[key], endpointID)
 	deleteMapEntry(s.seqSent, key, endpointID)
 	s.cache.Delete(s.cacheKey(key, endpointID))
-	// This covers only messages that wait or decode. One read after the endpoint
-	// is set again can still bring the old value back.
+	// This covers only messages that decode or wait for a decode. One that takes
+	// recvMu after the endpoint is set again can still bring the old value back.
 	for msg := range s.receiving {
 		if !msg.in.hasValue(key, endpointID) {
 			continue
@@ -1212,7 +1211,8 @@ func (s *P2PSyncer) applyMessage(in *fullMessage) (active, registered bool) {
 	// The peer's next message needs recvMu to continue, so it sees this one
 	// applied.
 	s.finishDecodeLocked(msg)
-	// The peer may have sent Leaving, or the values expired, during the decode.
+	// The values may have expired during the decode. The peer check is a guard:
+	// a peer's Leaving waits for its decode.
 	if s.peers[in.replica] != msg.peer || elapsed > ks.ttl {
 		s.evictOverLimitLocked(in.protocol, in.key, s.received[in.key])
 		return true, registered
@@ -1568,8 +1568,8 @@ func (s *P2PSyncer) evictOverLimitLocked(protocol int32, key fwkdl.StateKey, byE
 		newestAt   time.Time
 	}
 	free := s.maxEntriesPerKey / 16
-	// A value that decodes makes its endpoint the newest, or fails and changes
-	// nothing. Keep such an endpoint until then instead of evicting another one
+	// A value that decodes makes its endpoint the newest, or is dropped and
+	// changes nothing. Keep such an endpoint until then instead of evicting another one
 	// for it. keep bounds how many, so that the key exceeds its limit by at most
 	// one endpoint for each message that decodes.
 	decoding := make(map[string]struct{})
