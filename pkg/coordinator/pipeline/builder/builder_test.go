@@ -632,6 +632,8 @@ func TestBuildChecksConnectorHandoffs(t *testing.T) {
 		return []string{`"` + consumer + `" step with ec_connector=` + ec.SharedStorage, `"encode" step with ec_connector=` + ec.NIXL}
 	}
 	encode, prefill, decode := config.StepConfig{Type: enc}, config.StepConfig{Type: pre}, config.StepConfig{Type: dec}
+	media := config.StepConfig{Type: steps.ReplaceMediaURLsStepName}
+	render := config.StepConfig{Type: steps.RenderStepName}
 
 	tests := []struct {
 		name     string
@@ -663,6 +665,12 @@ func TestBuildChecksConnectorHandoffs(t *testing.T) {
 		{name: "kv_nixl_to_sglang", pipeline: pipe("", "", kvs(pre, kv.NIXL), kvs(dec, kv.SGLang))},
 		{name: "kv_offloading_to_offloading", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.Offloading))},
 		{name: "kv_grpc_sglang_on_both_steps", pipeline: grpc(pipe(kv.SGLang, "", prefill, decode))},
+		{name: "sglang_grpc_skips_encode_after_prefill", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, prefill, encode, decode))},
+		{name: "sglang_grpc_skips_encode_even_with_render", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, render, prefill, encode, decode))},
+		{name: "sglang_chat_media_without_render_loses_late_encode", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, media, prefill, encode, decode)), wantErr: []string{pre, enc, ec.NIXL, dec}},
+		{name: "sglang_native_grpc_ignores_http_worker_protocol", pipeline: pipe(kv.SGLang, ec.NIXL, prefill, encode, decode)},
+		{name: "sglang_image_chat_loses_late_encode", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, media, render, prefill, encode, decode)), wantErr: []string{pre, enc, ec.NIXL, dec}},
+		{name: "sglang_image_chat_prefill_consumes_encode", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, media, render, prefill, encode, prefill, decode))},
 		{name: "kv_http_sglang_to_nixl", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.NIXL))},
 		{name: "kv_http_sglang_to_shared_storage", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.SharedStorage))},
 		{name: "kv_http_sglang_to_offloading", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.Offloading))},

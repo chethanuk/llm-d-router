@@ -204,9 +204,18 @@ func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) erro
 	// An encode replaces the previous descriptors. Track whether a consumer
 	// has used them separately from the connector that produced them.
 	pendingEC := false
+	hasReplaceMediaURLs := false
 	for _, step := range pipelineSteps {
 		switch s := step.(type) {
+		case *steps.ReplaceMediaURLsStep:
+			hasReplaceMediaURLs = true
 		case *steps.EncodeStep:
+			// Native SGLang gRPC skips encode, and vLLM gRPC cannot pass
+			// SGLang prefill. Only replace-media-urls registers media for
+			// HTTP encode. The vLLM generate path skips encode too.
+			if prefillKV == kv.SGLang && !hasReplaceMediaURLs {
+				continue
+			}
 			if pendingEC && dropsEC(encodeEC, s.ECConnectorName()) {
 				return fmt.Errorf("the %q step with %s=%s overwrites unconsumed descriptors from an earlier %q step with %s=%s",
 					s.Name(), steps.ParamECConnector, s.ECConnectorName(), s.Name(), steps.ParamECConnector, encodeEC)

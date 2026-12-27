@@ -240,9 +240,11 @@ pipeline:
   # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate.
   #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
   #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
+  # vLLM gRPC rejects kv-sglang on both prefill and decode.
   # With grpc, the coordinator still requires a render step when worker_format
   # is tokens for requests that run directly through the pipeline.
   # Native gRPC paths always use gRPC upstream regardless of this setting.
+  # For native SGLang gRPC, use kv-sglang on both steps for a KV handoff.
   # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
   # worker_protocol: http
 
@@ -660,8 +662,7 @@ pipeline:
       #                             # Match kv-nixl or kv-offloading on decode.
       #                             # With HTTP workers, kv-sglang decode
       #                             # also accepts kv-nixl prefill params.
-      #                             # With worker_protocol: grpc, match
-      #                             # kv-sglang prefill with kv-sglang decode.
+      #                             # See worker_protocol for gRPC routes.
       #   forward_prompt_token_ids: false   # same as on the decode step;
       #                                     # rejected with
       #                                     # worker_format: tokens
