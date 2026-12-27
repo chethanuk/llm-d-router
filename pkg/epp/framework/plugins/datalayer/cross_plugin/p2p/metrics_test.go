@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -30,6 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
@@ -390,4 +393,66 @@ func TestMetricsSendsAndResends(t *testing.T) {
 			"peer_links/connected":   2,
 		}, gatherNonzero(t, reg))
 	}, eventually, tick)
+}
+
+// TestMetricsEndpointLimitCountsADeferredValueOnce checks that a sequenced
+// message that waits for its peer's decode counts the endpoint limit drop for
+// a deferred endpoint once, not once for each lock section, and not at all when
+// Delete invalidated the value during the wait.
+func TestMetricsEndpointLimitCountsADeferredValueOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		v1      bool
+		deleted bool
+		want    map[string]float64
+	}{
+		{name: "deferred", want: map[string]float64{"drops_total/v2/endpoint_limit": 1}},
+		{name: "deleted_while_waiting", deleted: true, want: map[string]float64{}},
+		{name: "deferred_v1", v1: true, want: map[string]float64{"drops_total/v1/endpoint_limit": 1}},
+		{name: "deleted_while_waiting_v1", v1: true, deleted: true, want: map[string]float64{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resetMetrics(t)
+			synctest.Test(t, func(t *testing.T) {
+				reg := prometheus.NewRegistry()
+				s := newMetricsSyncer(t, reg)
+				s.maxEntriesPerKey = 1
+				h := newPrefixHarness()
+				registerPrefixEndpoints(t, s, h, "held", "deferred")
+				require.NoError(t, s.Set(t.Context(), gatedSpec(), testEndpointID))
+
+				// A slow decode of peer holds back its next message.
+				finish := startDecode(t, s, receivePaths["v1"],
+					envelope{Replica: "peer", Values: map[string][]byte{testEndpointID: encodeGated(t, gatedPayload)}})
+				raw, err := crossreplica.EncodeValue(&attrprefix.PrefixHashSet{Prompts: [][]uint64{{42}}})
+				require.NoError(t, err)
+				waiting := make(chan bool, 1)
+				go func() {
+					if !tc.v1 {
+						waiting <- s.applySnapshotV2(testPrefixStateKey, "peer", "peer",
+							[]*v2pb.EndpointValue{{EndpointId: "deferred", Payload: raw}}, nil, 1, at(1))
+						return
+					}
+					active, registered := s.applyEnvelope(testPrefixStateKey,
+						envelope{Replica: "peer", Values: map[string][]byte{"deferred": raw}}, 2, true, at(1))
+					if registered {
+						s.endInboundStream("peer", 2)
+					}
+					waiting <- active
+				}()
+				synctest.Wait()
+				// Another peer fills the key while the message waits.
+				applyPrefixPage(t, s, "peer-2", "held", at(0))
+				if tc.deleted {
+					require.NoError(t, s.Delete(t.Context(), testPrefixStateKey, "deferred"))
+					registerPrefixEndpoints(t, s, h, "deferred")
+				}
+				finish()
+				require.True(t, <-waiting)
+
+				require.Equal(t, tc.want, gatherNonzero(t, reg))
+			})
+		})
+	}
 }

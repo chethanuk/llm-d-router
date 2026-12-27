@@ -185,7 +185,12 @@ payload decodes into the contributor's type, recomputes the peer aggregate, and
 replaces the cached aggregate with a new version. When a value expires, the
 receiver removes it and recomputes the aggregate. `Delete` removes the local
 and received entries for the endpoint and asks peers to remove this replica's
-value. If a peer misses the message, the value expires after the key's TTL.
+value. If a peer misses the message, the value expires after the key's TTL. If
+this EPP calls `Delete` and then `Set` for the same endpoint, a peer message that
+it processes after the `Set` can bring back the peer's old value. A message that
+is decoding, or waiting for a decode, at the `Delete` cannot. The old value can
+stay until the peer replaces or deletes it, or until an expiry sweep finds no
+refresh of it within the key's TTL.
 `Get` reads the cache without network access and combines it with the
 contributor's live local value. If no peer value is available, `Get` returns the
 local value.
@@ -207,10 +212,17 @@ the key holds more endpoints than the limit, removes those closest to expiry,
 with the values of all their replicas. Until then the key can exceed the limit
 by the new endpoints in that one message, which the message size limit bounds.
 The endpoint whose newest value arrived first goes first, and the endpoint ID
-breaks a tie. The pass leaves the limit minus 1/16 of it, so a limit below 16
-trims to the limit itself. An evicted endpoint behaves as an expired one: `Get`
-returns the local value and `PeerSnapshot` reports an empty aggregate. Its
-version is new only if the aggregate held a peer value before.
+breaks a tie. With no decode running, the pass leaves the limit minus 1/16 of
+it, so a limit below 16 trims to the limit itself. An evicted endpoint behaves
+as an expired one: `Get` returns the local value and `PeerSnapshot` reports an
+empty aggregate. Its version is new only if the aggregate held a peer value
+before.
+
+While messages decode new values for endpoints due for eviction, the pass keeps
+up to 1/16 of the limit plus one endpoint per decoding message. This can leave
+the key over the limit by at most one endpoint per decoding message, until the
+decodes end. The pass evicts decoding endpoints beyond that number. Other
+peers' values for them are then missing until those peers send them again.
 
 A key with sequenced windows, such as the one of `approx-prefix-cache-producer`,
 never evicts. At the limit it ignores endpoints it does not hold yet: it stores
@@ -325,7 +337,10 @@ protocol limit ends its stream, and a received message that does not decode is
 skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
-messages at once.
+messages at once. If a connection closes while its message waits for a decode,
+the message stays in memory until that decode ends. The closed connection does
+not count toward the 64, so a peer that keeps reconnecting can leave more than
+64 messages in memory.
 
 The listener accepts a connection only when its source IP is the address of a
 peer in the peer set, unless `acceptAnyAddress` is set. Other connections are

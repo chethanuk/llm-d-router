@@ -84,6 +84,9 @@ func clampV2ClientFrameBytes(raw uint32) int {
 	return int(raw)
 }
 
+// applySequenceBatchV2 does not wait for peer.decoding: a stream becomes active
+// only after its peer's decode ends, and reads its next message only after the
+// last one is applied.
 func (s *P2PSyncer) applySequenceBatchV2(
 	key fwkdl.StateKey,
 	replica, pod string,
