@@ -55,8 +55,10 @@ type stamp struct {
 	// HeaderName is the request header the attribute value is written to.
 	// Pseudo-headers such as ":path" are allowed.
 	HeaderName string `json:"headerName"`
-	// Mode is "set" (default; overwrite the header) or "prepend" (attribute
-	// value, trailing slash trimmed, in front of the existing header value).
+	// Mode is "set" (default) to overwrite the header or "prepend" to put the
+	// attribute before the header value. The attribute gets exactly one leading
+	// slash and no trailing slashes; a slash-only attribute leaves a value
+	// starting with "/" unchanged.
 	Mode string `json:"mode,omitempty"`
 }
 
@@ -177,7 +179,11 @@ func (h *Handler) PreRequest(_ context.Context, request *fwksched.InferenceReque
 			// Guarantee exactly one separator: an attribute value without a
 			// leading slash would otherwise concatenate onto the header value.
 			prefix := "/" + strings.Trim(string(v), "/")
-			request.Headers[r.headerName] = prefix + request.Headers[r.headerName]
+			current := request.Headers[r.headerName]
+			if prefix == "/" && strings.HasPrefix(current, "/") {
+				continue
+			}
+			request.Headers[r.headerName] = prefix + current
 		default:
 			request.Headers[r.headerName] = string(v)
 		}

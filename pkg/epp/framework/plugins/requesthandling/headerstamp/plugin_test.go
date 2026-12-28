@@ -28,6 +28,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrstring "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/string"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
@@ -92,13 +93,176 @@ func pathPrefixKey() fwkplugin.DataKey {
 }
 
 func TestPreRequest_PrependPath(t *testing.T) {
-	ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "/laneA/"})
-	h := newTestHandler(stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()})
-	request := &fwksched.InferenceRequest{Headers: map[string]string{":path": "/llm-chat/v1/chat/completions"}}
+	tenantKey := fwkplugin.NewDataKey("tenant", "label-producer")
+	configuredCases := []struct {
+		name          string
+		header        string
+		requestValue  string
+		want          string
+		attrs         map[fwkplugin.DataKey]attrstring.Value
+		factoryParams string
+	}{
+		{
+			name:          "root_prefix",
+			header:        ":path",
+			requestValue:  "/v1/chat/completions",
+			want:          "/v1/chat/completions",
+			attrs:         map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "/"},
+			factoryParams: `{"stamps": [{"attributeKey": "pathPrefix", "headerName": ":path", "mode": "prepend"}]}`,
+		},
+		{
+			name:          "mixed_case_header_name",
+			header:        "x-route",
+			requestValue:  "/x",
+			want:          "/x",
+			attrs:         map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "/"},
+			factoryParams: `{"stamps": [{"attributeKey": "pathPrefix", "headerName": "X-Route", "mode": "prepend"}]}`,
+		},
+		{
+			name:          "custom_attribute_and_producer",
+			header:        ":path",
+			requestValue:  "/v1/x",
+			want:          "/v1/x",
+			attrs:         map[fwkplugin.DataKey]attrstring.Value{tenantKey: "/"},
+			factoryParams: `{"attributeProducerName": "label-producer", "stamps": [{"attributeKey": "tenant", "headerName": ":path", "mode": "prepend"}]}`,
+		},
+		{name: "root_prefix_explicit_set", header: ":path", requestValue: "/v1/x", want: "/", attrs: map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "/"}, factoryParams: `{"stamps": [{"attributeKey": "pathPrefix", "headerName": ":path", "mode": "set"}]}`},
+		{name: "root_prefix_omitted_mode", header: ":path", requestValue: "/v1/x", want: "/", attrs: map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "/"}, factoryParams: `{"stamps": [{"attributeKey": "pathPrefix", "headerName": ":path"}]}`},
+	}
+	for _, tc := range configuredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Factory("test", json.NewDecoder(strings.NewReader(tc.factoryParams)), nil)
+			require.NoError(t, err)
+			pre := p.(fwkrh.PreRequest)
+			request := &fwksched.InferenceRequest{Headers: map[string]string{tc.header: tc.requestValue}}
+			result := schedulingResult(makeEndpoint(t, tc.attrs))
 
-	require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
-	assert.Equal(t, "/laneA/llm-chat/v1/chat/completions", request.Headers[":path"],
-		"prefix prepended with trailing slash normalized")
+			require.NoError(t, pre.PreRequest(t.Context(), request, result))
+			assert.Equal(t, tc.want, request.Headers[tc.header])
+		})
+	}
+
+	pathKey := pathPrefixKey()
+	directCases := []struct {
+		name   string
+		header string
+		value  string
+		attrs  map[fwkplugin.DataKey]attrstring.Value
+		want   string
+	}{
+		{
+			name:   "double_slash_prefix",
+			header: ":path",
+			value:  "/v1/chat/completions",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "//"},
+			want:   "/v1/chat/completions",
+		},
+		{
+			name:   "multiple_slash_prefix",
+			header: ":path",
+			value:  "/v1/x",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "///"},
+			want:   "/v1/x",
+		},
+		{
+			name:   "root_path",
+			header: ":path",
+			value:  "/",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "/"},
+			want:   "/",
+		},
+		{
+			name:   "existing_multiple_leading_slashes",
+			header: ":path",
+			value:  "//v1/x",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "/"},
+			want:   "//v1/x",
+		},
+		{
+			name:   "escaped_path_and_query",
+			header: ":path",
+			value:  "/v1/a%2Fb?q=//",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "/"},
+			want:   "/v1/a%2Fb?q=//",
+		},
+		{
+			name:   "regular_header",
+			header: "x-route",
+			value:  "/x",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "//"},
+			want:   "/x",
+		},
+		{
+			name:   "existing_trailing_slash_prefix",
+			header: ":path",
+			value:  "/llm-chat/v1/chat/completions",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: "/laneA/"},
+			want:   "/laneA/llm-chat/v1/chat/completions",
+		},
+		{
+			name:   "empty_attribute_skips_prepend",
+			header: ":path",
+			value:  "/v1/chat/completions",
+			attrs:  map[fwkplugin.DataKey]attrstring.Value{pathKey: ""},
+			want:   "/v1/chat/completions",
+		},
+	}
+	for _, tc := range directCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(stampRule{headerName: tc.header, mode: modePrepend, dataKey: pathKey})
+			request := &fwksched.InferenceRequest{Headers: map[string]string{tc.header: tc.value}}
+			result := schedulingResult(makeEndpoint(t, tc.attrs))
+
+			require.NoError(t, h.PreRequest(t.Context(), request, result))
+			assert.Equal(t, tc.want, request.Headers[tc.header])
+		})
+	}
+
+	rootKey := fwkplugin.NewDataKey("rootPrefix", attribute.AttributeProducerType)
+	prependRoot := stampRule{headerName: ":path", mode: modePrepend, dataKey: rootKey}
+	prependLane := stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()}
+
+	sequenceCases := []struct {
+		name  string
+		rules []stampRule
+		want  map[string]string
+	}{
+		{
+			name:  "ordered_stamps",
+			rules: []stampRule{prependLane, prependRoot},
+			want:  map[string]string{":path": "/lane/v1/x"},
+		},
+		{
+			name:  "repeated_root_stamps",
+			rules: []stampRule{prependRoot, prependRoot},
+			want:  map[string]string{":path": "/v1/x"},
+		},
+	}
+	for _, tc := range sequenceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(tc.rules...)
+			request := &fwksched.InferenceRequest{Headers: map[string]string{":path": "/v1/x"}}
+			result := schedulingResult(makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{
+				rootKey:         "/",
+				pathPrefixKey(): "/lane",
+			}))
+
+			require.NoError(t, h.PreRequest(t.Context(), request, result))
+			assert.Equal(t, tc.want, request.Headers)
+		})
+	}
+
+	t.Run("repeated_manual_calls", func(t *testing.T) {
+		const path = "/v1/x"
+		h := newTestHandler(prependRoot)
+		request := &fwksched.InferenceRequest{Headers: map[string]string{":path": path}}
+		result := schedulingResult(makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{rootKey: "/"}))
+
+		require.NoError(t, h.PreRequest(t.Context(), request, result))
+		assert.Equal(t, path, request.Headers[":path"])
+		require.NoError(t, h.PreRequest(t.Context(), request, result))
+		assert.Equal(t, path, request.Headers[":path"])
+	})
 }
 
 func TestPreRequest_SetOverwritesClientValue(t *testing.T) {
@@ -195,6 +359,16 @@ func TestPreRequest_NilHeaders(t *testing.T) {
 	assert.Equal(t, "fp8", request.Headers["x-llm-d-model"])
 }
 
+func TestPreRequest_PrependNormalizesMissingLeadingSlash(t *testing.T) {
+	ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "laneA"})
+	h := newTestHandler(stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()})
+	request := &fwksched.InferenceRequest{Headers: map[string]string{":path": "/v1/chat/completions"}}
+
+	require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
+	assert.Equal(t, "/laneA/v1/chat/completions", request.Headers[":path"],
+		"a slash-less attribute value must still yield a valid prefixed path")
+}
+
 func TestFactory_RejectsEPPOwnedHeaderNames(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -219,14 +393,4 @@ func TestFactory_NonDefaultProducerName(t *testing.T) {
 	consumes := p.(fwkplugin.ConsumerPlugin).Consumes()
 	_, ok := consumes.Optional[fwkplugin.NewDataKey("tenant", "label-producer")]
 	assert.True(t, ok, "stamp must read from the configured producer, not the default")
-}
-
-func TestPreRequest_PrependNormalizesMissingLeadingSlash(t *testing.T) {
-	ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "laneA"})
-	h := newTestHandler(stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()})
-	request := &fwksched.InferenceRequest{Headers: map[string]string{":path": "/v1/chat/completions"}}
-
-	require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
-	assert.Equal(t, "/laneA/v1/chat/completions", request.Headers[":path"],
-		"a slash-less attribute value must still yield a valid prefixed path")
 }
