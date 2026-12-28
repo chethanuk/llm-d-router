@@ -716,6 +716,7 @@ coordinator:
     startupProbe: {}
     livenessProbe: {}
     securityContext: {}
+    # Empty uses the default requests of 4 CPU and 8Gi of memory. Null omits resources on Helm 3.17.1+.
     resources: {}
     env: []
     volumeMounts: []
