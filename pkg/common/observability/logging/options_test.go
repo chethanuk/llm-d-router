@@ -67,6 +67,13 @@ func TestComplete(t *testing.T) {
 			zapShouldDerive:   true,
 		},
 		{
+			name:              "negative_verbosity_uses_default_log_level",
+			args:              []string{"-v=-3"},
+			expectedVerbosity: -3,
+			expectedZapLevel:  zapcore.Level(-DEFAULT),
+			zapShouldDerive:   true,
+		},
+		{
 			name:              "explicit zap level takes precedence",
 			args:              []string{"-v=5", "--zap-log-level=info"},
 			expectedVerbosity: 5,

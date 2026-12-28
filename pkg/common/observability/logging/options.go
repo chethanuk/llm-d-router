@@ -68,8 +68,12 @@ func (opts *LoggingOptions) AddFlags(fs *pflag.FlagSet) {
 func (opts *LoggingOptions) Complete() error {
 	zapLogLevelFlag := opts.loggingFS.Lookup(ZapLogLevelFlagName)
 	if zapLogLevelFlag != nil && !zapLogLevelFlag.Changed {
+		verbosity := opts.LogVerbosity
+		if verbosity < 0 {
+			verbosity = DEFAULT
+		}
 		// See https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/log/zap#Options.Level
-		lvl := -1 * (opts.LogVerbosity)
+		lvl := -verbosity
 		// Clamp to int8 range: -v accepts any non-negative int, but zapcore.Level
 		// is an int8, and a verbosity beyond 128 would otherwise wrap.
 		switch {
