@@ -19,6 +19,7 @@ package requestattributereporter
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -479,7 +480,7 @@ func TestValueReportingInt64Range(t *testing.T) {
 		{name: "below_minimum", expression: "-9223372036854777856.0"},
 		{name: "minimum_double", expression: "-9223372036854775808.0", want: -9223372036854775808},
 		{name: "largest_double_in_range", expression: "9223372036854774784.0", want: 9223372036854774784},
-		{name: "maximum_integer", expression: "9223372036854775807", want: 9223372036854775808},
+		{name: "maximum_integer", expression: "9223372036854775807", want: float64(math.MaxInt64)}, // protobuf doubles round it to 2^63
 		{name: "fractional_ratio", expression: ratio, usage: fwkrequest.Usage{CompletionTokens: 5, PromptTokens: 2}, want: 2},
 	}
 

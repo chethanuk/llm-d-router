@@ -242,7 +242,8 @@ func (p *Plugin) calculateValue(ctx context.Context, celData any) (int64, error)
 		// float64(math.MaxInt64) rounds up to 2^63, the first value outside int64.
 		if math.IsNaN(value) || value < math.MinInt64 || value >= float64(math.MaxInt64) {
 			err := errors.New("expression result is not a finite number in int64 range")
-			log.FromContext(ctx).Error(err, "Invalid expression result", "expression", p.config.Attributes[0].Expression, "result", value)
+			// Not an error-level event: streaming chunks before usage arrives give 0/0.
+			log.FromContext(ctx).V(logutil.VERBOSE).Info("Skipping invalid expression result", "expression", p.config.Attributes[0].Expression, "result", value)
 			return 0, err
 		}
 		return int64(value), nil
