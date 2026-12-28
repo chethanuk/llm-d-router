@@ -321,7 +321,14 @@ non-LLM endpoints, and requests with omitted or server-side prompt fields
 (`documents`, `prompt_embeds`, `truncate_prompt_tokens`, chat
 `reasoning`/`reasoning_content`, Responses `previous_response_id`/`conversation`/
 `truncation` other than `"disabled"`/unpacked `reasoning` content, or unknown
-block types) are excluded from both observation and scaling. Streaming pools need
+block types) are excluded from both observation and scaling.
+
+The same exclusion applies when a Chat Completions or Responses request asks
+for prompt text and supplies `kv_transfer_params.prompt_token_ids`. Workers
+before vLLM v0.34.1rc0 may report usage for those IDs instead of the text
+that the plugin estimates.
+
+Streaming pools need
 response usage enabled (for example via `requestHandler.requestStreamUsage: true`
 or the engine's forced-usage flag) for streamed requests to contribute samples;
 without usage, the scale remains `1.0`. Pools mixing models with different
