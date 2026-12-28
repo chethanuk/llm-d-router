@@ -540,7 +540,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.grpcHealthPort` | Plaintext gRPC port serving EPP liveness, readiness, and drain-aware health checks. | `9003` |
 | `router.epp.image.registry` | EPP container image registry. | `ghcr.io/llm-d` |
 | `router.epp.image.repository` | EPP container image repository. | `llm-d-router-endpoint-picker` |
-| `router.epp.image.tag` | EPP container image tag. Ignored when `digest` is set. | `main` |
+| `router.epp.image.tag` | EPP container image tag. Quote digit-only or number-like tags to preserve their spelling. Helm reads an unquoted `1234e05` as `123400000`. Ignored when `digest` is set. | `main` |
 | `router.epp.image.digest` | Pins the EPP image by digest, e.g. `sha256:<64 hex characters>`. When set, the image renders as `registry/repository@digest` and the tag is dropped (CRI-O rejects references with both). An invalid digest fails the render. | `""` |
 | `router.epp.image.pullPolicy` | EPP container image pull policy. | `Always` |
 | `router.epp.env` | Extra environment variables for EPP container. | `[]` |

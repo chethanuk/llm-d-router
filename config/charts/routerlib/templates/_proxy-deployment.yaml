@@ -80,7 +80,7 @@ spec:
         {{- toYaml .Values.router.imagePullSecrets | nindent 8 }}
       {{- end }}
       {{- with $proxy.priorityClassName }}
-      priorityClassName: {{ . | quote }}
+      priorityClassName: {{ include "llm-d-router.quote" . }}
       {{- end }}
       terminationGracePeriodSeconds: {{ $gracePeriod }}
       containers:
@@ -89,7 +89,7 @@ spec:
           imagePullPolicy: {{ $proxy.imagePullPolicy | default "IfNotPresent" }}
         {{- with $proxy.command }}
           command:
-            - {{ . | quote }}
+            - {{ include "llm-d-router.quote" . }}
         {{- end }}
         {{- with $proxy.args }}
           args:

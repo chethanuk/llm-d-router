@@ -51,8 +51,8 @@ which must not include EPP_STARTUP_CONFIG_REVISION) and resources (of the contai
 - name: {{ $passwordEnvName }}
   valueFrom:
     secretKeyRef:
-      name: {{ .name | quote }}
-      key: {{ .key | quote }}
+      name: {{ include "llm-d-router.quote" .name }}
+      key: {{ include "llm-d-router.quote" .key }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -87,7 +87,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
 - name: OTEL_TRACES_SAMPLER
   value: {{ $root.Values.router.tracing.sampling.sampler | quote }}
 - name: OTEL_TRACES_SAMPLER_ARG
-  value: {{ $root.Values.router.tracing.sampling.samplerArg | quote }}
+  value: {{ include "llm-d-router.quote" $root.Values.router.tracing.sampling.samplerArg }}
 {{- end -}}
 {{- end -}}
 
@@ -117,7 +117,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
       {{- end }}
       serviceAccountName: {{ include "llm-d-router.name" . }}
       {{- with .Values.router.epp.priorityClassName }}
-      priorityClassName: {{ . | quote }}
+      priorityClassName: {{ include "llm-d-router.quote" . }}
       {{- end }}
       {{- with .Values.router.epp.podSecurityContext }}
       securityContext:
@@ -140,7 +140,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
           imagePullPolicy: {{ $proxy.imagePullPolicy | default "IfNotPresent" }}
         {{- with $proxy.command }}
           command:
-            - {{ . | quote }}
+            - {{ include "llm-d-router.quote" . }}
         {{- end }}
         {{- with $proxy.args }}
           args:
@@ -362,7 +362,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
           {{- if $tokenizer.args }}
           {{- toYaml $tokenizer.args | nindent 12 }}
           {{- else }}
-            - {{ $tokenizer.modelName | quote }}
+            - {{ include "llm-d-router.quote" $tokenizer.modelName }}
             - {{ printf "--port=%d" $renderPort | quote }}
           {{- end }}
           {{- with $tokenizer.extraArgs }}

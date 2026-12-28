@@ -717,7 +717,11 @@ render instead of the image pull.
 {{- end -}}
 {{- printf "%s/%s@%s" $image.registry $image.repository $digest -}}
 {{- else -}}
-{{- printf "%s/%s:%s" $image.registry $image.repository (include "llm-d-router.toString" $image.tag) -}}
+{{- $tag := include "llm-d-router.toString" $image.tag -}}
+{{- if and (kindIs "float64" $image.tag) (contains "e+" $tag) -}}
+{{- fail (printf ".Values.%s.tag renders with a positive exponent. Quote the intended tag in the values file." .path) -}}
+{{- end -}}
+{{- printf "%s/%s:%s" $image.registry $image.repository $tag -}}
 {{- end -}}
 {{- end -}}
 

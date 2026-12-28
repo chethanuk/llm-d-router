@@ -69,7 +69,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $linked.priorityClassName }}
-      priorityClassName: {{ . | quote }}
+      priorityClassName: {{ include "llm-d-router.quote" . }}
       {{- end }}
       terminationGracePeriodSeconds: {{ $linked.terminationGracePeriodSeconds }}
       containers:
