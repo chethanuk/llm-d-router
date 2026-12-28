@@ -223,15 +223,16 @@ func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) erro
 	// has used them separately from the connector that produced them.
 	pendingEC := false
 	hasReplaceMediaURLs := false
-	for _, step := range pipelineSteps {
+	for i, step := range pipelineSteps {
 		switch s := step.(type) {
 		case *steps.ReplaceMediaURLsStep:
 			hasReplaceMediaURLs = true
 		case *steps.EncodeStep:
-			// Native SGLang gRPC skips encode, and vLLM gRPC cannot pass
-			// SGLang prefill. Only replace-media-urls registers media for
-			// HTTP encode. The vLLM generate path skips encode too.
-			if prefillKV == kv.SGLang && !hasReplaceMediaURLs {
+			// Before replace-media-urls, only native vLLM gRPC can supply
+			// media. It rejects a kv-sglang prefill or decode before reading
+			// the encoder descriptors.
+			if !hasReplaceMediaURLs && (prefillKV == kv.SGLang || nextConsumerUsesSGLang(pipelineSteps[i+1:])) {
+				encodeEC, pendingEC = "", false
 				continue
 			}
 			if pendingEC && dropsEC(encodeEC, s.ECConnectorName()) {
@@ -266,6 +267,15 @@ func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) erro
 		}
 	}
 	return nil
+}
+
+func nextConsumerUsesSGLang(remaining []pipeline.Step) bool {
+	for _, step := range remaining {
+		if consumer, ok := step.(kvConnectorNamer); ok {
+			return consumer.KVConnectorName() == kv.SGLang
+		}
+	}
+	return false
 }
 
 // dropsKV reports whether a decode connector drops what the prefill connector
