@@ -112,9 +112,7 @@ type revisionDistribution struct {
 	// capped holds the revisions of listed classes, which overflow and the
 	// cache step must not move requests into.
 	capped map[string]struct{}
-	// classes maps a covered revision to its class; podShares are the
-	// Ready-Pod-count shares before the split.
-	classes   map[string]string
+	// podShares are the Ready-Pod-count shares before the split.
 	podShares map[string]float64
 	// split is the trafficSplit these shares were computed with, and
 	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
@@ -123,13 +121,14 @@ type revisionDistribution struct {
 }
 
 var (
-	_ fwkplugin.Plugin                   = (*Screener)(nil)
-	_ fwkplugin.ConsumerPlugin           = (*Screener)(nil)
-	_ fwkrh.Screener                     = (*Screener)(nil)
-	_ fwkrh.TrustedRoutingHeaderScreener = (*Screener)(nil)
-	_ fwkrh.ResponseHeaderProcessor      = (*Screener)(nil)
-	_ fwkdl.Registrant                   = (*Screener)(nil)
-	_ fwkdl.NotificationExtractor        = (*podNotificationHandler)(nil)
+	_ fwkplugin.Plugin                       = (*Screener)(nil)
+	_ fwkplugin.ConsumerPlugin               = (*Screener)(nil)
+	_ fwkrh.Screener                         = (*Screener)(nil)
+	_ fwkrh.TrustedRoutingHeaderScreener     = (*Screener)(nil)
+	_ fwkrh.ResponseHeaderProcessor          = (*Screener)(nil)
+	_ fwkrh.ImmediateResponseHeaderProcessor = (*Screener)(nil)
+	_ fwkdl.Registrant                       = (*Screener)(nil)
+	_ fwkdl.NotificationExtractor            = (*podNotificationHandler)(nil)
 )
 
 // ConfigParser decodes the parameters for the config loader, which reads the
@@ -255,11 +254,25 @@ func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 // ResponseHeader stamps the selected revision after the upstream endpoint
 // begins responding.
 func (c *Screener) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, endpoint *fwkdl.EndpointMetadata) {
-	if endpoint == nil || response == nil || response.Headers == nil {
+	if response == nil {
+		return
+	}
+	c.stampRevisionHeader(response.Headers, endpoint)
+}
+
+// ImmediateResponseHeader stamps the selected revision on responses the EPP
+// sends itself after scheduling picks an endpoint, such as conditional-decode
+// 204 answers and post-scheduling 412 rejections.
+func (c *Screener) ImmediateResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, headers map[string]string, endpoint *fwkdl.EndpointMetadata) {
+	c.stampRevisionHeader(headers, endpoint)
+}
+
+func (c *Screener) stampRevisionHeader(headers map[string]string, endpoint *fwkdl.EndpointMetadata) {
+	if endpoint == nil || headers == nil || c.revisionHeaderName == "" || c.revisionLabelKey == "" {
 		return
 	}
 	if revision := endpoint.Labels[c.revisionLabelKey]; revision != "" {
-		response.Headers[c.revisionHeaderName] = revision
+		headers[c.revisionHeaderName] = revision
 	}
 }
 
@@ -352,7 +365,6 @@ func (c *Screener) rebuildDistributionLocked() {
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode, shareRole)
 	next.podShares = next.shares
-	next.classes = classes
 	next.shares = applyTrafficSplit(next.shares, classes, split)
 	next.capped = listedRevisions(classes, split)
 	next.split = split
