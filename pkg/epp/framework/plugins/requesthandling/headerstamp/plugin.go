@@ -37,6 +37,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrstring "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/string"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -57,6 +58,7 @@ type stamp struct {
 	HeaderName string `json:"headerName"`
 	// Mode is "set" (default; overwrite the header) or "prepend" (attribute
 	// value, trailing slash trimmed, in front of the existing header value).
+	// A normalized root prefix leaves a :path starting with / unchanged.
 	Mode string `json:"mode,omitempty"`
 }
 
@@ -174,10 +176,16 @@ func (h *Handler) PreRequest(_ context.Context, request *fwksched.InferenceReque
 		}
 		switch r.mode {
 		case modePrepend:
-			// Guarantee exactly one separator: an attribute value without a
-			// leading slash would otherwise concatenate onto the header value.
+			// Normalize to one leading slash and no trailing slash, so the
+			// value joins cleanly with a slash-prefixed header value.
 			prefix := "/" + strings.Trim(string(v), "/")
-			request.Headers[r.headerName] = prefix + request.Headers[r.headerName]
+			current := request.Headers[r.headerName]
+			// A root prefix would double the slash of an absolute :path. Other
+			// headers are not request paths and are always prefixed.
+			if prefix == "/" && r.headerName == parsers.MethodPathKey && strings.HasPrefix(current, "/") {
+				continue
+			}
+			request.Headers[r.headerName] = prefix + current
 		default:
 			request.Headers[r.headerName] = string(v)
 		}

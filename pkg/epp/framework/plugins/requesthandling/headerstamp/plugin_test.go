@@ -92,13 +92,62 @@ func pathPrefixKey() fwkplugin.DataKey {
 }
 
 func TestPreRequest_PrependPath(t *testing.T) {
-	ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): "/laneA/"})
-	h := newTestHandler(stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()})
-	request := &fwksched.InferenceRequest{Headers: map[string]string{":path": "/llm-chat/v1/chat/completions"}}
+	const upstreamPathHeader = "x-upstream-path"
+	cases := []struct {
+		name       string
+		pathPrefix attrstring.Value
+		path       string
+		wantPath   string
+		// The root-prefix skip is limited to :path, so other headers still get
+		// the prefix, doubled slash included. This field guards that limit.
+		wantUpstreamPath string
+	}{
+		{
+			name:             "root_prefix",
+			pathPrefix:       "/",
+			path:             "/v1/chat/completions",
+			wantPath:         "/v1/chat/completions",
+			wantUpstreamPath: "//v1/x",
+		},
+		{
+			name:             "double_slash_prefix",
+			pathPrefix:       "//",
+			path:             "/v1/chat/completions",
+			wantPath:         "/v1/chat/completions",
+			wantUpstreamPath: "//v1/x",
+		},
+		{
+			name:             "root_prefix_with_slashless_path",
+			pathPrefix:       "/",
+			path:             "v1/x",
+			wantPath:         "/v1/x",
+			wantUpstreamPath: "//v1/x",
+		},
+		{
+			name:             "non_root_prefix",
+			pathPrefix:       "/laneA/",
+			path:             "/llm-chat/v1/chat/completions",
+			wantPath:         "/laneA/llm-chat/v1/chat/completions",
+			wantUpstreamPath: "/laneA/v1/x",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): tc.pathPrefix})
+			h := newTestHandler(
+				stampRule{headerName: ":path", mode: modePrepend, dataKey: pathPrefixKey()},
+				stampRule{headerName: upstreamPathHeader, mode: modePrepend, dataKey: pathPrefixKey()},
+			)
+			request := &fwksched.InferenceRequest{Headers: map[string]string{
+				":path":            tc.path,
+				upstreamPathHeader: "/v1/x",
+			}}
 
-	require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
-	assert.Equal(t, "/laneA/llm-chat/v1/chat/completions", request.Headers[":path"],
-		"prefix prepended with trailing slash normalized")
+			require.NoError(t, h.PreRequest(t.Context(), request, schedulingResult(ep)))
+			assert.Equal(t, tc.wantPath, request.Headers[":path"])
+			assert.Equal(t, tc.wantUpstreamPath,request.Headers[upstreamPathHeader])
+		})
+	}
 }
 
 func TestPreRequest_SetOverwritesClientValue(t *testing.T) {
