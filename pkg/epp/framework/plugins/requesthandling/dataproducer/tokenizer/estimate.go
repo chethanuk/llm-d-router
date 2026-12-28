@@ -230,10 +230,28 @@ func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 	return meta
 }
 
+func promptTextWithSuppliedIDs(body *fwkrequest.InferenceRequestBody) bool {
+	if body.ChatCompletions == nil && body.Responses == nil {
+		return false
+	}
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok || !returnPromptTextEnabled(body, payload) {
+		return false
+	}
+	_, present := kvPromptTokenIDs(payload)
+	return present
+}
+
 func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	// vLLM's /v1/messages does not accept the preprocessing kwargs.
 	if body.Messages == nil {
 		b.mmSalt = mmKwargsSalt(body.Payload)
+	}
+
+	// Older workers can report usage for the supplied IDs even when the
+	// client asks for prompt text. Keep that estimate out of calibration.
+	if b.calibrator != nil && promptTextWithSuppliedIDs(body) {
+		b.calibrator = nil
 	}
 
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged

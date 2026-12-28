@@ -218,6 +218,66 @@ func TestPromptScaleCalibrator_WarmupConvergenceBoundsAndWeighting(t *testing.T)
 	})
 }
 
+func TestCalibratingPlugin_PromptTextWithSuppliedIDs(t *testing.T) {
+	ctx := t.Context()
+	text := longTextPrompt(400)
+	ids := make([]uint32, 200)
+	for name, body := range map[string]fwkrequest.InferenceRequestBody{
+		"chat_completions": *makeChatRequest(text).Body,
+		"responses":        {Responses: &fwkrequest.ResponsesRequest{Input: text}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			produce := func(prod fwkrh.DataProducer, payload fwkrequest.PayloadMap) *scheduling.InferenceRequest {
+				t.Helper()
+				b := body
+				b.Payload = payload
+				req := &scheduling.InferenceRequest{Body: &b}
+				require.NoError(t, prod.Produce(ctx, req, nil))
+				require.NotNil(t, req.Body.TokenizedRequest)
+				return req
+			}
+			complete := func(cp *calibratingPlugin, req *scheduling.InferenceRequest, usage int) {
+				t.Helper()
+				req.Body = req.Body.ResponsePhaseView()
+				cp.ResponseBody(ctx, req, &fwkrh.Response{
+					EndOfStream:      true,
+					TerminationCause: fwkrh.TerminationCauseNatural,
+					Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "200"},
+					Usage:            fwkrequest.Usage{PromptTokens: usage},
+				}, nil)
+			}
+
+			cold, _ := newCalibratingTestPlugin(t)
+			warm, _ := newCalibratingTestPlugin(t)
+			for range calibrationMinSamples {
+				req := produce(warm, fwkrequest.PayloadMap{reqcommon.FieldReturnPromptText: true})
+				complete(warm, req, 3*req.Body.TokenizedRequest.TokenCount())
+			}
+			payload := fwkrequest.PayloadMap{
+				reqcommon.FieldKVTransferParams: map[string]any{reqcommon.FieldPromptTokenIDs: ids},
+				reqcommon.FieldReturnPromptText: false,
+			}
+			require.Equal(t, ids, produce(cold, payload).Body.TokenizedRequest.Prompts[0].TokenIDs)
+
+			payload[reqcommon.FieldReturnPromptText] = true
+			for cp, want := range map[*calibratingPlugin]float64{cold: 1, warm: 3} {
+				before := produce(cp, nil).Body.TokenizedRequest
+				require.InDelta(t, want, before.EffectivePromptTokenScale(), 1e-9)
+				for i := range calibrationMinSamples {
+					req := produce(cp, payload)
+					if i == 0 {
+						assert.Equal(t, before.Prompts[0].TokenIDs, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
+						assert.Zero(t, req.Body.TokenizedRequest.PromptTokenScale)
+					}
+					complete(cp, req, len(ids))
+				}
+				after := produce(cp, nil).Body.TokenizedRequest
+				assert.InDelta(t, want, after.EffectivePromptTokenScale(), 1e-9)
+			}
+		})
+	}
+}
+
 func TestCalibratingPlugin_NoOscillationAndResponsePhaseView(t *testing.T) {
 	cp, prod := newCalibratingTestPlugin(t)
 	ctx := t.Context()
