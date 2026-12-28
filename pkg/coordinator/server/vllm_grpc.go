@@ -383,7 +383,7 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		case string:
 			pbReq.Prompt = &vllmpb.GenerateRequest_Text{Text: p}
 			return -1, nil
-		case []any:
+		case []any, json.RawMessage:
 			ids, err := parseUint32Array(p, "prompt", false)
 			if err != nil {
 				return 0, err
@@ -1328,7 +1328,34 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 	}
 }
 
+var errInvalidRawToken = errors.New("invalid raw token ID")
+
+func visitRawTokenIDs(raw json.RawMessage, visit func(uint32)) (int, bool) {
+	count := 0
+	ok, err := reqcommon.VisitJSONArrayElements(raw, func(element json.RawMessage) error {
+		n, err := strconv.ParseFloat(string(element), 64)
+		if err != nil || n < 0 || n > math.MaxUint32 || n > float64(math.MaxInt) || math.Trunc(n) != n {
+			return errInvalidRawToken
+		}
+		count++
+		if visit != nil {
+			visit(uint32(n))
+		}
+		return nil
+	})
+	return count, ok && err == nil && count != 0
+}
+
 func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
+	if raw, ok := raw.(json.RawMessage); ok {
+		count, valid := visitRawTokenIDs(raw, nil)
+		if !valid {
+			return nil, fmt.Errorf("%s must be a nonempty token array", fieldName)
+		}
+		ids := make([]uint32, 0, count)
+		visitRawTokenIDs(raw, func(id uint32) { ids = append(ids, id) })
+		return ids, nil
+	}
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil, fmt.Errorf("%s must be an array", fieldName)

@@ -17,6 +17,7 @@ limitations under the License.
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -165,7 +166,13 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		return
 	}
 
-	parsed, err := decodeRequestBody(body)
+	generateGRPC := apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC
+	var parsed map[string]any
+	if generateGRPC {
+		parsed, err = decodeGenerateRequestBody(body)
+	} else {
+		parsed, err = decodeRequestBody(body)
+	}
 	if err != nil {
 		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusBadRequest, "invalid JSON body")
@@ -270,7 +277,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 	}
 
 	defer reqCtx.ClosePrefillStream()
-	if apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
+	if generateGRPC {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
 		if convErr != nil {
 			recordRequestError(coordmetrics.ErrorCodeBadRequest)
@@ -442,6 +449,34 @@ func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error)
 // decodeRequestBody parses a JSON object body, applying inspectedRequestFields.
 func decodeRequestBody(raw []byte) (map[string]any, error) {
 	return reqcommon.DecodeRequestBody(raw, inspectedRequestFields)
+}
+
+// decodeGenerateRequestBody keeps flat token arrays raw for HTTP-to-gRPC
+// conversion. Other values and decoding errors follow the shared decoder.
+func decodeGenerateRequestBody(raw []byte) (map[string]any, error) {
+	parsed := make(map[string]any, 8)
+	ok, err := reqcommon.VisitJSONObject(raw, func(key string, value json.RawMessage, _ bool) error {
+		if key == reqcommon.FieldPrompt || key == "token_ids" {
+			if _, valid := visitRawTokenIDs(value, nil); valid {
+				parsed[key] = value
+				return nil
+			}
+		}
+		if _, inspect := inspectedRequestFields[key]; !inspect {
+			parsed[key] = value
+			return nil
+		}
+		var decoded any
+		if err := json.Unmarshal(value, &decoded); err != nil {
+			return err
+		}
+		parsed[key] = decoded
+		return nil
+	})
+	if !ok || err != nil {
+		return decodeRequestBody(raw)
+	}
+	return parsed, nil
 }
 
 // classifyPipelineError maps a pipeline error to a client-facing status and

@@ -1916,3 +1916,53 @@ func TestHandleInference_KnownContentLengthReadErrorRecordsPartialRequestSize(t 
 	require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}))
 	require.InDelta(t, float64(len(partial)), histogramSum(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}), 1e-9)
 }
+
+func TestHTTPTokenArrayAllocations(t *testing.T) {
+	for _, token := range []string{"12345", "12345.0", "1.2345e4"} {
+		t.Run(token, func(t *testing.T) {
+			body := []byte(`{"model":"m","token_ids":[` + strings.Repeat(token+",", 4095) + token + "]}")
+			allocs := testing.AllocsPerRun(5, func() {
+				parsed, err := decodeGenerateRequestBody(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var req vllmpb.GenerateRequest
+				n, err := applyHTTPPrompt(&req, parsed)
+				if err != nil || n != 4096 || req.GetTokenIds().Ids[4095] != 12345 {
+					t.Fatalf("count = %d, error = %v", n, err)
+				}
+			})
+			if allocs > 32 {
+				t.Fatalf("4096 tokens allocated %.0f times, want at most 32", allocs)
+			}
+		})
+	}
+}
+
+func BenchmarkHTTPTokenArray(b *testing.B) {
+	for _, tc := range []struct {
+		name, field string
+	}{
+		{"text", `"prompt":"hello"`},
+		{"small", `"prompt":[1,2,3,4]`},
+		{"dense", `"token_ids":[` + strings.Repeat("1,", 32767) + "1]"},
+		{"integer", `"token_ids":[` + strings.Repeat("12345,", 32767) + "12345]"},
+		{"decimal", `"token_ids":[` + strings.Repeat("12345.0,", 32767) + "12345.0]"},
+		{"exponent", `"prompt":[` + strings.Repeat("1.2345e4,", 32767) + "1.2345e4]"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(`{"model":"m",` + tc.field + "}")
+			b.ReportAllocs()
+			for b.Loop() {
+				parsed, err := decodeGenerateRequestBody(body)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var req vllmpb.GenerateRequest
+				if _, err := applyHTTPPrompt(&req, parsed); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
