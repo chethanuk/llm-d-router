@@ -20,6 +20,7 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -43,6 +44,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -423,6 +425,9 @@ func TestEnforceScoreRange(t *testing.T) {
 		{name: "score at 0 stays 0", score: 0, want: 0},
 		{name: "score at 1 stays 1", score: 1, want: 1},
 		{name: "score in range stays unchanged", score: 0.5, want: 0.5},
+		{name: "NaN score treated as 0", score: math.NaN(), want: 0},
+		{name: "positive infinity clamped to 1", score: math.Inf(1), want: 1},
+		{name: "negative infinity clamped to 0", score: math.Inf(-1), want: 0},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -514,6 +519,93 @@ func TestRunWithOutOfRangeScores(t *testing.T) {
 			}
 			if picker.WinnerEndpointScore != test.wantTotal {
 				t.Errorf("winner score = %v, want %v", picker.WinnerEndpointScore, test.wantTotal)
+			}
+		})
+	}
+}
+
+// TestRunWithNonFiniteScores checks how Run treats NaN and infinite scorer
+// outputs: NaN contributes 0 rather than propagating into selection, while ±Inf
+// clamps to 1 and 0 through the score range guard.
+func TestRunWithNonFiniteScores(t *testing.T) {
+	tests := []struct {
+		name       string
+		scores     map[string]float64
+		wantTarget string
+		wantScores map[string]float64
+	}{
+		{
+			name:       "nan_loses_to_finite_score",
+			scores:     map[string]float64{"pod-a": math.NaN(), "pod-b": 0.9},
+			wantTarget: "pod-b",
+			wantScores: map[string]float64{"pod-a": 0, "pod-b": 0.9},
+		},
+		{
+			name:       "nan_only_candidate_scores_zero",
+			scores:     map[string]float64{"pod-a": math.NaN()},
+			wantTarget: "pod-a",
+			wantScores: map[string]float64{"pod-a": 0},
+		},
+		{
+			name:       "positive_inf_clamps_to_one",
+			scores:     map[string]float64{"pod-a": math.Inf(1), "pod-b": 0.9},
+			wantTarget: "pod-a",
+			wantScores: map[string]float64{"pod-a": 1, "pod-b": 0.9},
+		},
+		{
+			name:       "negative_inf_clamps_to_zero",
+			scores:     map[string]float64{"pod-a": math.Inf(-1)},
+			wantTarget: "pod-a",
+			wantScores: map[string]float64{"pod-a": 0},
+		},
+		{
+			name:       "finite_scores_pick_highest",
+			scores:     map[string]float64{"pod-a": 0.3, "pod-b": 0.7},
+			wantTarget: "pod-b",
+			wantScores: map[string]float64{"pod-a": 0.3, "pod-b": 0.7},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			scorer := &fixedScoresScorer{
+				typedName: fwkplugin.TypedName{Type: "fixed-scores", Name: "fixed-scores"},
+				scores:    test.scores,
+			}
+			profile := NewSchedulerProfile().
+				WithScorers(NewWeightedScorer(scorer, 1)).
+				WithPicker(maxscore.NewMaxScorePicker(1))
+			input := make([]fwksched.Endpoint, 0, len(test.scores))
+			for name := range test.scores {
+				input = append(input, fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, nil, nil))
+			}
+			request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+			got, err := profile.Run(t.Context(), request, input)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got.TargetEndpoints) != 1 {
+				t.Fatalf("got %d target endpoints, want 1", len(got.TargetEndpoints))
+			}
+			if target := got.TargetEndpoints[0].GetMetadata().ID.Name; target != test.wantTarget {
+				t.Errorf("target = %q, want %q", target, test.wantTarget)
+			}
+			gotScores := make(map[string]float64, len(got.ScoredCandidates))
+			for _, candidate := range got.ScoredCandidates {
+				gotScores[candidate.GetMetadata().ID.Name] = candidate.Score
+			}
+			for name, want := range test.wantScores {
+				score, ok := gotScores[name]
+				if !ok {
+					t.Errorf("missing scored candidate %q", name)
+					continue
+				}
+				if score != want {
+					t.Errorf("score for %q = %v, want %v", name, score, want)
+				}
+			}
+			if len(got.ScoredCandidates) != len(test.wantScores) {
+				t.Errorf("got %d scored candidates, want %d", len(got.ScoredCandidates), len(test.wantScores))
 			}
 		})
 	}
