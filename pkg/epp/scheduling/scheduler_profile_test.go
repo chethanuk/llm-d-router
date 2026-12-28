@@ -20,6 +20,7 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -43,6 +45,9 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/random"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/weightedrandom"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -423,6 +428,9 @@ func TestEnforceScoreRange(t *testing.T) {
 		{name: "score at 0 stays 0", score: 0, want: 0},
 		{name: "score at 1 stays 1", score: 1, want: 1},
 		{name: "score in range stays unchanged", score: 0.5, want: 0.5},
+		{name: "NaN treated as 0", score: math.NaN(), want: 0},
+		{name: "positive infinity clamped to 1", score: math.Inf(1), want: 1},
+		{name: "negative infinity clamped to 0", score: math.Inf(-1), want: 0},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -517,6 +525,150 @@ func TestRunWithOutOfRangeScores(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunWithNonFiniteScores(t *testing.T) {
+	podA := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-a"}}, nil, nil)
+	podB := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-b"}}, nil, nil)
+	extra := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-extra"}}, nil, nil)
+	oneCandidate := []fwksched.Endpoint{podA}
+	twoCandidates := []fwksched.Endpoint{podA, podB}
+	nan := math.NaN()
+
+	fixedScorer := func(name string, scores map[string]float64, weight float64) *WeightedScorer {
+		return NewWeightedScorer(&fixedScoresScorer{
+			typedName: fwkplugin.TypedName{Type: "fixed-scores", Name: name},
+			scores:    scores,
+		}, weight)
+	}
+	maxScoreProfile := func(scorer *WeightedScorer) *SchedulerProfile {
+		return NewSchedulerProfile().WithScorers(scorer).WithPicker(maxscore.NewMaxScorePicker(1))
+	}
+	nanOnly := fixedScorer("nan-only", map[string]float64{"pod-a": nan}, 1)
+	nanAndPositive := fixedScorer("nan-and-positive", map[string]float64{"pod-a": nan, "pod-b": 0.9}, 1)
+	weightedProfile := NewSchedulerProfile().WithPicker(maxscore.NewMaxScorePicker(1))
+	require.NoError(t, weightedProfile.AddPlugins(
+		fixedScorer("finite-weighted", map[string]float64{"pod-a": 0.75}, 2),
+		fixedScorer("nan-weighted", map[string]float64{"pod-a": nan}, 3),
+	))
+
+	unscopedScorer := &foreignScopedScorer{name: "nan-unscoped", scores: map[fwksched.Endpoint]float64{podA: nan}}
+	extraScorer := &foreignScopedScorer{name: "nan-extra", scores: map[fwksched.Endpoint]float64{extra: nan}}
+	foreignScorer := &foreignScopedScorer{name: "nan-foreign"}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{unscopedScorer, extraScorer, foreignScorer})
+	// Reversing the endpoints makes each foreign index collide with the other candidate's index.
+	foreign, _ := datalayer.Scope(log.FromContext(t.Context()), scorerExtensionPoint, foreignScorer, []fwksched.Endpoint{podB, podA})
+	foreignScorer.scores = map[fwksched.Endpoint]float64{foreign[0]: nan, foreign[1]: 0.9}
+
+	tests := []struct {
+		name       string
+		profile    *SchedulerProfile
+		candidates []fwksched.Endpoint
+		wantTarget fwksched.Endpoint
+		wantScores map[fwksched.Endpoint]float64
+	}{
+		{
+			name:       "nan_loses_to_positive",
+			profile:    maxScoreProfile(nanAndPositive),
+			candidates: twoCandidates,
+			wantTarget: podB,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0, podB: 0.9},
+		},
+		{
+			name:       "nan_only_candidate",
+			profile:    maxScoreProfile(nanOnly),
+			candidates: oneCandidate,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0},
+		},
+		{
+			name:       "nan_preserves_other_weighted_scores",
+			profile:    weightedProfile,
+			candidates: oneCandidate,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 1.5},
+		},
+		{
+			name:       "nan_unscoped_candidate",
+			profile:    maxScoreProfile(NewWeightedScorer(unscopedScorer, 1)),
+			candidates: oneCandidate,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0},
+		},
+		{
+			name:       "nan_foreign_scoped_candidate",
+			profile:    maxScoreProfile(NewWeightedScorer(foreignScorer, 1)),
+			candidates: twoCandidates,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0.9, podB: 0},
+		},
+		{
+			name: "nan_extra_candidate",
+			profile: NewSchedulerProfile().
+				WithScorers(fixedScorer("positive-original", map[string]float64{"pod-a": 0.9}, 1), NewWeightedScorer(extraScorer, 1)).
+				WithPicker(maxscore.NewMaxScorePicker(1)),
+			candidates: oneCandidate,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0.9, extra: 0},
+		},
+		{
+			name: "nan_weighted_random",
+			profile: NewSchedulerProfile().WithScorers(nanAndPositive).
+				WithPicker(weightedrandom.NewWeightedRandomPicker(2)),
+			candidates: twoCandidates,
+			wantTarget: podB,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0, podB: 0.9},
+		},
+		{
+			name:       "nan_random_picker",
+			profile:    NewSchedulerProfile().WithScorers(nanOnly).WithPicker(random.NewRandomPicker(1)),
+			candidates: oneCandidate,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0},
+		},
+		{
+			name:       "positive_infinity",
+			profile:    maxScoreProfile(fixedScorer("positive-infinity", map[string]float64{"pod-a": math.Inf(1), "pod-b": 0.9}, 1)),
+			candidates: twoCandidates,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 1, podB: 0.9},
+		},
+		{
+			name:       "negative_infinity",
+			profile:    maxScoreProfile(fixedScorer("negative-infinity", map[string]float64{"pod-a": math.Inf(-1)}, 1)),
+			candidates: oneCandidate,
+			wantTarget: podA,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0},
+		},
+		{
+			name:       "finite_scores_unchanged",
+			profile:    maxScoreProfile(fixedScorer("finite", map[string]float64{"pod-a": 0.3, "pod-b": 0.7}, 1)),
+			candidates: twoCandidates,
+			wantTarget: podB,
+			wantScores: map[fwksched.Endpoint]float64{podA: 0.3, podB: 0.7},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := test.profile.Run(t.Context(), &fwksched.InferenceRequest{}, test.candidates)
+			require.NoError(t, err)
+			assertNonFiniteScoreProfileResult(t, got, test.wantTarget, test.wantScores)
+		})
+	}
+}
+
+func assertNonFiniteScoreProfileResult(t *testing.T, got *fwksched.ProfileRunResult, wantTarget fwksched.Endpoint, wantScores map[fwksched.Endpoint]float64) {
+	t.Helper()
+	require.NotNil(t, got)
+	if assert.Len(t, got.TargetEndpoints, 1) {
+		assert.Equal(t, wantTarget.GetMetadata().ID, got.TargetEndpoints[0].GetMetadata().ID)
+	}
+	assert.Len(t, got.ScoredCandidates, len(wantScores))
+	gotScores := make(map[fwksched.Endpoint]float64, len(got.ScoredCandidates))
+	for _, candidate := range got.ScoredCandidates {
+		gotScores[candidate.Endpoint] = candidate.Score
+	}
+	assert.Equal(t, wantScores, gotScores)
 }
 
 // TestFilterExecutionOrder verifies that filters execute in the order they are

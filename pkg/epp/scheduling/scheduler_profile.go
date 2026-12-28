@@ -20,6 +20,7 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -539,7 +540,7 @@ func topScoredEndpoints(scored []*fwksched.ScoredEndpoint, limit int) ([]string,
 }
 
 func enforceScoreRange(score float64) float64 {
-	if score < 0 {
+	if score < 0 || math.IsNaN(score) {
 		return 0
 	}
 	if score > 1 {

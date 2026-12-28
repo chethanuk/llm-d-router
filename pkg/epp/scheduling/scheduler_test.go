@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -178,6 +179,28 @@ func TestSchedule(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScheduleWithNonFiniteScores(t *testing.T) {
+	const profileName = "default"
+	podA := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-a"}}, nil, nil)
+	podB := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-b"}}, nil, nil)
+	scorer := &fixedScoresScorer{
+		typedName: fwkplugin.TypedName{Type: "fixed-scores", Name: "nan-scheduled-profile"},
+		scores:    map[string]float64{"pod-a": math.NaN(), "pod-b": 0.9},
+	}
+	profile := NewSchedulerProfile().
+		WithScorers(NewWeightedScorer(scorer, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(1))
+	config := NewSchedulerConfig(single.NewSingleProfileHandler(), map[string]fwksched.SchedulerProfile{profileName: profile})
+	scheduler := NewReloadableScheduler(NewSchedulerWithConfig(config))
+	request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+	got, err := scheduler.Schedule(t.Context(), request, []fwksched.Endpoint{podA, podB})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, profileName, got.PrimaryProfileName)
+	assertNonFiniteScoreProfileResult(t, got.ProfileResults[profileName], podB, map[fwksched.Endpoint]float64{podA: 0, podB: 0.9})
 }
 
 func TestScheduleFilterDrainReturnsTypedError(t *testing.T) {
