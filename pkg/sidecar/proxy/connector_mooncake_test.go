@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -862,6 +863,41 @@ func TestMooncakeBootstrapResponseSizeLimit(t *testing.T) {
 			require.Equal(t, tc.wantPrefillFailed, resp.Header.Get(routing.FailedStageHeader) == routing.StagePrefill)
 			require.Len(t, path.decode.GetCompletionRequests(), tc.wantDecode)
 			require.Equal(t, tc.wantCached, path.srv.mooncakeEngineIDs.Contains(path.prefillHostPort))
+		})
+	}
+}
+
+func TestMooncakeBootstrapGzipSizeLimit(t *testing.T) {
+	const body = `{"0":{"engine_id":"engine-dp0"}}`
+	for _, tc := range []struct {
+		name       string
+		size       int
+		wantStatus int
+	}{
+		{"at_limit", 1 << 20, http.StatusOK},
+		{"over_limit", 1<<20 + 1, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var compressed bytes.Buffer
+			zw := gzip.NewWriter(&compressed)
+			_, err := io.WriteString(zw, body+strings.Repeat(" ", tc.size-len(body)))
+			require.NoError(t, err)
+			require.NoError(t, zw.Close())
+			require.Less(t, compressed.Len(), 1<<20)
+
+			bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "gzip")
+				_, _ = w.Write(compressed.Bytes())
+			}))
+			defer bootstrap.Close()
+			port := bootstrap.Listener.Addr().(*net.TCPAddr).Port
+			path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, port)
+			resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+				routing.PrefillEndpointHeader: path.prefillHostPort,
+			})
+			defer resp.Body.Close()
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.wantStatus == http.StatusOK, path.srv.mooncakeEngineIDs.Contains(path.prefillHostPort))
 		})
 	}
 }
