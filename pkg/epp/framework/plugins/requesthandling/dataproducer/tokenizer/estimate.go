@@ -969,6 +969,13 @@ func validResponsesAgentMessagePart(part any) bool {
 		_, ok := m[responsesAgentPartEncryptedContent].(string)
 		return ok
 	case reqcommon.PartTypeInputImage:
+		if detail, exists := m["detail"]; exists {
+			switch detail {
+			case "auto", "low", "high", "original":
+			default:
+				return false
+			}
+		}
 		url, urlOK := m[reqcommon.FieldImageURL].(string)
 		fileID, fileOK := m[reqcommon.FieldFileID].(string)
 		return (urlOK || m[reqcommon.FieldImageURL] == nil) &&

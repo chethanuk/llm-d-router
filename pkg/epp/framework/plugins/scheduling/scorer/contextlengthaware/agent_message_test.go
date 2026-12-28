@@ -64,6 +64,10 @@ func TestAgentMessageCountsLikeUserMessage(t *testing.T) {
 	first, second := strings.Repeat("a", 2048), strings.Repeat("z", 2048)
 	long := first + second
 	const image = `{"type":"input_image","image_url":"https://example.com/image.png"}`
+	const fileImage = `{"type":"input_image","file_id":"file-123"}`
+	imageWithDetail := func(detail string) string {
+		return strings.TrimSuffix(image, "}") + `,"detail":` + detail + "}"
+	}
 
 	estimateAndFilter := func(t *testing.T, item string) (*fwkrequest.TokenizedRequest, []string) {
 		t.Helper()
@@ -109,6 +113,44 @@ func TestAgentMessageCountsLikeUserMessage(t *testing.T) {
 		{
 			name:  "malformed_image",
 			input: item("agent_message", inputText(long), `{"type":"input_image","image_url":42}`),
+		},
+		{
+			name:  "numeric_image_detail",
+			input: item("agent_message", inputText(long), imageWithDetail("42")),
+		},
+		{
+			name:  "null_image_detail",
+			input: item("agent_message", inputText(long), imageWithDetail("null")),
+		},
+		{
+			name:  "unknown_image_detail",
+			input: item("agent_message", inputText(long), imageWithDetail(`"medium"`)),
+		},
+		{
+			name: "supported_image_details",
+			input: item("agent_message", inputText(long), imageWithDetail(`"auto"`),
+				imageWithDetail(`"low"`), imageWithDetail(`"high"`), imageWithDetail(`"original"`)),
+			control: user(inputText(long), image, image, image, image), wantLarge: true,
+		},
+		{
+			name:  "non_array_content",
+			input: `{"type":"agent_message","content":{"type":"input_text","text":"ignored"}}`,
+		},
+		{
+			name:  "non_object_part",
+			input: item("agent_message", inputText(long), `"not an object"`),
+		},
+		{
+			name:  "non_string_input_text",
+			input: item("agent_message", inputText(long), `{"type":"input_text","text":42}`),
+		},
+		{
+			name: "image_with_file_id_only", input: item("agent_message", inputText(long), fileImage),
+			control: user(inputText(long), fileImage), wantLarge: true,
+		},
+		{
+			name:  "image_without_url_or_file_id",
+			input: item("agent_message", inputText(long), `{"type":"input_image"}`),
 		},
 		{
 			name:  "unknown_part",
