@@ -76,11 +76,8 @@ func (opts *LoggingOptions) Complete() error {
 		lvl := -verbosity
 		// Clamp to int8 range: -v accepts any non-negative int, but zapcore.Level
 		// is an int8, and a verbosity beyond 128 would otherwise wrap.
-		switch {
-		case lvl < math.MinInt8:
+		if lvl < math.MinInt8 {
 			lvl = math.MinInt8
-		case lvl > math.MaxInt8:
-			lvl = math.MaxInt8
 		}
 		opts.ZapOptions.Level = uberzap.NewAtomicLevelAt(zapcore.Level(int8(lvl)))
 		zapLogLevelFlag.Changed = true

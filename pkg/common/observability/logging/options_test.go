@@ -57,28 +57,24 @@ func TestComplete(t *testing.T) {
 		args              []string
 		expectedVerbosity int
 		expectedZapLevel  zapcore.Level
-		zapShouldDerive   bool
 	}{
 		{
 			name:              "derive zap level from v flag",
 			args:              []string{"-v=3"},
 			expectedVerbosity: 3,
 			expectedZapLevel:  zapcore.Level(-3),
-			zapShouldDerive:   true,
 		},
 		{
 			name:              "negative_verbosity_uses_default_log_level",
 			args:              []string{"-v=-3"},
 			expectedVerbosity: -3,
 			expectedZapLevel:  zapcore.Level(-DEFAULT),
-			zapShouldDerive:   true,
 		},
 		{
 			name:              "explicit zap level takes precedence",
 			args:              []string{"-v=5", "--zap-log-level=info"},
 			expectedVerbosity: 5,
 			expectedZapLevel:  zapcore.InfoLevel,
-			zapShouldDerive:   false,
 		},
 	}
 
