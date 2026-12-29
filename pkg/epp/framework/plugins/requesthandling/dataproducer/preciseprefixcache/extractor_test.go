@@ -946,7 +946,11 @@ func testKVEventsConfiguredTransport(t *testing.T, useGRPC, shared bool) {
 			}
 		}, 3*time.Second, 10*time.Millisecond, step)
 	}
-	send(0, 1, kvStreamStore(1))
+	firstStore := kvStreamStore(1)
+	if useGRPC {
+		firstStore.GetBlockStored().Locality = proto.String(strings.Repeat("x", 4<<20))
+	}
+	send(0, 1, firstStore)
 	send(1, 1, kvStreamStore(1))
 	expect("configured stream stores on both ranks", [2][3]bool{{true}, {true}})
 
@@ -966,11 +970,14 @@ func testKVEventsConfiguredTransport(t *testing.T, useGRPC, shared bool) {
 		// Neither a foreign rank nor a malformed suffix may apply a clear.
 		f.out[0] <- kvStreamBatch(1, 5, clearEvent)
 		send(0, 6, clearEvent, &vllmpb.KvCacheEvent{})
+		malformedStore := &vllmpb.KvCacheEvent{}
+		malformedStore.ProtoReflect().SetUnknown([]byte{0x08, 0x01})
+		send(0, 6, clearEvent, malformedStore)
 		badLookahead := kvStreamStore(3)
 		badLookahead.GetBlockStored().LookaheadTokenIds = []*vllmpb.TokenIds{{Ids: []uint32{4}}, {Ids: []uint32{5}}}
 		send(0, 7, clearEvent, badLookahead)
 		large := kvStreamStore(3)
-		large.GetBlockStored().Locality = proto.String(strings.Repeat("x", 4<<20))
+		large.GetBlockStored().Locality = proto.String(strings.Repeat("x", 16<<20))
 		send(0, 8, clearEvent, large)
 		require.Eventually(t, func() bool { return f.starts[0].Load() == 3 }, 3*time.Second, 10*time.Millisecond)
 		select {
@@ -1026,7 +1033,7 @@ func testKVEventsConfiguredTransport(t *testing.T, useGRPC, shared bool) {
 }
 
 func TestKVEventsServingStream(t *testing.T) {
-	for _, name := range []string{"shared_endpoint_aliases", "recovers_after_rediscovery"} {
+	for _, name := range []string{"shared_endpoint_aliases", "mixed_endpoint_aliases", "recovers_after_rediscovery", "reconnect_reuses_sequence"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			handle := plugin.NewEppHandle(ctx, nil)
@@ -1061,14 +1068,18 @@ func TestKVEventsServingStream(t *testing.T) {
 			go func() { _ = server.Serve(listener) }()
 			t.Cleanup(server.Stop)
 
-			notify := func(eventType fwkdl.EventType, endpoint string) {
-				t.Helper()
-				require.NoError(t, source.Extract(ctx, fwkdl.EndpointEvent{
+			extract := func(eventType fwkdl.EventType, endpoint string, ranked bool) error {
+				return source.Extract(ctx, fwkdl.EndpointEvent{
 					Type: eventType,
 					Endpoint: fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 						ID: k8stypes.NamespacedName{Name: endpoint}, Address: host, Port: port,
+						RankByHeader: ranked,
 					}, nil),
-				}))
+				})
+			}
+			notify := func(eventType fwkdl.EventType, endpoint string) {
+				t.Helper()
+				require.NoError(t, extract(eventType, endpoint, false))
 			}
 			tokens, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 1})
 			require.NoError(t, err)
@@ -1084,9 +1095,52 @@ func TestKVEventsServingStream(t *testing.T) {
 				}, 3*time.Second, 10*time.Millisecond)
 			}
 
+			groupedStore := func(id uint32, size int) *vllmpb.KvCacheEvent {
+				event := kvStreamStore(id)
+				store := event.GetBlockStored()
+				store.BlockSize = uint32(size)
+				store.TokenIds = make([]uint32, size)
+				store.TokenIds[0] = id
+				store.GroupIdx = proto.Uint32(0)
+				store.KvCacheSpecKind = proto.String("full_attention")
+				return event
+			}
 			notify(fwkdl.EventAddOrUpdate, "primary")
-			f.out[0] <- kvStreamBatch(0, 5, kvStreamStore(1))
+			initial := kvStreamStore(1)
+			if name == "recovers_after_rediscovery" {
+				initial = groupedStore(1, 32)
+			}
+			f.out[0] <- kvStreamBatch(0, 5, initial)
 			expectHit(kvStreamTestModel, 1, true)
+			if name == "mixed_endpoint_aliases" {
+				require.Error(t, extract(fwkdl.EventAddOrUpdate, "alias", true))
+				require.NoError(t, extract(fwkdl.EventDelete, "alias", true))
+				f.out[0] <- kvStreamBatch(0, 6, kvStreamStore(2))
+				expectHit(kvStreamTestModel, 2, true)
+				require.EqualValues(t, 1, f.starts[0].Load())
+				notify(fwkdl.EventDelete, "primary")
+				select {
+				case <-f.stopped[0]:
+				case <-time.After(3 * time.Second):
+					t.Fatal("removing the primary did not stop the stream")
+				}
+				expectHit(kvStreamTestModel, 1, false)
+				require.NoError(t, extract(fwkdl.EventAddOrUpdate, "alias", true))
+				require.Error(t, extract(fwkdl.EventAddOrUpdate, "primary", false))
+				f.out[0] <- kvStreamBatch(0, 5, kvStreamStore(3))
+				expectHit(kvStreamTestModel, 3, true)
+				require.EqualValues(t, 2, f.starts[0].Load())
+				return
+			}
+			if name == "reconnect_reuses_sequence" {
+				f.restart <- struct{}{}
+				require.Eventually(t, func() bool { return f.starts[0].Load() == 2 }, 3*time.Second, 10*time.Millisecond)
+				expectHit(kvStreamTestModel, 1, true)
+				f.out[0] <- kvStreamBatch(0, 5, kvStreamStore(2))
+				expectHit(kvStreamTestModel, 2, true)
+				expectHit(kvStreamTestModel, 1, false)
+				return
+			}
 			if name == "shared_endpoint_aliases" {
 				notify(fwkdl.EventAddOrUpdate, "alias")
 				state, err := source.DumpState()
@@ -1121,7 +1175,7 @@ func TestKVEventsServingStream(t *testing.T) {
 			f.restart <- struct{}{}
 			require.Eventually(t, func() bool { return f.starts[0].Load() == 2 }, 3*time.Second, 10*time.Millisecond)
 			expectHit(kvStreamTestModel, 1, false)
-			f.out[0] <- kvStreamBatch(0, 5, kvStreamStore(2))
+			f.out[0] <- kvStreamBatch(0, 5, groupedStore(2, 16))
 			expectHit(newModel, 2, true)
 
 			f.sources.Store(&vllmpb.GetKvEventSourcesResponse{})
@@ -1134,7 +1188,7 @@ func TestKVEventsServingStream(t *testing.T) {
 			advertise(1)
 			require.Eventually(t, func() bool { return f.starts[1].Load() == 1 }, 3*time.Second, 10*time.Millisecond)
 			expectHit(newModel, 2, false)
-			f.out[1] <- kvStreamBatch(1, 5, kvStreamStore(3))
+			f.out[1] <- kvStreamBatch(1, 5, groupedStore(3, 8))
 			expectHit(newModel, 3, true)
 		})
 	}

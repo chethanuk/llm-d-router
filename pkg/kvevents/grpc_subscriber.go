@@ -33,7 +33,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
-const maxGRPCEventBytes = 4 << 20
+const maxGRPCEventBytes = 16 << 20
 
 func validateTransport(cfg *Config) error {
 	switch cfg.Transport {
@@ -83,19 +83,21 @@ type grpcSubscriber struct {
 	queueMu  sync.Mutex
 	retired  bool
 
-	// These fields belong to the receive loop and survive stream reconnects.
+	// Discovery and sequence state belong to the receive loop.
 	rank       uint32
 	model      string
 	discovered bool
 	last       uint64
 	hasLast    bool
+
+	// A new stream starts with live events, so an equal first sequence is a rewind.
+	firstOnStream bool
 }
 
 func (s *grpcSubscriber) run(ctx context.Context) {
 	logger := log.FromContext(ctx).WithValues("endpoint", s.address, "subscriber", s.key)
 	conn, err := grpc.NewClient(s.address, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDisableRetry(), // The receive loop owns stream reconnection.
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxGRPCEventBytes)))
+		grpc.WithDisableRetry()) // The receive loop owns stream reconnection.
 	if err != nil {
 		logger.Error(err, "Failed to create KV event serving connection")
 		return
@@ -111,14 +113,14 @@ func (s *grpcSubscriber) run(ctx context.Context) {
 			return
 		}
 		logger.Error(err, "KV event stream ended")
-		switch status.Code(err) {
-		case codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
-			return
-		case codes.ResourceExhausted:
-			s.metrics.RecordEventDropped("resource_exhausted")
-		}
 		if delivered {
 			delay = minRetry
+		}
+		switch status.Code(err) {
+		case codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
+			delay = maxRetry
+		case codes.ResourceExhausted:
+			s.metrics.RecordEventDropped("resource_exhausted")
 		}
 		select {
 		case <-ctx.Done():
@@ -137,7 +139,7 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 	}
 	if s.discovered && (rank != s.rank || model != s.model) {
 		// The old stream has stopped. Clear its state before opening the new one.
-		if !s.queue(ctx, &RawMessage{reset: true}, EventBatch{}) {
+		if !s.queue(ctx, &RawMessage{reset: true, resetGeometry: true}, EventBatch{}) {
 			return false, ctx.Err()
 		}
 		s.last, s.hasLast = 0, false
@@ -147,12 +149,13 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := vllmpb.NewKvEventsClient(conn).SubscribeKvEvents(streamCtx,
-		&vllmpb.SubscribeKvEventsRequest{DataParallelRank: rank})
+		&vllmpb.SubscribeKvEventsRequest{DataParallelRank: rank}, grpc.MaxCallRecvMsgSize(maxGRPCEventBytes))
 	if err != nil {
 		return false, err
 	}
 
 	delivered := false
+	s.firstOnStream = true
 	for ctx.Err() == nil {
 		response, err := stream.Recv()
 		if err != nil {
@@ -179,9 +182,9 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 func (s *grpcSubscriber) deliver(ctx context.Context, seq uint64, batch EventBatch) bool {
 	if s.hasLast {
 		switch {
-		case seq == s.last:
+		case seq == s.last && !s.firstOnStream:
 			return true
-		case seq < s.last:
+		case seq <= s.last:
 			log.FromContext(ctx).Info("KV event sequence reset", "endpoint", s.source, "previous", s.last, "current", seq)
 			if !s.queue(ctx, &RawMessage{reset: true}, EventBatch{}) {
 				return false
@@ -198,6 +201,7 @@ func (s *grpcSubscriber) deliver(ctx context.Context, seq uint64, batch EventBat
 		return false
 	}
 	s.last, s.hasLast = seq, true
+	s.firstOnStream = false
 	return true
 }
 

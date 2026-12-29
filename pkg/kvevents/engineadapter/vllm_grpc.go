@@ -23,6 +23,8 @@ import (
 	"math"
 	"slices"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
@@ -45,7 +47,11 @@ func (v *VLLMAdapter) ParseGRPCResponse(response *vllmpb.SubscribeKvEventsRespon
 		Events:           make([]kvevents.GenericEvent, 0, len(wire.Events)),
 	}
 	for i, event := range wire.Events {
-		if event != nil && event.GetEvent() == nil && len(event.ProtoReflect().GetUnknown()) > 0 {
+		futureVariant, err := grpcFutureEvent(event)
+		if err != nil {
+			return 0, kvevents.EventBatch{}, fmt.Errorf("event %d: %w", i, err)
+		}
+		if event.GetEvent() == nil && futureVariant {
 			batch.SkippedTags = append(batch.SkippedTags, "unknown_protobuf_variant")
 			continue
 		}
@@ -56,6 +62,33 @@ func (v *VLLMAdapter) ParseGRPCResponse(response *vllmpb.SubscribeKvEventsRespon
 		batch.Events = append(batch.Events, decoded)
 	}
 	return wire.SequenceNumber, batch, nil
+}
+
+// A future event variant is an unknown message field. The protobuf decoder
+// also preserves known fields with the wrong wire type in the unknown bytes.
+func grpcFutureEvent(event *vllmpb.KvCacheEvent) (bool, error) {
+	if event == nil {
+		return false, nil
+	}
+	message := event.ProtoReflect()
+	unknown := message.GetUnknown()
+	if len(unknown) == 0 {
+		return false, nil
+	}
+	fields := message.Descriptor().Fields()
+	futureVariant := false
+	for len(unknown) > 0 {
+		number, wireType, n := protowire.ConsumeField(unknown)
+		if n < 0 {
+			return false, protowire.ParseError(n)
+		}
+		if fields.ByNumber(number) != nil {
+			return false, fmt.Errorf("invalid wire encoding for KV event field %d", number)
+		}
+		futureVariant = futureVariant || wireType == protowire.BytesType
+		unknown = unknown[n:]
+	}
+	return futureVariant, nil
 }
 
 func grpcKVEvent(event *vllmpb.KvCacheEvent) (kvevents.GenericEvent, error) {
@@ -119,8 +152,12 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		if fields.blockSize == 0 {
 			return nil, errors.New("block_size is zero for a store with tokens")
 		}
-		// Sparse stores include tokens for null pages but omit their hashes.
-		if n%fields.blockSize != 0 || n/fields.blockSize < len(hashes) {
+		// Window-indexed groups can include tokens for null pages without
+		// hashes. Dense stores must identify every token block.
+		sparse := store.GroupIdx != nil && (fields.specKind == kvevents.KVCacheSpecKindSlidingWindow ||
+			fields.specKind == kvevents.KVCacheSpecKindMamba)
+		blocks := n / fields.blockSize
+		if n%fields.blockSize != 0 || blocks < len(hashes) || (!sparse && blocks != len(hashes)) {
 			return nil, errors.New("token_ids do not match block_size and block_hashes")
 		}
 	}

@@ -18,6 +18,7 @@ package kvevents //nolint:testpackage // controls the queue handoff at cancellat
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 )
 
@@ -72,30 +74,57 @@ func (*grpcLifecycleTestAdapter) ParseGRPCResponse(*vllmpb.SubscribeKvEventsResp
 	return 0, EventBatch{}, nil
 }
 
-func TestEnsureGRPCSubscriberReplacesExitedStream(t *testing.T) {
-	cfg := DefaultConfig()
-	pool, err := NewConsumerPool(cfg, &grpcLifecycleTestAdapter{}, &recordingConsumer{})
-	require.NoError(t, err)
-	defer pool.Shutdown(t.Context())
+type grpcLifecycleTestServer struct {
+	vllmpb.UnimplementedControlServer
+	vllmpb.UnimplementedKvEventsServer
+	initialError codes.Code
+	calls        atomic.Int32
+	subscribed   chan struct{}
+}
 
-	manager := NewSubscriberManager(pool)
-	defer manager.Shutdown(t.Context())
-	attempts := make(chan struct{}, 2)
-	discover := func(context.Context, grpc.ClientConnInterface) (uint32, string, error) {
-		attempts <- struct{}{}
-		return 0, "", status.Error(codes.Unimplemented, "publisher unsupported")
+func (s *grpcLifecycleTestServer) GetKvEventSources(context.Context, *vllmpb.GetKvEventSourcesRequest) (*vllmpb.GetKvEventSourcesResponse, error) {
+	if s.calls.Add(1) == 1 {
+		return nil, status.Error(s.initialError, "publisher not yet available")
 	}
-	const endpoint = "127.0.0.1:12345"
-	for range 2 {
-		require.NoError(t, manager.EnsureGRPCSubscriber(t.Context(), "pod", endpoint, endpoint, discover))
-		select {
-		case <-attempts:
-		case <-time.After(3 * time.Second):
-			t.Fatal("subscriber did not start")
-		}
-		require.Eventually(t, func() bool {
+	return &vllmpb.GetKvEventSourcesResponse{}, nil
+}
+
+func (s *grpcLifecycleTestServer) SubscribeKvEvents(_ *vllmpb.SubscribeKvEventsRequest, stream vllmpb.KvEvents_SubscribeKvEventsServer) error {
+	select {
+	case s.subscribed <- struct{}{}:
+	default:
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func TestGRPCSubscriberRetriesDiscoveryWithoutEndpointUpdate(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated} {
+		t.Run(code.String(), func(t *testing.T) {
+			pool, err := NewConsumerPool(DefaultConfig(), &grpcLifecycleTestAdapter{}, &recordingConsumer{})
+			require.NoError(t, err)
+			defer pool.Shutdown(t.Context())
+
+			manager := NewSubscriberManager(pool)
+			defer manager.Shutdown(t.Context())
+			server := &grpcLifecycleTestServer{initialError: code, subscribed: make(chan struct{}, 1)}
+			endpoint := grpctest.StartGRPCServer(t, func(s *grpc.Server) {
+				vllmpb.RegisterControlServer(s, server)
+				vllmpb.RegisterKvEventsServer(s, server)
+			})
+			discover := func(ctx context.Context, conn grpc.ClientConnInterface) (uint32, string, error) {
+				_, err := vllmpb.NewControlClient(conn).GetKvEventSources(ctx, &vllmpb.GetKvEventSourcesRequest{})
+				return 0, "model", err
+			}
+			require.NoError(t, manager.EnsureGRPCSubscriber(t.Context(), "pod", endpoint, endpoint, discover))
+			select {
+			case <-server.subscribed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("stream did not start without another endpoint notification")
+			}
+			require.EqualValues(t, 2, server.calls.Load())
 			ids, _ := manager.GetActiveSubscribers()
-			return len(ids) == 0
-		}, 3*time.Second, 10*time.Millisecond, "a terminal stream must not remain active")
+			require.Equal(t, []string{"pod"}, ids)
+		})
 	}
 }

@@ -19,6 +19,8 @@ package kvevents
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -150,13 +152,25 @@ func (sm *SubscriberManager) EnsureGRPCSubscriber(
 		return errors.New("KV event adapter does not support protobuf streaming")
 	}
 	streamKey := grpcStreamKey{source, address}
+	owned := sm.grpcOwners[key]
 	if existing := sm.grpcStreams[streamKey]; existing != nil {
-		if sm.grpcOwners[key] != existing {
+		if owned != existing {
 			sm.removeSubscriberLocked(ctx, key)
 			existing.owners[key] = struct{}{}
 			sm.grpcOwners[key] = existing
 		}
 		return nil
+	}
+	for otherKey, other := range sm.grpcStreams {
+		if otherKey.address != address || (other == owned && len(other.owners) == 1) {
+			continue
+		}
+		// PodIdentifier appends a rank suffix only for rank-routed endpoints.
+		// An unranked endpoint at this address could discover that same rank.
+		if strings.HasPrefix(source, otherKey.source+"/rank-") || strings.HasPrefix(otherKey.source, source+"/rank-") {
+			sm.removeSubscriberLocked(ctx, key)
+			return fmt.Errorf("cannot mix ranked and unranked KV event subscriptions at %s", address)
+		}
 	}
 	// Keep the series alive when an endpoint moves to a new stream.
 	subMetrics := metrics.RetainSubscriberMetrics(key)

@@ -721,14 +721,14 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if p.consumer != nil {
 			source := EventSource{
 				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-				Resync: msg.resync,
+				ResetGeometry: msg.resetGeometry, Resync: msg.resync,
 			}
 			if err := p.consumer.Reset(ctx, source); err != nil {
 				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)
 			}
 			return
 		}
-		p.clearPod(ctx, podID, msg.retire)
+		p.clearPod(ctx, podID, msg.retire || msg.resetGeometry)
 		return
 	}
 

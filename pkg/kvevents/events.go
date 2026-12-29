@@ -94,6 +94,8 @@ type RawMessage struct {
 	subscriberMetrics *metrics.SubscriberMetrics
 	// reset clears the message's pod before later messages on the same queue.
 	reset bool
+	// resetGeometry discards cache formats and groups learned from a replaced publisher.
+	resetGeometry bool
 	// retire marks a final reset: the source endpoint has no subscribers left.
 	retire bool
 	// resync limits a reset or batch to the consumers that requested a resync.

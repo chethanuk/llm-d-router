@@ -179,6 +179,14 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		{"more_hashes_than_token_blocks", func(s *vllmpb.BlockStored) {
 			s.BlockHashes = append(s.BlockHashes, s.BlockHashes[0])
 		}, "token_ids"},
+		{"more_token_blocks_than_hashes", func(s *vllmpb.BlockStored) {
+			s.TokenIds = append(s.TokenIds, 3)
+		}, "token_ids"},
+		{"dense_group_with_missing_hash", func(s *vllmpb.BlockStored) {
+			s.TokenIds = append(s.TokenIds, 3)
+			s.GroupIdx = proto.Uint32(0)
+			s.KvCacheSpecKind = proto.String("full_attention")
+		}, "token_ids"},
 		{"bad_lookahead_count", func(s *vllmpb.BlockStored) {
 			s.LookaheadTokenIds = []*vllmpb.TokenIds{{Ids: []uint32{3}}, {Ids: []uint32{4}}}
 		}, "lookahead_token_ids"},
@@ -251,9 +259,12 @@ func FuzzVLLMGRPCBatch(f *testing.F) {
 	// A batch with a valid clear followed by an event without a variant.
 	malformed := []byte{0x0a, 0x08, 0x08, 42, 0x22, 0x02, 0x1a, 0, 0x22, 0}
 	f.Add(malformed)
+	// Field 1 of the second event has the wrong wire type for BlockStored.
+	malformedStore := []byte{0x0a, 0x0a, 0x08, 42, 0x22, 0x02, 0x1a, 0, 0x22, 0x02, 0x08, 0x01}
+	f.Add(malformedStore)
 	f.Fuzz(func(t *testing.T, wire []byte) {
 		var response vllmpb.SubscribeKvEventsResponse
-		isMalformedSeed := bytes.Equal(wire, malformed)
+		isMalformedSeed := bytes.Equal(wire, malformed) || bytes.Equal(wire, malformedStore)
 		if err := proto.Unmarshal(wire, &response); err != nil {
 			require.False(t, isMalformedSeed, "the malformed seed must reach the batch decoder: %v", err)
 			return

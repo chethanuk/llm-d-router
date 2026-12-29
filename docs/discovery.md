@@ -509,20 +509,24 @@ The subscriber asks `Control.GetKvEventSources` for a `grpc` source with
 by several ranks must have rank-aware discovery metadata so the subscriber can
 select the advertised routing rank. Other endpoints require a single matching
 advertisement. Endpoint IDs with the same serving address and routing rank
-selection share a subscription until the last ID is removed. The subscriber
+selection share a subscription until the last ID is removed. Do not mix
+rank-routed and unranked endpoints at the same serving address. The subscriber
 gets the served model name from `GetModelInfo` and opens `SubscribeKvEvents`
-on the same connection. It does not dial ports
-from the advertisement or fall back to ZMQ. Socket port settings and topic
+on the same connection. It does not dial ports from the advertisement or
+fall back to ZMQ. Socket port settings and topic
 filters do not route this stream. Leave `grpcBasePort`, `snapshotSocketPort`,
 and `eventRecordingPath` unset.
 
-Each response is limited to 4 MiB. The subscriber validates the whole batch
-before applying any event and waits for the index worker before reading the
-next batch. A forward sequence gap is logged and counted, but there is no
+Each stream response is limited to 16 MiB. The subscriber validates the whole
+batch before applying any event and waits for the index worker before reading
+the next batch. A forward sequence gap is logged and counted, but there is no
 snapshot or replay to recover a missing event. A missed removal can leave a
 stale hit until a later removal or clear. Reconnecting keeps indexed state
-unless discovery reports a different model or rank. A sequence rewind also
-resets that rank's state.
+unless discovery reports a different model or rank, which also clears learned
+cache geometry. A sequence rewind resets that rank's indexed state. This
+includes a new stream whose first valid batch reuses the last sequence number.
+Unsupported or denied subscriptions are retried every five seconds until
+the endpoint is removed or the subscriber shuts down.
 
 With ZMQ, `kvEventsConfig.eventRecordingPath` appends every event message
 the subscribers hand to the pool to that file as a length-delimited record.
