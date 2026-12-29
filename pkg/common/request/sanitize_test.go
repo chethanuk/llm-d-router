@@ -374,6 +374,20 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 // vllm_xargs without kv_transfer_params. The check of such a request must not
 // decode those objects.
 func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
+	clean := map[string]any{
+		"token_ids":       json.RawMessage(`[1,2,3]`),
+		"vllm_xargs":      json.RawMessage(`{"k":"v"}`),
+		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
+	}
+
+	require.Nil(t, FindTransferParams(clean))
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_ = FindTransferParams(clean)
+		_ = FindExternalTextFields(clean)
+	}))
+}
+
+func TestFindTransferParamsSkipsCleanNonUnicodeEscapes(t *testing.T) {
 	body := map[string]any{
 		FieldVLLMXArgs:      json.RawMessage(`{"label":"line\nbreak","path":"one\/two"}`),
 		FieldSamplingParams: json.RawMessage(`{"extra_args":{"label":"a\"b"}}`),
