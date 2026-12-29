@@ -842,6 +842,93 @@ func TestContextLengthAwareNilTokenizedRequestIsZero(t *testing.T) {
 	assert.Equal(t, "matching-range", filteredEndpoints[0].GetMetadata().ID.Name)
 }
 
+func TestContextLengthAwareMissingPromptPolicy(t *testing.T) {
+	const neutralFiltering = `{"enableFiltering":true,"neutralOnMissingPrompt":true}`
+	short := createEndpoint(k8stypes.NamespacedName{Name: "short"}, "10.0.0.1",
+		map[string]string{DefaultContextLengthLabel: "0-134"})
+	long := createEndpoint(k8stypes.NamespacedName{Name: "long"}, "10.0.0.2",
+		map[string]string{DefaultContextLengthLabel: "135-158"})
+	unlabelled := createEndpoint(k8stypes.NamespacedName{Name: "unlabelled"}, "10.0.0.3", nil)
+	malformed := createEndpoint(k8stypes.NamespacedName{Name: "malformed"}, "10.0.0.4",
+		map[string]string{DefaultContextLengthLabel: "158-135"})
+
+	for _, tt := range []struct {
+		name        string
+		params      string
+		promptCount int // -1 means no TokenizedRequest
+		extra       scheduling.Endpoint
+		wantKept    []string
+		wantScores  []float64 // short, long, then extra (if present)
+	}{
+		{"default_missing", `{"enableFiltering":true}`, -1, nil,
+			[]string{"short"}, []float64{0.993521, 0.264317}},
+		{"neutral_missing", neutralFiltering, -1, nil,
+			[]string{"short", "long"}, []float64{0.5, 0.5}},
+		{"neutral_missing_scoring_only", `{"neutralOnMissingPrompt":true}`, -1, nil,
+			[]string{"short", "long"}, []float64{0.5, 0.5}},
+		{"present_zero", neutralFiltering, 0, nil,
+			[]string{"short"}, []float64{0.993521, 0.264317}},
+		{"present_lower_bound", neutralFiltering, 135, nil,
+			[]string{"long"}, []float64{0.299700, 0.998876}},
+		{"present_upper_bound", neutralFiltering, 158, nil,
+			[]string{"long"}, []float64{0.292969, 0.788876}},
+		{"unlabelled", neutralFiltering, -1, unlabelled,
+			[]string{"short", "long", "unlabelled"}, []float64{0.5, 0.5, 0.5}},
+		{"malformed", neutralFiltering, -1, malformed,
+			[]string{"short", "long"}, []float64{0.5, 0.5, 0}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Let builds without the option reach the behavior assertions.
+			created, err := Factory("missing-prompt", json.NewDecoder(strings.NewReader(tt.params)), nil)
+			require.NoError(t, err)
+			router := created.(*ContextLengthAware)
+			ctx := logr.NewContext(t.Context(), logr.Discard())
+			request := &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{}}
+			if tt.promptCount >= 0 {
+				request = createPromptsRequest(tt.promptCount)
+			}
+			endpoints := []scheduling.Endpoint{short, long}
+			if tt.extra != nil {
+				endpoints = append(endpoints, tt.extra)
+			}
+
+			var kept []string
+			for _, endpoint := range router.Filter(ctx, request, endpoints) {
+				kept = append(kept, endpoint.GetMetadata().ID.Name)
+			}
+			assert.ElementsMatch(t, tt.wantKept, kept)
+			scores := router.Score(ctx, request, endpoints)
+			assert.Len(t, scores, len(endpoints))
+			for i, endpoint := range endpoints {
+				got, ok := scores[endpoint]
+				if assert.True(t, ok, "missing score for %s", endpoint.GetMetadata().ID.Name) {
+					want := tt.wantScores[i]
+					if want == 0.5 || want == 0 {
+						assert.Equal(t, want, got, "score for %s", endpoint.GetMetadata().ID.Name)
+					} else {
+						assert.InDelta(t, want, got, 1e-6, "score for %s", endpoint.GetMetadata().ID.Name)
+					}
+				}
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name, params, conflict string
+	}{
+		{"custom_label", `{"neutralOnMissingPrompt":true,"label":"custom-range"}`, "label"},
+		{"reusable_tokens", `{"neutralOnMissingPrompt":true,"reusableTokensProducerName":"p2p-source"}`, "reusableTokensProducerName"},
+		{"output_reservation", `{"neutralOnMissingPrompt":true,"includeMaxOutputTokens":true}`, "includeMaxOutputTokens"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			created, err := Factory("missing-prompt", fwkplugin.StrictDecoder([]byte(tt.params)), nil)
+			require.ErrorContains(t, err, "neutralOnMissingPrompt")
+			assert.ErrorContains(t, err, tt.conflict)
+			assert.Nil(t, created)
+		})
+	}
+}
+
 func TestAcceleratorRangeUsesConfiguredLabel(t *testing.T) {
 	const label = "llm-d.ai/accelerator-capability-range"
 	created, err := Factory("accelerator-router", fwkplugin.StrictDecoder([]byte(
