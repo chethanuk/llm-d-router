@@ -1771,7 +1771,7 @@ func TestVLLMHTTPGenerate_PrefillFallbackKeepsClientIsEmbed(t *testing.T) {
 	})
 	gwClient := gateway.New(config.GatewayConfig{Address: upstream.URL()})
 	params := map[string]any{steps.ParamKVConnector: kv.SharedStorage, steps.ParamECConnector: ec.NIXL}
-	encodeStep, err := steps.NewEncodeStep(gwClient, params)
+	encodeStep, err := steps.NewEncodeStep(gwClient, map[string]any{steps.ParamECConnector: ec.NIXL})
 	require.NoError(t, err)
 	prefillStep, err := steps.NewPrefillStep(gwClient, params)
 	require.NoError(t, err)
