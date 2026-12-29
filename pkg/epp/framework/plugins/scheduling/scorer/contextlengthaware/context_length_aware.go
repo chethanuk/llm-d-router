@@ -55,6 +55,8 @@ type contextLengthAwareParameters struct {
 	// Default is false.
 	EnableFiltering bool `json:"enableFiltering"`
 
+	NeutralOnMissingPrompt bool `json:"neutralOnMissingPrompt,omitempty"`
+
 	// ReusableTokensProducerName is the name of the p2p-source-producer whose
 	// reusable prefix token count is subtracted from the total token count
 	// across all prompts. Empty disables cache subtraction.
@@ -92,6 +94,16 @@ func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.
 	if parameters.Label == "" {
 		return nil, fmt.Errorf("invalid configuration for '%s' plugin: 'label' must be specified", ContextLengthAwareType)
 	}
+	if parameters.NeutralOnMissingPrompt {
+		switch {
+		case parameters.ReusableTokensProducerName != "":
+			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt cannot be combined with reusableTokensProducerName", ContextLengthAwareType)
+		case parameters.Label != DefaultContextLengthLabel:
+			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt requires label %q", ContextLengthAwareType, DefaultContextLengthLabel)
+		case parameters.IncludeMaxOutputTokens:
+			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt cannot be combined with includeMaxOutputTokens", ContextLengthAwareType)
+		}
+	}
 	if parameters.ReusableTokensProducerName != "" && parameters.Label == DefaultContextLengthLabel {
 		return nil, fmt.Errorf("invalid configuration for '%s' plugin: reusableTokensProducerName requires a work-range label other than %q", ContextLengthAwareType, DefaultContextLengthLabel)
 	}
@@ -110,6 +122,7 @@ func NewContextLengthAware(name string, params *contextLengthAwareParameters) *C
 		typedName:                  plugin.TypedName{Type: ContextLengthAwareType, Name: name},
 		labelName:                  params.Label,
 		enableFiltering:            params.EnableFiltering,
+		neutralOnMissingPrompt:     params.NeutralOnMissingPrompt,
 		includeMaxOutputTokens:     params.IncludeMaxOutputTokens,
 		reusableTokensProducerName: params.ReusableTokensProducerName,
 		reusableTokensDataKey: attrprefix.ReusablePrefixTokensDataKey.
@@ -131,14 +144,17 @@ func NewContextLengthAware(name string, params *contextLengthAwareParameters) *C
 // includeMaxOutputTokens is configured, InferenceRequestBody.MaxOutputTokens
 // is added to the count. When reusableTokensProducerName is configured, the
 // request-wide reusable prefix token floor is subtracted from the total.
-// Missing tokens are treated as 0 (unknown).
+// Missing prompt tokens are treated as zero by default. With
+// neutralOnMissingPrompt, a missing count does not affect range eligibility
+// or favor one valid range over another.
 type ContextLengthAware struct {
 	// typedName defines the plugin typed name
 	typedName plugin.TypedName
 	// labelName defines the name of the label to be checked
 	labelName string
 	// enableFiltering indicates whether filtering is enabled
-	enableFiltering bool
+	enableFiltering        bool
+	neutralOnMissingPrompt bool
 	// includeMaxOutputTokens adds the request's output token cap to the context length.
 	includeMaxOutputTokens bool
 	// reusableTokensProducerName enables cache subtraction when non-empty.
@@ -191,7 +207,8 @@ func (p *ContextLengthAware) Filter(ctx context.Context, request *scheduling.Inf
 
 	logger := log.FromContext(ctx).WithName("ContextLengthAware.Filter")
 	contextLength := p.getContextLength(request)
-	logger.V(logging.TRACE).Info("Filtering endpoints by context length", "contextLength", contextLength)
+	neutral := p.useNeutralMissingPromptPolicy(request)
+	logger.V(logging.TRACE).Info("Filtering endpoints by context length", "contextLength", contextLength, "neutral", neutral)
 
 	filteredEndpoints := []scheduling.Endpoint{}
 
@@ -216,7 +233,7 @@ func (p *ContextLengthAware) Filter(ctx context.Context, request *scheduling.Inf
 			continue
 		}
 
-		if contextLength >= r.min && contextLength <= r.max {
+		if neutral || (contextLength >= r.min && contextLength <= r.max) {
 			filteredEndpoints = append(filteredEndpoints, endpoint)
 		}
 	}
@@ -231,7 +248,8 @@ func (p *ContextLengthAware) Filter(ctx context.Context, request *scheduling.Inf
 func (p *ContextLengthAware) Score(ctx context.Context, request *scheduling.InferenceRequest, endpoints []scheduling.Endpoint) map[scheduling.Endpoint]float64 {
 	logger := log.FromContext(ctx).WithName("ContextLengthAware.Score")
 	contextLength := p.getContextLength(request)
-	logger.V(logging.TRACE).Info("Scoring endpoints by context length", "contextLength", contextLength)
+	neutral := p.useNeutralMissingPromptPolicy(request)
+	logger.V(logging.TRACE).Info("Scoring endpoints by context length", "contextLength", contextLength, "neutral", neutral)
 
 	scoredEndpoints := make(map[scheduling.Endpoint]float64)
 
@@ -256,8 +274,11 @@ func (p *ContextLengthAware) Score(ctx context.Context, request *scheduling.Infe
 			continue
 		}
 
-		score := calculateRangeScore(contextLength, r)
-		scoredEndpoints[endpoint] = score
+		if neutral {
+			scoredEndpoints[endpoint] = 0.5
+		} else {
+			scoredEndpoints[endpoint] = calculateRangeScore(contextLength, r)
+		}
 	}
 
 	logger.V(logging.TRACE).Info("Scored endpoints", "scores", scoredEndpoints)
@@ -267,6 +288,10 @@ func (p *ContextLengthAware) Score(ctx context.Context, request *scheduling.Infe
 // Category returns the preference the scorer applies when scoring candidate endpoints.
 func (p *ContextLengthAware) Category() scheduling.ScorerCategory {
 	return scheduling.Affinity
+}
+
+func (p *ContextLengthAware) useNeutralMissingPromptPolicy(request *scheduling.InferenceRequest) bool {
+	return p.neutralOnMissingPrompt && (request == nil || request.Body == nil || request.Body.TokenizedRequest == nil)
 }
 
 // getContextLength returns the context length described on ContextLengthAware.

@@ -46,6 +46,10 @@ metadata:
   request's output token cap to the routing length. See
   [Output token reservation](#output-token-reservation). Cannot be combined
   with `reusableTokensProducerName`.
+- `neutralOnMissingPrompt` (bool, optional, default: `false`): Use
+  [neutral routing when prompt tokens are missing](#missing-prompt-count).
+  Requires the default `label`, an empty `reusableTokensProducerName`, and
+  `includeMaxOutputTokens: false`.
 
 **Configuration Example:**
 ```yaml
@@ -80,6 +84,18 @@ name-bound attribute from that `p2p-source-producer`. Missing request data at
 runtime leaves the total prompt length unchanged. This includes requests for
 which the producer finds no pullable source. The default configuration does
 not consume this attribute.
+
+#### Missing Prompt Count
+
+With `neutralOnMissingPrompt: true`, if no tokenized request is available,
+the filter keeps every pod with a valid range and the scorer gives each of
+those pods `0.5`, even when filtering is off. Pods with no range label or
+with a malformed range label are handled as usual.
+
+Risk: the prompt length is unknown, so a pod kept by this policy may be too
+small for the request. With the setting off, which is the default, a missing
+prompt count is treated as zero, and turning the setting off restores that
+behavior. A known zero count follows the normal range checks in either mode.
 
 #### Output Token Reservation
 
