@@ -91,7 +91,7 @@ func (c *familyCache) add(key uint64, entry cachedFamily) {
 	size := entry.memoryBytes()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries.Remove(key) // Add would replace the entry without calling the eviction callback
+	// c.entries.Remove(key) // Add would replace the entry without calling the eviction callback
 	c.entries.Add(key, entry)
 	c.bytes += size
 	for c.bytes > familyCacheBytes {
