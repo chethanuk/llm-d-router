@@ -371,6 +371,7 @@ type ScopeBuffer struct {
 
 // ReserveInvocations allocates one scope per upcoming plugin invocation.
 // Each slot is used once because a scoped request can outlive the plugin call.
+// A retained scoped request keeps the entire batch of scopes alive.
 func (b *ScopeBuffer) ReserveInvocations(count int) {
 	if count > 1 {
 		b.scopes = make([]invocationScope, count)

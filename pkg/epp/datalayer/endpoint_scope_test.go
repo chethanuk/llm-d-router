@@ -476,6 +476,7 @@ func TestScopeBuffer_ReservedInvocationsKeepIndependentScopes(t *testing.T) {
 	logger := logr.Discard()
 
 	previous, previousEndpoints, previousViolations := buffer.ScopeInvocation(logger, "Scorer", first, request, endpoints)
+	// Copy the wrapper because the next call overwrites the buffer-owned wrapper.
 	previousEndpoint := *previousEndpoints[0].(*ScopedEndpoint)
 	current, _, currentViolations := buffer.ScopeInvocation(logger, "Scorer", second, request, endpoints)
 	current.PutAttribute(undeclaredKey, "second")

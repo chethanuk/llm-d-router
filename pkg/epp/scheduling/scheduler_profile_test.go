@@ -1378,9 +1378,14 @@ func TestSchedulerProfileRun_AllocationsWithTwoScorers(t *testing.T) {
 		result, err = profile.Run(ctx, request, candidates)
 	})
 	assert.NoError(t, err)
-	if assert.NotNil(t, result) && assert.Len(t, result.ScoredCandidates, 1) {
-		assert.Same(t, endpoint, result.ScoredCandidates[0].Endpoint)
-		assert.Equal(t, float64(1), result.ScoredCandidates[0].Score)
+	if assert.NotNil(t, result) {
+		if assert.Len(t, result.TargetEndpoints, 1) {
+			assert.Same(t, endpoint, result.TargetEndpoints[0])
+		}
+		if assert.Len(t, result.ScoredCandidates, 1) {
+			assert.Same(t, endpoint, result.ScoredCandidates[0].Endpoint)
+			assert.Equal(t, float64(1), result.ScoredCandidates[0].Score)
+		}
 	}
 	assert.LessOrEqual(t, allocations, float64(31))
 }
