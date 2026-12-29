@@ -918,6 +918,7 @@ func TestContextLengthAwareMissingPromptPolicy(t *testing.T) {
 	}{
 		{"custom_label", `{"neutralOnMissingPrompt":true,"label":"custom-range"}`, "label"},
 		{"reusable_tokens", `{"neutralOnMissingPrompt":true,"reusableTokensProducerName":"p2p-source"}`, "reusableTokensProducerName"},
+		{"reusable_tokens_with_work_range", `{"neutralOnMissingPrompt":true,"label":"llm-d.ai/prefill-work-range","reusableTokensProducerName":"p2p-source"}`, "reusableTokensProducerName"},
 		{"output_reservation", `{"neutralOnMissingPrompt":true,"includeMaxOutputTokens":true}`, "includeMaxOutputTokens"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

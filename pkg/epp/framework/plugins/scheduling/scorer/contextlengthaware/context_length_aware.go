@@ -96,10 +96,10 @@ func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.
 	}
 	if parameters.NeutralOnMissingPrompt {
 		switch {
-		case parameters.Label != DefaultContextLengthLabel:
-			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt requires label %q", ContextLengthAwareType, DefaultContextLengthLabel)
 		case parameters.ReusableTokensProducerName != "":
 			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt cannot be combined with reusableTokensProducerName", ContextLengthAwareType)
+		case parameters.Label != DefaultContextLengthLabel:
+			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt requires label %q", ContextLengthAwareType, DefaultContextLengthLabel)
 		case parameters.IncludeMaxOutputTokens:
 			return nil, fmt.Errorf("invalid configuration for '%s' plugin: neutralOnMissingPrompt cannot be combined with includeMaxOutputTokens", ContextLengthAwareType)
 		}
