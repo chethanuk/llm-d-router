@@ -19,10 +19,12 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/attribute"
@@ -181,6 +183,14 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		// source when one was present, so a rejected source never reaches vLLM.
 		// The header value duplicates the body block, which is what is validated.
 		kvCacheSource := strings.TrimSpace(routing.TakeRoutingHeaderValue(r.Header, routing.KVCacheSourceHeader))
+		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
+		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
+		// Decoded after the allowlist checks and before the first body reader.
+		// An unknown replica with no other stage is refused with the body unread.
+		bodyUnused := unknownReplica && prefillHostPort == "" && kvCacheSource == "" && r.Header.Get(routing.EncoderEndpointsHeader) == ""
+		if requestPath == reqcommon.PathChatCompletions && !isGRPCRequest(r) && !bodyUnused && !decodeChatRequestBody(w, r) {
+			return
+		}
 		switch {
 		case kvCacheSource == "":
 		case !s.p2pPullAvailable():
@@ -317,8 +327,6 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		// branch below. A vLLM gRPC request whose frame was already read for a
 		// KV cache source is rebuilt without any client transfer params further
 		// down. An unknown data-parallel replica is refused without reading the body.
-		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
-		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
 		if !isGRPCRequest(r) && !unknownReplica {
 			var ok bool
 			if r, ok = s.decoderOnlyRequest(w, r, p2p, apiType); !ok {
@@ -357,6 +365,49 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			s.decoderProxy.ServeHTTP(w, r)
 		}
 	}
+}
+
+func decodeChatRequestBody(w http.ResponseWriter, r *http.Request) bool {
+	limit := int64(reqcommon.DefaultMaxGzipRequestBodySize)
+	body, err := reqcommon.ReadGzipRequestBody(r, limit, limit)
+	if body == nil && err == nil {
+		return true
+	}
+
+	// json.Valid accepts invalid UTF-8 inside strings.
+	if err == nil && (!utf8.Valid(body) || !json.Valid(body)) {
+		err = errInvalidJSON
+	}
+	if r.Context().Err() != nil {
+		return false
+	}
+	if err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("rejecting gzip request body", "error", err.Error())
+		var tooLarge *http.MaxBytesError
+		status, message := http.StatusBadRequest, "invalid gzip request body"
+		switch {
+		case errors.Is(err, reqcommon.ErrUnsupportedContentEncoding):
+			status, message = http.StatusUnsupportedMediaType, err.Error()
+		case errors.As(err, &tooLarge):
+			status, message = http.StatusRequestEntityTooLarge, "gzip request body exceeds size limit"
+		case errors.Is(err, errInvalidJSON):
+			message = errInvalidJSON.Error()
+		}
+		if writeErr := sendError(w, r, status, message); writeErr != nil {
+			log.FromContext(r.Context()).Error(writeErr, "failed to send error response to client")
+		}
+		return false
+	}
+
+	_ = r.Body.Close()
+	setRequestBody(r, body)
+	r.Header.Del(reqcommon.HeaderContentEncoding)
+	r.Header.Del("Content-Length")
+	r.Header.Del("Transfer-Encoding")
+	r.Header.Del("Trailer")
+	r.TransferEncoding = nil
+	r.Trailer = nil
+	return true
 }
 
 // denySSRF refuses the request: the client named a target outside the pool.
