@@ -91,7 +91,8 @@ says so in its own row.
 Label set `{model_name}` (the request's model).
 
 Recorded by the request handler. Requests that exit early because they are malformed (body-read
-error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
+error, unsupported content encoding (415), invalid gzip, 413, invalid JSON) count as `bad_request`
+with `model_name=unknown`.
 
 | Name | Type | Notes |
 |---|---|---|
@@ -99,7 +100,7 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `request_error_total` | Counter | Failed requests; adds label `error_code`. |
 | `request_duration_seconds` | Histogram | End-to-end request latency; `GeneralLatencyBuckets` (5 ms to 1 h). |
 | `request_ttft_seconds` | Histogram | Time to first token of a streamed request; `GeneralLatencyBuckets` (5 ms to 1 h). |
-| `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). |
+| `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). For gzip requests: the decoded size on success (after any field stripping), the wire bytes read on a read or decode failure, and the size limit plus one byte on a 413. |
 | `request_input_tokens` | Histogram | Prompt token count, recorded after the render step; `TokenCountBuckets` (1 to ~1 M). |
 | `request_running` | Gauge | Requests in flight. |
 | `body_fields_sanitized_total` | Counter | External text requests where the coordinator stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. Uses labels `component`, `route`, and `action`. |
