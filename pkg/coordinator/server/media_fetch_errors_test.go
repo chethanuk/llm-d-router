@@ -65,7 +65,7 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 		{"internal_server_error", http.StatusInternalServerError, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream5xx},
 		{"service_unavailable", http.StatusServiceUnavailable, http.StatusUnprocessableEntity, coordmetrics.ErrorCodeUpstream5xx},
 		{"connection_refused", 0, http.StatusBadGateway, ""},
-		{"cancelled", 0, http.StatusOK, ""},
+		{"cancelled", 0, 0, ""},
 		{"valid_image", http.StatusOK, http.StatusOK, ""},
 		{"render_rejection", http.StatusOK, http.StatusUnprocessableEntity, ""},
 		{"bad_url", 0, http.StatusBadRequest, ""},
@@ -150,7 +150,14 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body))
 			req.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			rec := httptest.NewRecorder()
-			srv.httpServer.Handler.ServeHTTP(rec, req)
+			if tc.name == "cancelled" {
+				// The drain middleware writes a default 200 on return.
+				// Check whether the inference handler itself wrote a response.
+				rec.Code = 0
+				srv.handleInference(rec, req)
+			} else {
+				srv.httpServer.Handler.ServeHTTP(rec, req)
+			}
 
 			require.Equal(t, tc.hostStatus != 0, fetched.Load(), "image host reached")
 			require.Equal(t, tc.hostStatus != 0 || tc.name == "connection_refused" || tc.name == "cancelled", dialed.Load(), "image dial attempted")
