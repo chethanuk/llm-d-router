@@ -106,7 +106,7 @@ To enable the step, add this block as the first entry under `steps:` in the coor
 | :---- | :---- | :---- |
 | `redis_url` | required | the Redis holding the async processor's queues |
 | `mode_header` | `x-llm-d-async-mode` | selects the serving mode per request |
-| `tenant_header` | `x-llm-d-tenant` | resolves the tenant (quota account, fairness id) |
+| `tenant_header` | `x-llm-d-tenant` | resolves the tenant (quota account, fairness id). Async requests, result fetches, and deletes return HTTP 400 for values longer than 128 bytes |
 | `timeout_header` | `x-llm-d-request-timeout-seconds` | per-request deadline for queued modes |
 | `routes` | none | selects queue and tier per (model, tenant), first match wins, empty fields match anything |
 | `default_queue` | `request-sortedset` | queue for requests matching no route |

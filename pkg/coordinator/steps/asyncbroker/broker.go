@@ -228,17 +228,11 @@ func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) err
 			"model is required")
 		return responded(http.StatusBadRequest, pipeline.ErrBadRequest)
 	}
-	// The result key joins tenant and id with ":", so a ":" in the tenant
-	// would alias another (tenant, id) pair's key and leak results across
-	// tenants. The request id is server-validated to alphanumerics and
-	// dashes, so it cannot collide.
 	tenant := reqCtx.OriginalHeaders.Get(s.cfg.TenantHeader)
 	if tenant == "" {
 		tenant = defaultAsyncTenant
 	}
-	if strings.Contains(tenant, ":") {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
-			fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
+	if !s.checkTenant(w, tenant) {
 		return responded(http.StatusBadRequest, pipeline.ErrBadRequest)
 	}
 

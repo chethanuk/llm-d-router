@@ -279,6 +279,18 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: "a:b"},
 			wantMsg: "must not contain",
 		},
+		{
+			name:    "tenant_exceeds_byte_limit",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "enqueue", defaultTenantHeader: strings.Repeat("a", 129)},
+			wantMsg: "must be at most 128 bytes",
+		},
+		{
+			name:    "multibyte_tenant_exceeds_byte_limit",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "passthrough", defaultTenantHeader: strings.Repeat("\u00e9", 65)},
+			wantMsg: "must be at most 128 bytes",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -924,6 +936,12 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 	rec = do(http.MethodDelete, "/v1/requests/ready-id", "team:a")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
+	longTenant := strings.Repeat("a", 129)
+	rec = do(http.MethodGet, "/v1/requests/ready-id", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = do(http.MethodDelete, "/v1/requests/ready-id", longTenant)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
 	// A stored result with a status outside the valid HTTP range answers 502
 	// instead of panicking in WriteHeader.
 	badRes, err := json.Marshal(api.ResultMessage{StatusCode: 42, Payload: `{}`})
@@ -955,6 +973,31 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 	rec = do(http.MethodGet, "/v1/requests/late-id", "team-a")
 	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
 	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
+}
+
+func TestAsyncBrokerTenantAtByteLimit(t *testing.T) {
+	step, _ := newAsyncTestStep(t, nil)
+	tenant := strings.Repeat("a", 128)
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+		defaultModeHeader:   "enqueue",
+		defaultTenantHeader: tenant,
+	})
+	require.ErrorIs(t, step.Execute(t.Context(), reqCtx), pipeline.ErrPipelineDone)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+
+	router := chi.NewRouter()
+	step.RegisterRoutes(router)
+	fetch := httptest.NewRequest(http.MethodGet, "/v1/requests/"+reqCtx.RequestID, nil)
+	fetch.Header.Set(defaultTenantHeader, tenant)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, fetch)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+
+	remove := httptest.NewRequest(http.MethodDelete, "/v1/requests/"+reqCtx.RequestID, nil)
+	remove.Header.Set(defaultTenantHeader, tenant)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, remove)
+	require.Equal(t, http.StatusNoContent, rec.Code)
 }
 
 func TestAsyncBrokerFetchGraceConfig(t *testing.T) {

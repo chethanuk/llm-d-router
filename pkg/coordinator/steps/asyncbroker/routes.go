@@ -56,14 +56,31 @@ func (s *Step) tenantOf(r *http.Request) string {
 	return defaultAsyncTenant
 }
 
+// maxTenantLen matches the request ID byte limit because both values appear in Redis keys.
+const maxTenantLen = 128
+
+func (s *Step) checkTenant(w http.ResponseWriter, tenant string) bool {
+	var message string
+	switch {
+	case len(tenant) > maxTenantLen:
+		message = fmt.Sprintf("%s must be at most %d bytes", s.cfg.TenantHeader, maxTenantLen)
+	// A colon separates the tenant from the request ID in Redis keys.
+	case strings.Contains(tenant, ":"):
+		message = fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":")
+	default:
+		return true
+	}
+
+	writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest, message)
+	return false
+}
+
 // checkFetchParams applies the enqueue path's tenant and id validation to
 // the fetch/delete routes, so the read side never composes a Redis key the
 // write side could not have produced. Writes the 400 itself and reports
 // whether the request may proceed.
 func (s *Step) checkFetchParams(w http.ResponseWriter, tenant, id string) bool {
-	if strings.Contains(tenant, ":") {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
-			fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
+	if !s.checkTenant(w, tenant) {
 		return false
 	}
 	if !reqcommon.ValidRequestID(id) {
