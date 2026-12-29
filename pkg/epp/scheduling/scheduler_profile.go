@@ -164,7 +164,7 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
 		}
 	}
-	// if we got here, there is at least one endpoint to score
+	scopeBuf.ReserveInvocations(len(p.scorers) + 1)
 	endpoints, storage := p.runScorerPlugins(ctx, logger, tracer, &scopeBuf, request, endpoints)
 
 	result := p.runPickerPlugin(ctx, logger, tracer, &scopeBuf, request, endpoints, storage)

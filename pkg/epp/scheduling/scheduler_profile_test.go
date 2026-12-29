@@ -1358,3 +1358,29 @@ func TestProfileFilterResults(t *testing.T) {
 		{Name: "guard", Removed: []fwkdl.ID{b}},
 	}, results)
 }
+
+func TestSchedulerProfileRun_AllocationsWithTwoScorers(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod"}}, &fwkdl.Metrics{}, nil)
+	candidates := []fwksched.Endpoint{endpoint}
+	first := &fixedScoresScorer{typedName: fwkplugin.TypedName{Type: "fixed", Name: "allocations-first"}, scores: map[string]float64{"pod": 0.25}}
+	second := &fixedScoresScorer{typedName: fwkplugin.TypedName{Type: "fixed", Name: "allocations-second"}, scores: map[string]float64{"pod": 0.75}}
+	picker := &fakePicker{typedName: fwkplugin.TypedName{Type: "fake-picker", Name: "allocations"}, selected: 1}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{first, second, picker})
+	profile := NewSchedulerProfile().
+		WithScorers(NewWeightedScorer(first, 1), NewWeightedScorer(second, 1)).
+		WithPicker(picker)
+	request := &fwksched.InferenceRequest{}
+	ctx := t.Context()
+
+	var result *fwksched.ProfileRunResult
+	var err error
+	allocations := testing.AllocsPerRun(100, func() {
+		result, err = profile.Run(ctx, request, candidates)
+	})
+	assert.NoError(t, err)
+	if assert.NotNil(t, result) && assert.Len(t, result.ScoredCandidates, 1) {
+		assert.Same(t, endpoint, result.ScoredCandidates[0].Endpoint)
+		assert.Equal(t, float64(1), result.ScoredCandidates[0].Score)
+	}
+	assert.LessOrEqual(t, allocations, float64(31))
+}
