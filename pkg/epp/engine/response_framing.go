@@ -358,8 +358,10 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	merged := usage.MessagesInput(*acc)
 	merged.Merge(usage.MessagesInput(src))
 	*acc = fwkrh.DisjointInputTokens(merged)
-	if prompt := merged.PromptTokens(); prompt > 0 {
-		dst.PromptTokens = prompt
+	dst.PromptTokens = merged.PromptTokens()
+	if dst.PromptTokens == 0 && merged != (usage.MessagesInput{}) {
+		dst.TotalTokens = 0
+		return
 	}
 	dst.TotalTokens, _ = usage.AddCounts(dst.PromptTokens, dst.CompletionTokens)
 }
