@@ -1002,7 +1002,7 @@ func (s *Step) mirrorRequest(
 			Member: entryKey,
 		})
 		if len(payload) <= maxMirrorPayloadBytes {
-			pipe.Set(metaCtx, mirrorPrimaryReqKey(entryKey), []byte(payload), pendingTTL)
+			pipe.Set(metaCtx, mirrorPrimaryReqKey(entryKey), payload, pendingTTL)
 		} else {
 			s.mirrors.logger.V(logutil.DEFAULT).Info("skipping primary enqueue prompt storage: payload exceeded cap",
 				"id", reqCtx.RequestID, "bytes", len(payload), "max_bytes", maxMirrorPayloadBytes)
