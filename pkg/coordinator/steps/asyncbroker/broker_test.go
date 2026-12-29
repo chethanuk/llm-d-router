@@ -286,6 +286,12 @@ func TestAsyncBrokerRejections(t *testing.T) {
 			wantMsg: "must be at most 128 bytes",
 		},
 		{
+			name:    "wait_tenant_exceeds_byte_limit",
+			body:    `{"model":"test-model"}`,
+			headers: map[string]string{defaultModeHeader: "wait", defaultTenantHeader: strings.Repeat("a", 129), defaultTimeoutHeader: "1"},
+			wantMsg: "must be at most 128 bytes",
+		},
+		{
 			name:    "multibyte_tenant_exceeds_byte_limit",
 			body:    `{"model":"test-model"}`,
 			headers: map[string]string{defaultModeHeader: "passthrough", defaultTenantHeader: strings.Repeat("\u00e9", 65)},
