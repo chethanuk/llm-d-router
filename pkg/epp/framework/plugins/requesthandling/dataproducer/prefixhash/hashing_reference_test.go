@@ -204,6 +204,36 @@ func TestGetBlockHashesRequestSeedMatchesReference(t *testing.T) {
 	}
 }
 
+func TestGetBlockHashesLongSaltCostDoesNotScaleWithPromptCount(t *testing.T) {
+	ctx := t.Context()
+	const promptCount = 64
+	prompts := make([]fwkrequest.PromptTokens, promptCount)
+	for i := range prompts {
+		prompts[i].TokenIDs = []uint32{1}
+	}
+	salt := strings.Repeat("s", 1<<20)
+
+	measure := func(prompts []fwkrequest.PromptTokens) int64 {
+		req := &fwksched.InferenceRequest{TargetModel: "model", Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: &fwkrequest.TokenizedRequest{CacheSalt: salt, Prompts: prompts},
+		}}
+		result := testing.Benchmark(func(b *testing.B) {
+			for b.Loop() {
+				GetBlockHashesWithPromptTokens(ctx, req, 1, 1)
+			}
+		})
+		return result.NsPerOp()
+	}
+
+	single, many := measure(prompts[:1]), measure(prompts)
+	// The large salt makes seed hashing dominate the cost of one-token
+	// prompts. Allow for block hashing and timing noise without accepting
+	// the roughly 64-fold increase from hashing the salt for every prompt.
+	if many > 8*single {
+		t.Errorf("hashing %d prompts took %d ns/op, want at most 8x the single-prompt cost of %d ns/op", promptCount, many, single)
+	}
+}
+
 func TestGetBlockHashesMultiModalSpansMatchReference(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
