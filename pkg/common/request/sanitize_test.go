@@ -374,16 +374,13 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 // vllm_xargs without kv_transfer_params. The check of such a request must not
 // decode those objects.
 func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
-	clean := map[string]any{
-		"token_ids":       json.RawMessage(`[1,2,3]`),
-		"vllm_xargs":      json.RawMessage(`{"k":"v"}`),
-		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
+	body := map[string]any{
+		FieldVLLMXArgs:      json.RawMessage(`{"label":"line\nbreak","path":"one\/two"}`),
+		FieldSamplingParams: json.RawMessage(`{"extra_args":{"label":"a\"b"}}`),
 	}
-
-	require.Nil(t, FindTransferParams(clean))
+	require.Nil(t, FindTransferParams(body))
 	require.Zero(t, testing.AllocsPerRun(100, func() {
-		_ = FindTransferParams(clean)
-		_ = FindExternalTextFields(clean)
+		FindTransferParams(body)
 	}))
 }
 
@@ -398,4 +395,94 @@ func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.Equal(t, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyStrip.Effective())
 	require.Equal(t, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyReject.Effective())
 	require.Equal(t, BodyFieldsSanitizationPolicyTrustCaller, BodyFieldsSanitizationPolicyTrustCaller.Effective())
+}
+
+func TestStripTransferParamsPreservesRawJSON(t *testing.T) {
+	tests := []struct {
+		name, field, input, output string
+		wantFields                 []string
+	}{
+		{
+			name: "duplicate_leaf", field: FieldVLLMXArgs,
+			input:      ` {"kv_transfer_params":{},"\u006bv_transfer_params":null,"n":9007199254740993} `,
+			output:     `{"n":9007199254740993}`,
+			wantFields: []string{"vllm_xargs.kv_transfer_params"},
+		},
+		{
+			name: "last_duplicate_container_has_transfer_fields", field: FieldSamplingParams,
+			input:  `{"extra_args":null,"extra\u005fargs":{"ec_transfer_params":{},"kv_transfer_params":{}},"vllm_xargs":{"kv_cache_report_mod\u0065":"full"}}`,
+			output: `{"extra_args":{},"vllm_xargs":{}}`,
+			wantFields: []string{
+				"sampling_params.extra_args.kv_transfer_params",
+				"sampling_params.extra_args.ec_transfer_params",
+				"sampling_params.vllm_xargs.kv_cache_report_mode",
+			},
+		},
+		{
+			name: "last_duplicate_container_is_clean", field: FieldSamplingParams,
+			input: ` {"extra_args":{"ec_transfer_params":{}},"extra\u005fargs":{"note":"clean"}} `,
+		},
+		{
+			name: "malformed_child", field: FieldSamplingParams,
+			input: `{"extra_args":{"kv_transfer_params":}}`,
+		},
+		{
+			name: "nested_values_are_outside_policy", field: FieldSamplingParams,
+			input: ` {"extra_args":{"keep":{"kv_transfer_params":1}},"vllm_xargs":[{"ec_transfer_params":2}]} `,
+		},
+		{
+			name: "untouched_child_keeps_duplicate_keys", field: FieldSamplingParams,
+			input:      `{"extra_args":{"kv_transfer_params":true},"vllm_xargs":{ "hint":1, "hint":2, "path":"one\/two" }}`,
+			output:     `{"extra_args":{},"vllm_xargs":{"hint":1,"hint":2,"path":"one\/two"}}`,
+			wantFields: []string{"sampling_params.extra_args.kv_transfer_params"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := map[string]any{tt.field: json.RawMessage(tt.input)}
+			require.Equal(t, tt.wantFields, FindTransferParams(body))
+			require.Equal(t, json.RawMessage(tt.input), body[tt.field])
+
+			want := tt.output
+			if want == "" {
+				want = tt.input
+			}
+			require.Equal(t, tt.wantFields, StripTransferParams(body))
+			require.Equal(t, json.RawMessage(want), body[tt.field])
+			require.Empty(t, FindTransferParams(body))
+		})
+	}
+}
+
+func BenchmarkNestedTransferParams(b *testing.B) {
+	const clean = `{"max_tokens":24,"extra_args":{"session_id":"abc"},"vllm_xargs":{"q":1}}`
+	const escaped = `{"max_tokens":24,"extra_args":{"session_id":"abc\/def"},"vllm_xargs":{"q":"r\ns"}}`
+	const unicode = `{"extra_args":{"session_id":"a\u0062c"},"vllm_xargs":{"q":1}}`
+	const dirty = `{"extra_args":{"kv_transfer_params":{},"session_id":"abc","ec_transfer_params":{}},"vllm_xargs":{"kv_cache_report_mode":"full","q":1}}`
+	const dirtyTop = `{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full","q":1}`
+	const keyInValue = `{"extra_args":{"session_id":"ec_transfer_params"},"vllm_xargs":{"q":1}}`
+
+	tests := []struct {
+		name, field, raw string
+		sanitize         func(map[string]any) []string
+	}{
+		{"find_clean", FieldSamplingParams, clean, FindTransferParams},
+		{"find_clean_escaped", FieldSamplingParams, escaped, FindTransferParams},
+		{"find_clean_unicode", FieldSamplingParams, unicode, FindTransferParams},
+		{"find_dirty", FieldSamplingParams, dirty, FindTransferParams},
+		{"strip_dirty", FieldSamplingParams, dirty, StripTransferParams},
+		{"strip_dirty_top_level", FieldVLLMXArgs, dirtyTop, StripTransferParams},
+		{"strip_clean_key_in_value", FieldSamplingParams, keyInValue, StripTransferParams},
+	}
+	for _, tt := range tests {
+		b.Run(tt.name, func(b *testing.B) {
+			var input any = json.RawMessage(tt.raw)
+			body := map[string]any{tt.field: input}
+			b.ReportAllocs()
+			for b.Loop() {
+				body[tt.field] = input
+				tt.sanitize(body)
+			}
+		})
+	}
 }

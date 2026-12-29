@@ -79,8 +79,8 @@ const (
 // bootstrap_room at the top level and pulls the KV blocks of that room from
 // that host and port. routed_dp_rank and disagg_prefill_dp_rank name the
 // data-parallel rank a request leg runs on.
-// FindExternalTextFields and StripExternalTextFields also cover the copies of
-// the transfer fields in nestedTransferParams.
+// FindExternalTextFields and StripExternalTextFields also cover nested copies of
+// the transfer fields.
 var ExternalTextRouteSanitizedFields = []string{
 	FieldPromptTokenIDs,
 	FieldPromptRenderFingerprint,
@@ -120,100 +120,137 @@ var SGLangOverrideHeaderKeys = []string{
 	SGLangOverrideDisaggPrefillDPRankHeaderKey,
 }
 
-// nestedTransferParams lists router-owned keys inside nested vLLM extra-arg
-// maps. The vLLM engine reads kv_transfer_params, ec_transfer_params, and
-// kv_cache_report_mode from SamplingParams.extra_args. A client writes that
-// map as sampling_params.extra_args on /inference/v1/generate. vllm-rs also
-// accepts the name vllm_xargs there, and accepts any JSON value in the
-// top-level vllm_xargs of the OpenAI routes. Client-supplied
-// kv_cache_report_mode=full causes vLLM to re-announce cached blocks, which
-// inflates eventDedupFilter reference counts and retains evicted blocks in the
-// prefix-cache index.
-var nestedTransferParams = []struct {
-	parents []string
-	key     string
-	name    string
+// transferObject identifies the three extra-argument objects vLLM can read.
+type transferObject int
+
+const (
+	topLevelXArgs transferObject = iota
+	samplingExtraArgs
+	samplingXArgs
+)
+
+// Client kv_cache_report_mode=full makes vLLM re-announce cached blocks,
+// retaining evicted blocks in the prefix-cache index.
+var nestedTransferFields = [...]struct {
+	key   string
+	names [3]string
 }{
-	{parents: []string{FieldVLLMXArgs}, key: FieldKVTransferParams, name: "vllm_xargs.kv_transfer_params"},
-	{parents: []string{FieldVLLMXArgs}, key: FieldECTransferParams, name: "vllm_xargs.ec_transfer_params"},
-	{parents: []string{FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "vllm_xargs.kv_cache_report_mode"},
-	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldKVTransferParams, name: "sampling_params.extra_args.kv_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldECTransferParams, name: "sampling_params.extra_args.ec_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldExtraArgs}, key: FieldKVCacheReportMode, name: "sampling_params.extra_args.kv_cache_report_mode"},
-	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVTransferParams, name: "sampling_params.vllm_xargs.kv_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldECTransferParams, name: "sampling_params.vllm_xargs.ec_transfer_params"},
-	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "sampling_params.vllm_xargs.kv_cache_report_mode"},
+	{FieldKVTransferParams, [3]string{
+		"vllm_xargs.kv_transfer_params",
+		"sampling_params.extra_args.kv_transfer_params",
+		"sampling_params.vllm_xargs.kv_transfer_params",
+	}},
+	{FieldECTransferParams, [3]string{
+		"vllm_xargs.ec_transfer_params",
+		"sampling_params.extra_args.ec_transfer_params",
+		"sampling_params.vllm_xargs.ec_transfer_params",
+	}},
+	{FieldKVCacheReportMode, [3]string{
+		"vllm_xargs.kv_cache_report_mode",
+		"sampling_params.extra_args.kv_cache_report_mode",
+		"sampling_params.vllm_xargs.kv_cache_report_mode",
+	}},
 }
 
-// nestedKey reports whether the object at path parents inside value holds key.
-// With strip it also returns value without key. An object is a decoded
-// map[string]any, which is edited in place, or a json.RawMessage, which is
-// encoded again. Any other value holds no key.
-func nestedKey(value any, parents []string, key string, strip bool) (any, bool) {
-	switch obj := value.(type) {
+func mayContainTransferField(raw json.RawMessage) bool {
+	// Only Unicode escapes can spell any part of these keys.
+	if bytes.Contains(raw, []byte(`\u`)) {
+		return true
+	}
+	for _, field := range nestedTransferFields {
+		if bytes.Contains(raw, []byte(field.key)) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeTransferObject(raw json.RawMessage) map[string]json.RawMessage {
+	if !mayContainTransferField(raw) {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+type transferSanitizer struct {
+	strip bool
+	names []string
+}
+
+func collectTransferFields[T any](s *transferSanitizer, obj map[string]T, scope transferObject) {
+	for _, field := range nestedTransferFields {
+		if _, ok := obj[field.key]; ok {
+			s.names = append(s.names, field.names[scope])
+			if s.strip {
+				delete(obj, field.key)
+			}
+		}
+	}
+}
+
+func (s *transferSanitizer) rawFields(raw json.RawMessage, scope transferObject) json.RawMessage {
+	obj := decodeTransferObject(raw)
+	if obj == nil {
+		return raw
+	}
+	start := len(s.names)
+	collectTransferFields(s, obj, scope)
+	if s.strip && len(s.names) != start {
+		encoded, _ := json.Marshal(obj) // The values came from valid JSON.
+		return encoded
+	}
+	return raw
+}
+
+func (s *transferSanitizer) fields(parent map[string]any, key string, scope transferObject) {
+	switch obj := parent[key].(type) {
 	case map[string]any:
-		if len(parents) == 0 {
-			if _, ok := obj[key]; !ok {
-				return value, false
-			}
-			if strip {
-				delete(obj, key)
-			}
-			return value, true
-		}
-		child, found := nestedKey(obj[parents[0]], parents[1:], key, strip)
-		if found && strip {
-			obj[parents[0]] = child
-		}
-		return value, found
+		collectTransferFields(s, obj, scope)
 	case json.RawMessage:
-		// A key that is not written literally has an escape, and an escape
-		// has a backslash. An object without both cannot hold key, so most
-		// requests skip the decoding.
-		if !bytes.Contains(obj, []byte(key)) && bytes.IndexByte(obj, '\\') < 0 {
-			return value, false
+		start := len(s.names)
+		result := s.rawFields(obj, scope)
+		if s.strip && len(s.names) != start {
+			parent[key] = result
 		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(obj, &fields) != nil || fields == nil {
-			return value, false
-		}
-		if len(parents) == 0 {
-			if _, ok := fields[key]; !ok {
-				return value, false
-			}
-			delete(fields, key)
-		} else {
-			child, found := nestedKey(fields[parents[0]], parents[1:], key, strip)
-			if !found {
-				return value, false
-			}
-			fields[parents[0]], _ = child.(json.RawMessage)
-		}
-		// The fields come from valid JSON, so the encoding cannot fail. A nil
-		// result would encode as null, which also removes the key. Without
-		// strip, the caller does not use the encoded object.
-		encoded, _ := json.Marshal(fields)
-		return json.RawMessage(encoded), true
-	default:
-		return value, false
 	}
 }
 
-// nestedTransferParamsIn returns the names of the nestedTransferParams copies
-// in body, and deletes them when strip is true.
 func nestedTransferParamsIn(body map[string]any, strip bool) []string {
-	var found []string
-	for _, field := range nestedTransferParams {
-		if _, ok := nestedKey(body, field.parents, field.key, strip); ok {
-			found = append(found, field.name)
+	s := transferSanitizer{strip: strip}
+	s.fields(body, FieldVLLMXArgs, topLevelXArgs)
+	switch sampling := body[FieldSamplingParams].(type) {
+	case map[string]any:
+		s.fields(sampling, FieldExtraArgs, samplingExtraArgs)
+		s.fields(sampling, FieldVLLMXArgs, samplingXArgs)
+	case json.RawMessage:
+		obj := decodeTransferObject(sampling)
+		if obj == nil {
+			break
+		}
+		start := len(s.names)
+		extraArgs := s.rawFields(obj[FieldExtraArgs], samplingExtraArgs)
+		xargs := s.rawFields(obj[FieldVLLMXArgs], samplingXArgs)
+		if s.strip && len(s.names) != start {
+			// A missing child has no raw bytes and must stay absent.
+			if extraArgs != nil {
+				obj[FieldExtraArgs] = extraArgs
+			}
+			if xargs != nil {
+				obj[FieldVLLMXArgs] = xargs
+			}
+			encoded, _ := json.Marshal(obj) // The values came from valid JSON.
+			body[FieldSamplingParams] = json.RawMessage(encoded)
 		}
 	}
-	return found
+	return s.names
 }
 
 // FindTransferParams returns the names of the client copies of the
-// transferParams in body: the top-level fields and the nestedTransferParams
-// copies. Returns nil when none are present.
+// transferParams in body: the top-level fields and their nested copies. Returns nil when none are present.
 func FindTransferParams(body map[string]any) []string {
 	var found []string
 	for _, field := range transferParams {
@@ -289,7 +326,7 @@ func IsExternalTextRoute(apiType APIType, completionsPrompt any) bool {
 
 // FindExternalTextFields returns the names of any forbidden external text-route
 // fields present in body: the ExternalTextRouteSanitizedFields in their order,
-// then the nestedTransferParams copies. Returns nil when none are present.
+// then the nested copies. Returns nil when none are present.
 func FindExternalTextFields(body map[string]any) []string {
 	var found []string
 	for _, field := range ExternalTextRouteSanitizedFields {
