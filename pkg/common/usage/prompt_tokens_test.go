@@ -25,6 +25,12 @@ import (
 	"testing"
 )
 
+func TestAddCounts(t *testing.T) {
+	if sum, ok := AddCounts(5, -1); sum != 0 || ok {
+		t.Errorf("AddCounts(5, -1) = (%d, %t), want (0, false)", sum, ok)
+	}
+}
+
 func TestPromptTokens(t *testing.T) {
 	tests := []struct {
 		name  string

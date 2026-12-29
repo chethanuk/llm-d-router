@@ -268,6 +268,8 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 		{"negative_salvaged_sample", small + strings.Replace(big, `"completion_tokens":5`, `"completion_tokens":-7`, 1), 3, 13},
 		{"negative_indexed_sample", strings.Replace(small, `"completion_tokens":3`, `"completion_tokens":-7`, 1) + big, 5, 15},
 		{"sample_total_overflow", huge, math.MaxInt, 0},
+		{"overflow_then_oversized_sample", huge + huge + big0, 0, 0},
+		{"overflow_then_indexed_sample", huge + huge + small, 0, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
