@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
@@ -178,6 +179,9 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		{"more_hashes_than_token_blocks", func(s *vllmpb.BlockStored) {
 			s.BlockHashes = append(s.BlockHashes, s.BlockHashes[0])
 		}, "token_ids"},
+		{"bad_lookahead_count", func(s *vllmpb.BlockStored) {
+			s.LookaheadTokenIds = []*vllmpb.TokenIds{{Ids: []uint32{3}}, {Ids: []uint32{4}}}
+		}, "lookahead_token_ids"},
 		{"bad_extra_key_count", func(s *vllmpb.BlockStored) { s.ExtraKeys = []*vllmpb.BlockExtraKeys{{}, {}} }, "extra_keys"},
 		{"missing_extra_key_value", func(s *vllmpb.BlockStored) {
 			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{{}}}}
@@ -229,6 +233,17 @@ func TestVLLMGRPCRejectsMissingBatchOrEvent(t *testing.T) {
 	}
 }
 
+func TestVLLMGRPCSkipsUnknownVariant(t *testing.T) {
+	unknown := &vllmpb.KvCacheEvent{}
+	wire := protowire.AppendTag(nil, 15, protowire.BytesType)
+	require.NoError(t, proto.Unmarshal(protowire.AppendBytes(wire, nil), unknown))
+	seq, batch, err := grpcBatchParser(t).ParseGRPCResponse(grpcBatchResponse(grpcClearEvent(), unknown))
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), seq)
+	require.Equal(t, []kvevents.GenericEvent{&kvevents.AllBlocksClearedEvent{}}, batch.Events)
+	require.Equal(t, []string{"unknown_protobuf_variant"}, batch.SkippedTags)
+}
+
 func FuzzVLLMGRPCBatch(f *testing.F) {
 	valid, err := proto.Marshal(grpcBatchResponse(grpcClearEvent()))
 	require.NoError(f, err)
@@ -254,6 +269,6 @@ func FuzzVLLMGRPCBatch(f *testing.F) {
 		}
 		require.NotNil(t, response.GetBatch())
 		require.Equal(t, response.GetBatch().GetSequenceNumber(), sequence)
-		require.Len(t, batch.Events, len(response.GetBatch().GetEvents()))
+		require.Len(t, batch.Events, len(response.GetBatch().GetEvents())-len(batch.SkippedTags))
 	})
 }

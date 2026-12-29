@@ -30,15 +30,24 @@ import (
 type SubscriberManager struct {
 	pool         *Pool
 	subscribers  map[string]*subscriberEntry
+	grpcStreams  map[grpcStreamKey]*subscriberEntry
+	grpcOwners   map[string]*subscriberEntry
 	lookups      map[string]context.CancelFunc
 	replayTimers replayTimers
 	mu           sync.RWMutex
+}
+
+// source includes the requested routing rank for rank-multiplexed listeners.
+// Without a routing rank, discovery requires a single advertised source.
+type grpcStreamKey struct {
+	source, address string
 }
 
 // subscriberEntry represents a single subscriber and its cancellation.
 type subscriberEntry struct {
 	subscriber       *zmqSubscriber
 	grpc             *grpcSubscriber
+	owners           map[string]struct{}
 	cancel           context.CancelFunc
 	endpoint         string
 	sourceEndpoint   string
@@ -53,6 +62,8 @@ func NewSubscriberManager(pool *Pool) *SubscriberManager {
 	return &SubscriberManager{
 		pool:         pool,
 		subscribers:  make(map[string]*subscriberEntry),
+		grpcStreams:  make(map[grpcStreamKey]*subscriberEntry),
+		grpcOwners:   make(map[string]*subscriberEntry),
 		lookups:      make(map[string]context.CancelFunc),
 		replayTimers: (replayTimers{}).withDefaults(),
 	}
@@ -122,7 +133,8 @@ func (sm *SubscriberManager) EnsureSubscriber(
 		endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 }
 
-// EnsureGRPCSubscriber starts at most one serving stream per discovered endpoint.
+// EnsureGRPCSubscriber shares a serving stream among endpoint IDs with the same
+// source and address. ctx must be the manager's lifetime, not an endpoint's.
 func (sm *SubscriberManager) EnsureGRPCSubscriber(
 	ctx context.Context, key, source, address string, discover DiscoverGRPCSource,
 ) error {
@@ -133,41 +145,47 @@ func (sm *SubscriberManager) EnsureGRPCSubscriber(
 		return err
 	}
 	sm.cancelLookupLocked(key)
-	if entry := sm.subscribers[key]; entry != nil && entry.grpc != nil &&
-		entry.sourceEndpoint == source && entry.endpoint == address {
-		select {
-		case <-entry.done:
-			// A terminal stream error stopped this subscriber. Replace it on this update.
-		default:
-			return nil
-		}
-	}
 	decoder, ok := sm.pool.adapter.(grpcBatchDecoder)
 	if !ok {
 		return errors.New("KV event adapter does not support protobuf streaming")
 	}
-	if entry := sm.subscribers[key]; entry != nil {
-		sm.retireSubscriber(entry)
-		defer cleanupSubscriberMetrics(entry)
+	streamKey := grpcStreamKey{source, address}
+	if existing := sm.grpcStreams[streamKey]; existing != nil {
+		if sm.grpcOwners[key] != existing {
+			sm.removeSubscriberLocked(ctx, key)
+			existing.owners[key] = struct{}{}
+			sm.grpcOwners[key] = existing
+		}
+		return nil
 	}
+	// Keep the series alive when an endpoint moves to a new stream.
+	subMetrics := metrics.RetainSubscriberMetrics(key)
+	sm.removeSubscriberLocked(ctx, key)
 	subCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	subMetrics := metrics.RetainSubscriberMetrics(key)
 	subscriber := &grpcSubscriber{
 		pool: sm.pool, decoder: decoder, discover: discover, key: key,
 		source: source, address: address, metrics: subMetrics,
 	}
-	sm.subscribers[key] = &subscriberEntry{
+	entry := &subscriberEntry{
 		grpc: subscriber, cancel: cancel, endpoint: address, sourceEndpoint: source,
+		owners:         map[string]struct{}{key: {}},
 		releaseMetrics: subMetrics.Release, done: done,
 	}
-	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
+	sm.grpcStreams[streamKey] = entry
+	sm.grpcOwners[key] = entry
+	sm.updateActiveLocked()
 	if sm.pool.consumer != nil {
 		sm.pool.dispatch(&RawMessage{SourceEndpoint: source, reset: true})
 	}
 	go func() {
 		defer close(done)
 		subscriber.run(subCtx)
+		sm.mu.Lock()
+		defer sm.mu.Unlock()
+		if sm.grpcStreams[streamKey] == entry {
+			sm.removeGRPCStreamLocked(streamKey, entry)
+		}
 	}()
 	return nil
 }
@@ -180,9 +198,12 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 ) error {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
+	if sm.grpcOwners[podIdentifier] != nil {
+		sm.removeSubscriberLocked(ctx, podIdentifier)
+	}
 	// Check if subscriber already exists
 	if entry, exists := sm.subscribers[podIdentifier]; exists {
-		if entry.grpc == nil && entry.endpoint == endpoint && entry.sourceEndpoint == sourceEndpoint &&
+		if entry.endpoint == endpoint && entry.sourceEndpoint == sourceEndpoint &&
 			entry.snapshotEndpoint == snapshotEndpoint {
 			// Subscriber already exists with the same endpoint, nothing to do
 			log.FromContext(ctx).V(logging.TRACE).Info("Subscriber already exists", "podIdentifier", podIdentifier, "endpoint", endpoint)
@@ -202,7 +223,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 		// Register the replacement before releasing the retired receiver's metrics.
 		defer cleanupSubscriberMetrics(entry)
 		if err := ctx.Err(); err != nil {
-			metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
+			sm.updateActiveLocked()
 			return err
 		}
 	}
@@ -236,7 +257,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 		releaseMetrics:   subscriberMetrics.Release,
 		done:             done,
 	}
-	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
+	sm.updateActiveLocked()
 
 	debugLogger.Info("Subscriber created and started", "podIdentifier", podIdentifier, "endpoint", endpoint)
 	return nil
@@ -255,6 +276,14 @@ func (sm *SubscriberManager) RemoveSubscriber(ctx context.Context, podIdentifier
 func (sm *SubscriberManager) removeSubscriberLocked(
 	ctx context.Context, podIdentifier string,
 ) bool {
+	if entry := sm.grpcOwners[podIdentifier]; entry != nil {
+		delete(sm.grpcOwners, podIdentifier)
+		delete(entry.owners, podIdentifier)
+		if len(entry.owners) == 0 {
+			sm.removeGRPCStreamLocked(grpcStreamKey{entry.sourceEndpoint, entry.endpoint}, entry)
+		}
+		return true
+	}
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
 	entry, exists := sm.subscribers[podIdentifier]
@@ -266,9 +295,23 @@ func (sm *SubscriberManager) removeSubscriberLocked(
 	debugLogger.Info("Removing subscriber", "podIdentifier", podIdentifier, "endpoint", entry.endpoint)
 	sm.retireSubscriber(entry)
 	delete(sm.subscribers, podIdentifier)
-	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
+	sm.updateActiveLocked()
 	cleanupSubscriberMetrics(entry)
 	return true
+}
+
+func (sm *SubscriberManager) removeGRPCStreamLocked(key grpcStreamKey, entry *subscriberEntry) {
+	delete(sm.grpcStreams, key)
+	for id := range entry.owners {
+		delete(sm.grpcOwners, id)
+	}
+	sm.retireSubscriber(entry)
+	sm.updateActiveLocked()
+	cleanupSubscriberMetrics(entry)
+}
+
+func (sm *SubscriberManager) updateActiveLocked() {
+	metrics.SubscriberActive.Set(float64(len(sm.subscribers) + len(sm.grpcStreams)))
 }
 
 // RequestResync asks the subscribers of a serving endpoint to reset its
@@ -279,7 +322,7 @@ func (sm *SubscriberManager) RequestResync(sourceEndpoint string) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	for _, entry := range sm.subscribers {
-		if entry.subscriber != nil && entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
+		if entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
 			entry.subscriber.resync.Store(true)
 		}
 	}
@@ -292,6 +335,14 @@ func (sm *SubscriberManager) retireSubscriber(entry *subscriberEntry) {
 	resetSource := entry.sourceEndpoint != ""
 	if resetSource {
 		for _, other := range sm.subscribers {
+			if other != entry && other.sourceEndpoint == entry.sourceEndpoint {
+				resetSource = false
+				break
+			}
+		}
+	}
+	if resetSource {
+		for _, other := range sm.grpcStreams {
 			if other != entry && other.sourceEndpoint == entry.sourceEndpoint {
 				resetSource = false
 				break
@@ -324,16 +375,23 @@ func (sm *SubscriberManager) Shutdown(ctx context.Context) {
 	for key := range sm.lookups {
 		sm.cancelLookupLocked(key)
 	}
-	dones := make([]chan struct{}, 0, len(sm.subscribers))
+	dones := make([]chan struct{}, 0, len(sm.subscribers)+len(sm.grpcStreams))
 	for podIdentifier, entry := range sm.subscribers {
 		debugLogger.Info("Shutting down subscriber", "podIdentifier", podIdentifier)
 		entry.cancel()
 		cleanupSubscriberMetrics(entry)
 		dones = append(dones, entry.done)
 	}
+	for _, entry := range sm.grpcStreams {
+		entry.cancel()
+		cleanupSubscriberMetrics(entry)
+		dones = append(dones, entry.done)
+	}
 
 	sm.subscribers = make(map[string]*subscriberEntry)
-	metrics.SubscriberActive.Set(0)
+	clear(sm.grpcStreams)
+	clear(sm.grpcOwners)
+	sm.updateActiveLocked()
 	sm.mu.Unlock()
 
 	for _, done := range dones {
@@ -342,14 +400,25 @@ func (sm *SubscriberManager) Shutdown(ctx context.Context) {
 	debugLogger.Info("All subscribers shut down")
 }
 
-// GetActiveSubscribers returns the list of active pod identifiers and their endpoints.
+// GetActiveSubscribers reports one endpoint ID and address per managed subscriber.
 func (sm *SubscriberManager) GetActiveSubscribers() ([]string, []string) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 
-	identifiers := make([]string, 0, len(sm.subscribers))
-	endpoints := make([]string, 0, len(sm.subscribers))
+	n := len(sm.subscribers) + len(sm.grpcStreams)
+	identifiers := make([]string, 0, n)
+	endpoints := make([]string, 0, n)
 	for id, entry := range sm.subscribers {
+		identifiers = append(identifiers, id)
+		endpoints = append(endpoints, entry.endpoint)
+	}
+	for _, entry := range sm.grpcStreams {
+		var id string
+		for owner := range entry.owners {
+			if id == "" || owner < id {
+				id = owner
+			}
+		}
 		identifiers = append(identifiers, id)
 		endpoints = append(endpoints, entry.endpoint)
 	}

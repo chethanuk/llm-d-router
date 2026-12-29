@@ -112,7 +112,7 @@ func (s *grpcSubscriber) run(ctx context.Context) {
 		}
 		logger.Error(err, "KV event stream ended")
 		switch status.Code(err) {
-		case codes.Unimplemented, codes.InvalidArgument, codes.FailedPrecondition, codes.PermissionDenied, codes.Unauthenticated:
+		case codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
 			return
 		case codes.ResourceExhausted:
 			s.metrics.RecordEventDropped("resource_exhausted")
@@ -136,7 +136,11 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 		return false, fmt.Errorf("discover KV event source: %w", err)
 	}
 	if s.discovered && (rank != s.rank || model != s.model) {
-		return false, status.Error(codes.FailedPrecondition, "KV event source rank or model changed")
+		// The old stream has stopped. Clear its state before opening the new one.
+		if !s.queue(ctx, &RawMessage{reset: true}, EventBatch{}) {
+			return false, ctx.Err()
+		}
+		s.last, s.hasLast = 0, false
 	}
 	s.rank, s.model, s.discovered = rank, model, true
 

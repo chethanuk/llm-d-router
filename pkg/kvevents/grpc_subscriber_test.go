@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -79,14 +80,22 @@ func TestEnsureGRPCSubscriberReplacesExitedStream(t *testing.T) {
 
 	manager := NewSubscriberManager(pool)
 	defer manager.Shutdown(t.Context())
+	attempts := make(chan struct{}, 2)
 	discover := func(context.Context, grpc.ClientConnInterface) (uint32, string, error) {
-		return 0, "", status.Error(codes.FailedPrecondition, "publisher disabled")
+		attempts <- struct{}{}
+		return 0, "", status.Error(codes.Unimplemented, "publisher unsupported")
 	}
 	const endpoint = "127.0.0.1:12345"
-	require.NoError(t, manager.EnsureGRPCSubscriber(t.Context(), "pod", endpoint, endpoint, discover))
-	exited := manager.subscribers["pod"]
-	<-exited.done
-
-	require.NoError(t, manager.EnsureGRPCSubscriber(t.Context(), "pod", endpoint, endpoint, discover))
-	require.NotSame(t, exited, manager.subscribers["pod"], "endpoint update must replace the exited subscriber")
+	for range 2 {
+		require.NoError(t, manager.EnsureGRPCSubscriber(t.Context(), "pod", endpoint, endpoint, discover))
+		select {
+		case <-attempts:
+		case <-time.After(3 * time.Second):
+			t.Fatal("subscriber did not start")
+		}
+		require.Eventually(t, func() bool {
+			ids, _ := manager.GetActiveSubscribers()
+			return len(ids) == 0
+		}, 3*time.Second, 10*time.Millisecond, "a terminal stream must not remain active")
+	}
 }

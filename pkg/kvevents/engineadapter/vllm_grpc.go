@@ -45,6 +45,10 @@ func (v *VLLMAdapter) ParseGRPCResponse(response *vllmpb.SubscribeKvEventsRespon
 		Events:           make([]kvevents.GenericEvent, 0, len(wire.Events)),
 	}
 	for i, event := range wire.Events {
+		if event != nil && event.GetEvent() == nil && len(event.ProtoReflect().GetUnknown()) > 0 {
+			batch.SkippedTags = append(batch.SkippedTags, "unknown_protobuf_variant")
+			continue
+		}
 		decoded, err := grpcKVEvent(event)
 		if err != nil {
 			return 0, kvevents.EventBatch{}, fmt.Errorf("event %d: %w", i, err)
@@ -148,8 +152,11 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 			}
 		}
 	}
-	if len(store.LookaheadTokenIds) > 0 {
-		fields.lookaheadTokenIDs = make([][]uint32, len(store.LookaheadTokenIds))
+	if n := len(store.LookaheadTokenIds); n > 0 {
+		if n != len(hashes) {
+			return nil, errors.New("lookahead_token_ids count does not match block_hashes")
+		}
+		fields.lookaheadTokenIDs = make([][]uint32, n)
 		for i, block := range store.LookaheadTokenIds {
 			fields.lookaheadTokenIDs[i] = block.GetIds()
 		}
