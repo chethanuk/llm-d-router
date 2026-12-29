@@ -45,6 +45,7 @@ const (
 	evalStoreTimeout           = 5 * time.Second
 	mirrorDrainTimeout         = 5 * time.Second
 	mirrorSubmitQueueSize      = 1024
+	mirrorSubmitMaxBytes       = 32 << 20
 	mirrorSubmitWorkers        = 4
 	evalWriteQueueSize         = 1024
 	evalWriteWorkers           = 2
@@ -252,6 +253,9 @@ type mirrorManager struct {
 	submitCh    chan mirrorSubmitJob
 	evalWriteCh chan evalWriteJob
 
+	submitMu   sync.Mutex
+	submitUsed int
+
 	stopOnce      sync.Once
 	bgCancel      context.CancelFunc
 	bgWG          sync.WaitGroup
@@ -367,7 +371,9 @@ func (m *mirrorManager) close() error {
 
 		// 2. Signal submit and eval-write workers to drain queued items,
 		// bounded by m.drainTimeout before cancelling in-flight worker ops.
+		m.submitMu.Lock()
 		close(m.draining)
+		m.submitMu.Unlock()
 		drained := make(chan struct{})
 		go func() {
 			m.workerWG.Wait()
@@ -383,6 +389,16 @@ func (m *mirrorManager) close() error {
 			<-drained
 		}
 		m.workerCancel()
+
+		// Workers can leave queued payloads behind when the drain deadline expires.
+		for len(m.submitCh) != 0 {
+			job := <-m.submitCh
+			m.releaseSubmitBytes(len(job.payload))
+			for range job.targets {
+				coordmetrics.DecMirrorInflight()
+				coordmetrics.IncMirrorRequests(job.model, string(job.mode), coordmetrics.MirrorStatusEnqueueError)
+			}
+		}
 
 		for _, t := range m.targets {
 			if err := t.rdb.Close(); err != nil {
@@ -429,8 +445,49 @@ func (m *mirrorManager) maxMetaDeadline(primaryTimeout time.Duration, targets []
 	return maxDeadline
 }
 
+func (m *mirrorManager) reserveSubmitBytes(size int) bool {
+	m.submitMu.Lock()
+	defer m.submitMu.Unlock()
+
+	select {
+	case <-m.draining:
+		return false
+	default:
+	}
+	if size > mirrorSubmitMaxBytes-m.submitUsed {
+		return false
+	}
+	m.submitUsed += size
+	return true
+}
+
+func (m *mirrorManager) releaseSubmitBytes(size int) {
+	m.submitMu.Lock()
+	m.submitUsed -= size
+	m.submitMu.Unlock()
+}
+
+// Serialize the send with shutdown so workers cannot exit ahead of a successful send.
+func (m *mirrorManager) enqueueSubmit(job mirrorSubmitJob) bool {
+	m.submitMu.Lock()
+	defer m.submitMu.Unlock()
+
+	select {
+	case <-m.draining:
+		return false
+	default:
+	}
+	select {
+	case m.submitCh <- job:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJob) {
 	defer func() {
+		m.releaseSubmitBytes(len(job.payload))
 		for range job.targets {
 			coordmetrics.DecMirrorInflight()
 		}
@@ -827,17 +884,6 @@ func parseEnvelopeID(eid string) (tenant, reqID string) {
 	return "", eid
 }
 
-func cloneRawPayload(reqCtx *pipeline.RequestContext) (json.RawMessage, error) {
-	if len(reqCtx.OriginalBody) > 0 {
-		return json.RawMessage(bytes.Clone(reqCtx.OriginalBody)), nil
-	}
-	raw, err := json.Marshal(reqCtx.Body)
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(raw), nil
-}
-
 // mirrorRequest samples configured shadow targets and enqueues an asynchronous
 // submit job without blocking on shadow Redis. When preEncodedPayload is
 // provided, it is reused directly instead of cloning reqCtx.OriginalBody. For
@@ -879,12 +925,13 @@ func (s *Step) mirrorRequest(
 		return "", false
 	}
 
-	var payload json.RawMessage
-	if len(preEncodedPayload) > 0 {
-		payload = json.RawMessage(preEncodedPayload)
-	} else {
+	payload := preEncodedPayload
+	copyOriginal := len(payload) == 0 && len(reqCtx.OriginalBody) != 0
+	if copyOriginal {
+		payload = reqCtx.OriginalBody
+	} else if len(payload) == 0 {
 		var err error
-		payload, err = cloneRawPayload(reqCtx)
+		payload, err = json.Marshal(reqCtx.Body)
 		if err != nil {
 			s.mirrors.logger.Error(err, "failed to encode shadow payload", "id", reqCtx.RequestID)
 			for range sampled {
@@ -892,6 +939,24 @@ func (s *Step) mirrorRequest(
 			}
 			return "", false
 		}
+	}
+
+	size := len(payload)
+	if !s.mirrors.reserveSubmitBytes(size) {
+		for range sampled {
+			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+		}
+		s.mirrors.logger.Error(errors.New("mirror submit byte budget unavailable"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
+		return "", false
+	}
+	enqueued := false
+	defer func() {
+		if !enqueued {
+			s.mirrors.releaseSubmitBytes(size)
+		}
+	}()
+	if copyOriginal {
+		payload = bytes.Clone(payload)
 	}
 
 	now := time.Now()
@@ -973,8 +1038,8 @@ func (s *Step) mirrorRequest(
 	for range sampled {
 		coordmetrics.IncMirrorInflight()
 	}
-	select {
-	case s.mirrors.submitCh <- job:
+	enqueued = s.mirrors.enqueueSubmit(job)
+	if enqueued {
 		if mode == asyncModeEnqueue {
 			return "", true
 		}
@@ -984,17 +1049,16 @@ func (s *Step) mirrorRequest(
 			return "", true
 		}
 		return string(payload), true
-	default:
-		if metaWritten {
-			s.mirrors.removePendingPrimary(ctx, entryKey)
-		}
-		for range sampled {
-			coordmetrics.DecMirrorInflight()
-			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
-		}
-		s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
-		return "", false
 	}
+	if metaWritten {
+		s.mirrors.removePendingPrimary(ctx, entryKey)
+	}
+	for range sampled {
+		coordmetrics.DecMirrorInflight()
+		coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+	}
+	s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
+	return "", false
 }
 
 func (s *Step) enqueuePrimaryEvalFromResult(reqID, tenant, model, requestPayload string, mode asyncMode, res *api.ResultMessage) {
