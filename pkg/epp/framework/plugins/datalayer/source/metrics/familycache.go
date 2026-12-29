@@ -179,7 +179,7 @@ func (r *familyRuns) observe(line []byte, offset int) {
 	if !bytes.Equal(name, r.name) {
 		r.close(offset)
 		*r = familyRuns{
-			quoted:    r.quoted || bytes.IndexByte(name, '"') >= 0,
+			quoted:    r.quoted || name[0] == '"',
 			name:      append(r.name[:0], name...),
 			start:     offset,
 			names:     append(r.names, xxhash.Sum64(name)),
