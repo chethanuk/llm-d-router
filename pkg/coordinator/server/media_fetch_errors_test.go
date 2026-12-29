@@ -47,6 +47,7 @@ import (
 func TestMediaFetchErrorStatus(t *testing.T) {
 	const hostMessage = "image origin requires a different credential"
 	const renderMessage = "render rejected the image dimensions"
+	const requestID = "req-media-test"
 	var pixel bytes.Buffer
 	require.NoError(t, png.Encode(&pixel, image.NewGray(image.Rect(0, 0, 1, 1))))
 
@@ -58,11 +59,13 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 	}{
 		{"unauthorized", http.StatusUnauthorized, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream4xx},
 		{"forbidden", http.StatusForbidden, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream4xx},
-		{"not_found", http.StatusNotFound, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream4xx},
+		{"not_found", http.StatusNotFound, http.StatusUnprocessableEntity, coordmetrics.ErrorCodeUpstream4xx},
 		{"rate_limited", http.StatusTooManyRequests, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream4xx},
+		{"created", http.StatusCreated, http.StatusBadGateway, ""},
 		{"internal_server_error", http.StatusInternalServerError, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream5xx},
-		{"service_unavailable", http.StatusServiceUnavailable, http.StatusBadGateway, coordmetrics.ErrorCodeUpstream5xx},
+		{"service_unavailable", http.StatusServiceUnavailable, http.StatusUnprocessableEntity, coordmetrics.ErrorCodeUpstream5xx},
 		{"connection_refused", 0, http.StatusBadGateway, ""},
+		{"cancelled", 0, http.StatusOK, ""},
 		{"valid_image", http.StatusOK, http.StatusOK, ""},
 		{"render_rejection", http.StatusOK, http.StatusUnprocessableEntity, ""},
 		{"bad_url", 0, http.StatusBadRequest, ""},
@@ -71,6 +74,8 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := newMetricsRegistry(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			var fetched, dialed atomic.Bool
 			imageHost := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/"+tc.name {
@@ -79,7 +84,7 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 				}
 				fetched.Store(true)
 				switch {
-				case tc.hostStatus >= http.StatusBadRequest:
+				case tc.hostStatus != 0 && tc.hostStatus != http.StatusOK:
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(tc.hostStatus)
 					_, _ = fmt.Fprintf(w, `{"error":{"message":%q}}`, hostMessage)
@@ -105,6 +110,10 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 				dialed.Store(true)
 				if tc.name == "connection_refused" {
 					return nil, syscall.ECONNREFUSED
+				}
+				if tc.name == "cancelled" {
+					cancel()
+					return nil, context.Canceled
 				}
 				return dialer.DialContext(ctx, network, addr)
 			}
@@ -138,14 +147,24 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 			srv, err := New(config.ServerConfig{}, pipeline.New(pipelineSteps), gw)
 			require.NoError(t, err)
 			body := fmt.Sprintf(`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}}]}]}`, imageURL)
-			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body)).WithContext(t.Context())
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			rec := httptest.NewRecorder()
 			srv.httpServer.Handler.ServeHTTP(rec, req)
 
 			require.Equal(t, tc.hostStatus != 0, fetched.Load(), "image host reached")
-			require.Equal(t, tc.hostStatus != 0 || tc.name == "connection_refused", dialed.Load(), "image dial attempted")
+			require.Equal(t, tc.hostStatus != 0 || tc.name == "connection_refused" || tc.name == "cancelled", dialed.Load(), "image dial attempted")
 			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assert.NotContains(t, rec.Body.String(), hostMessage)
+			if tc.wantStatus >= http.StatusBadRequest {
+				assert.Contains(t, rec.Body.String(), "(request_id: "+requestID+")")
+			}
+			if tc.wantMetric != "" && rec.Code == http.StatusUnprocessableEntity {
+				assert.Equal(t, "failed to download media (request_id: "+requestID+")", reqcommon.APIErrorMessage(rec.Body.Bytes()))
+			}
+			if tc.name == "cancelled" {
+				assert.Empty(t, rec.Body.String())
+			}
 			if tc.name == "render_rejection" {
 				assert.Contains(t, rec.Body.String(), renderMessage)
 			}
@@ -157,4 +176,41 @@ func TestMediaFetchErrorStatus(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("typed_statuses", func(t *testing.T) {
+		for _, step := range []string{steps.ReplaceMediaURLsStepName, steps.PrefillStepName, steps.RenderStepName} {
+			for origin := 100; origin <= 599; origin++ {
+				if origin == http.StatusOK {
+					continue // A successful HTTP 200 does not produce an UpstreamError.
+				}
+				want := http.StatusBadGateway
+				if step == steps.ReplaceMediaURLsStepName {
+					if origin == http.StatusNotFound || origin == http.StatusServiceUnavailable {
+						want = http.StatusUnprocessableEntity
+					}
+				} else if origin >= http.StatusBadRequest && origin < http.StatusInternalServerError {
+					want = origin
+				}
+				err := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: step, StatusCode: origin})
+				got, _ := classifyPipelineError(err, requestID)
+				assert.Equal(t, want, got, "%s origin HTTP %d", step, origin)
+			}
+		}
+	})
+
+	t.Run("sentinel_precedence", func(t *testing.T) {
+		for _, tc := range []struct {
+			sentinel error
+			want     int
+		}{
+			{pipeline.ErrBadRequest, http.StatusBadRequest},
+			{pipeline.ErrServiceUnavailable, http.StatusServiceUnavailable},
+		} {
+			err := fmt.Errorf("%w: %w", tc.sentinel, &pipeline.UpstreamError{
+				Step: steps.ReplaceMediaURLsStepName, StatusCode: http.StatusServiceUnavailable,
+			})
+			got, _ := classifyPipelineError(err, requestID)
+			assert.Equal(t, tc.want, got, "%v", tc.sentinel)
+		}
+	})
 }

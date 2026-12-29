@@ -445,9 +445,9 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 }
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
-// message. Invalid client input is 400. A render or worker 4xx is forwarded
-// with its status and message. A media host's 4xx describes the download,
-// so it is treated as a gateway fault. ErrServiceUnavailable is 503; other
+// message. Invalid client input is 400 and ErrServiceUnavailable is 503.
+// Media download responses of 404 or 503 become 422 without the response body.
+// A render or worker 4xx is forwarded with its status and message. Other
 // failures are 502.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
@@ -457,9 +457,15 @@ func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
 		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
-	if errors.As(err, &upstream) && upstream.Step != steps.ReplaceMediaURLsStepName &&
-		upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
-		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
+	if errors.As(err, &upstream) {
+		if upstream.Step == steps.ReplaceMediaURLsStepName {
+			switch upstream.StatusCode {
+			case http.StatusNotFound, http.StatusServiceUnavailable:
+				return http.StatusUnprocessableEntity, reqcommon.WithRequestID("failed to download media", requestID)
+			}
+		} else if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
+			return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
+		}
 	}
 	return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
 }
