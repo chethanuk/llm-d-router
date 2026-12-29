@@ -59,7 +59,11 @@ func salvageDroppedSSELine(ctx context.Context, s *Session, dropped []byte, line
 			s.salvagedUsage = &fwkrequest.Usage{}
 		}
 		mergeUsage(s.salvagedUsage, *usage)
-		s.salvagedCompletionTokens += usage.CompletionTokens
+		if sum, ok := usagepkg.AddCounts(s.salvagedCompletionTokens, usage.CompletionTokens); ok {
+			s.salvagedCompletionTokens = sum
+		} else {
+			s.salvagedCompletionTokens = -1
+		}
 		// A salvaged event of a parser that reports per-sample counts is one
 		// sample's final event. Start the per-sample sum here so it also applies
 		// when every sample's final event was dropped and no chunk lists a sample.
@@ -258,8 +262,8 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	prompt, _ := usagepkg.PromptTokens(fields)
 	var completion int
 	for _, key := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
-		if f, ok := fields[key].(float64); ok {
-			completion = int(f)
+		if v, ok := fields[key]; ok && v != nil {
+			completion, _ = usagepkg.Count(v)
 			break
 		}
 	}
@@ -270,19 +274,17 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 		PromptTokens:     prompt,
 		CompletionTokens: completion,
 	}
-	if f, ok := fields[reqcommon.FieldTotalTokens].(float64); ok {
-		usage.TotalTokens = int(f)
-	}
+	usage.TotalTokens, _ = usagepkg.Count(fields[reqcommon.FieldTotalTokens])
 	if usage.TotalTokens == 0 {
-		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		usage.TotalTokens, _ = usagepkg.AddCounts(usage.PromptTokens, usage.CompletionTokens)
 	}
 	if cached, ok := usagepkg.CachedTokens(fields); ok {
 		usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: cached}
 	}
 	// Anthropic reports the cache read at the root of the usage object.
 	if usage.PromptTokenDetails == nil {
-		if f, ok := fields[reqcommon.FieldCacheReadInputTokens].(float64); ok && int(f) != 0 {
-			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: int(f)}
+		if n, ok := usagepkg.Count(fields[reqcommon.FieldCacheReadInputTokens]); ok && n != 0 {
+			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: n}
 		}
 	}
 	return usage

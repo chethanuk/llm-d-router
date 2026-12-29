@@ -361,7 +361,7 @@ func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, s
 	if prompt := merged.PromptTokens(); prompt > 0 {
 		dst.PromptTokens = prompt
 	}
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	dst.TotalTokens, _ = usage.AddCounts(dst.PromptTokens, dst.CompletionTokens)
 }
 
 // mergeSampleCompletionTokens records the completion tokens of the samples that
@@ -374,12 +374,18 @@ func mergeSampleCompletionTokens(dst *fwkrequest.Usage, acc *map[int]int, src ma
 	for index, tokens := range src {
 		(*acc)[index] = tokens
 	}
-	completion := unindexed
+	completion, ok := usage.AddCounts(unindexed, 0)
 	for _, tokens := range *acc {
-		completion += tokens
+		if !ok {
+			break
+		}
+		completion, ok = usage.AddCounts(completion, tokens)
 	}
 	dst.CompletionTokens = completion
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	dst.TotalTokens = 0
+	if ok {
+		dst.TotalTokens, _ = usage.AddCounts(dst.PromptTokens, completion)
+	}
 }
 
 // modelNameRewriter precomputes the JSON model-field needles for one request and

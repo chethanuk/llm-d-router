@@ -19,6 +19,7 @@ package usage
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -37,6 +38,8 @@ func TestPromptTokens(t *testing.T) {
 		// vLLM reports the cached part of a Messages prompt beside input_tokens, not inside it.
 		{name: "messages with cache split", block: map[string]any{"input_tokens": 3.0, "cache_read_input_tokens": 40.0, "cache_creation_input_tokens": 5.0}, want: 48, ok: true},
 		{name: "messages with string buckets", block: map[string]any{"input_tokens": "3", "cache_read_input_tokens": "40", "cache_creation_input_tokens": "5"}, want: 48, ok: true},
+		{name: "messages_bucket_sum_exact_fit", block: map[string]any{"input_tokens": math.MaxInt - 2, "cache_read_input_tokens": 1, "cache_creation_input_tokens": 1}, want: math.MaxInt, ok: true},
+		{name: "messages_bucket_sum_overflow", block: map[string]any{"input_tokens": math.MaxInt - 1, "cache_read_input_tokens": 1, "cache_creation_input_tokens": 1}},
 		{name: "chat prompt_tokens ignores messages cache fields", block: map[string]any{"prompt_tokens": 12.0, "cache_read_input_tokens": 40.0}, want: 12, ok: true},
 		{name: "output only (messages delta)", block: map[string]any{"output_tokens": 5.0}, ok: false},
 		{name: "not an object", block: nil, ok: false},

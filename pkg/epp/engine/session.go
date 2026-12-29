@@ -290,7 +290,7 @@ type Session struct {
 	sseLineCarry             []byte
 	sseSalvage               *usageSalvager
 	salvagedUsage            *fwkrequest.Usage
-	salvagedCompletionTokens int
+	salvagedCompletionTokens int // -1 when the unindexed sum overflows
 	sseObserver              *usage.SSEResponseObserver
 
 	usageFrames            usageFrameFilter

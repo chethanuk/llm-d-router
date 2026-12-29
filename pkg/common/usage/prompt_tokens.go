@@ -90,5 +90,9 @@ func PromptTokens(block any) (int, bool) {
 	// Cache buckets are best-effort; a malformed bucket counts as zero.
 	read, _ := Count(fields[reqcommon.FieldCacheReadInputTokens])
 	created, _ := Count(fields[reqcommon.FieldCacheCreationInputTokens])
-	return n + read + created, true
+	n, ok = AddCounts(n, read)
+	if !ok {
+		return 0, false
+	}
+	return AddCounts(n, created)
 }
