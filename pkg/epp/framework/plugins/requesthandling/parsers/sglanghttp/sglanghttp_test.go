@@ -762,6 +762,12 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			want: &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 		},
 		{
+			name:    "json_media_type_with_event_stream_parameter",
+			headers: map[string]string{"Content-Type": `application/json; note="text/event-stream"`},
+			body:    `{"text":"hi","meta_info":{"prompt_tokens":8,"completion_tokens":3}}`,
+			want:    &fwkrequest.Usage{PromptTokens: 8, CompletionTokens: 3, TotalTokens: 11},
+		},
+		{
 			name: "non-streaming with additional meta_info fields",
 			body: `{"text":"hi","output_ids":[1,2],"meta_info":{"id":"req-1","prompt_tokens":8,"completion_tokens":3,"cached_tokens":2}}`,
 			want: &fwkrequest.Usage{

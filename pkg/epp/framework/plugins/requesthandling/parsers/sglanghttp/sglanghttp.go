@@ -746,7 +746,7 @@ func parseGenerateResponseUsage(body []byte) (*request.Usage, error) {
 func isEventStream(headers map[string]string) bool {
 	for key, value := range headers {
 		if strings.EqualFold(key, reqcommon.HeaderContentType) &&
-			strings.Contains(strings.ToLower(value), reqcommon.MediaTypeEventStream) {
+			reqcommon.IsEventStream(value) {
 			return true
 		}
 	}
