@@ -76,8 +76,10 @@ type EventBatch struct {
 }
 
 // RawMessage holds the raw transport-level data from a received pub/sub message.
-// It contains no domain-specific fields — parsing is deferred to the EngineAdapter.
+// The worker decodes raw frames with the EngineAdapter.
 type RawMessage struct {
+	// grpc carries a validated stream batch and its queue acknowledgment.
+	grpc *grpcTask
 	// Topic is the original transport topic string.
 	Topic string
 	// Sequence is the message sequence number from the transport.

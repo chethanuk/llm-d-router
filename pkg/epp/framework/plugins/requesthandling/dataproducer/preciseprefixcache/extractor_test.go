@@ -18,27 +18,44 @@ package preciseprefixcache
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/llm-d/llm-d-router/pkg/kvcache"
-	"github.com/llm-d/llm-d-router/pkg/kvevents"
+	"github.com/go-zeromq/zmq4"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmihailenco/msgpack/v5"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/labels"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
 // Avoid a -race ding from subscriber goroutines writing through a t-bound
@@ -680,4 +697,302 @@ func TestProducer_EnsureSubscriber_IgnoresReplaySocketPort(t *testing.T) {
 	}))
 
 	assert.Equal(t, []string{"tcp://10.0.0.1:5600"}, subscribers.snapshotEndpoints)
+}
+
+const kvStreamTestModel = "stream-model"
+
+type kvStreamFixture struct {
+	vllmpb.UnimplementedControlServer
+	vllmpb.UnimplementedKvEventsServer
+	discovered sync.Map
+	out        [2]chan *vllmpb.SubscribeKvEventsResponse
+	starts     [2]atomic.Int32
+	stopped    [2]chan struct{}
+}
+
+func (f *kvStreamFixture) GetKvEventSources(ctx context.Context, _ *vllmpb.GetKvEventSourcesRequest) (*vllmpb.GetKvEventSourcesResponse, error) {
+	p, _ := peer.FromContext(ctx)
+	f.discovered.Store(p.Addr.String(), true)
+	return &vllmpb.GetKvEventSourcesResponse{Sources: []*vllmpb.KvEventSource{
+		{Transport: "grpc", Encoding: "protobuf", SchemaVersion: 1, DataParallelRank: proto.Uint32(0)},
+		{Transport: "grpc", Encoding: "protobuf", SchemaVersion: 1, DataParallelRank: proto.Uint32(1)},
+	}}, nil
+}
+
+func (f *kvStreamFixture) GetModelInfo(context.Context, *vllmpb.GetModelInfoRequest) (*vllmpb.ModelInfo, error) {
+	return &vllmpb.ModelInfo{ServedModelName: kvStreamTestModel}, nil
+}
+
+func (f *kvStreamFixture) SubscribeKvEvents(req *vllmpb.SubscribeKvEventsRequest, stream vllmpb.KvEvents_SubscribeKvEventsServer) error {
+	p, _ := peer.FromContext(stream.Context())
+	if _, ok := f.discovered.Load(p.Addr.String()); !ok {
+		return status.Error(codes.FailedPrecondition, "discover on the serving connection first")
+	}
+	rank := req.GetDataParallelRank()
+	if rank >= uint32(len(f.out)) {
+		return status.Error(codes.InvalidArgument, "unexpected rank")
+	}
+	f.starts[rank].Add(1)
+	defer func() { f.stopped[rank] <- struct{}{} }()
+	for {
+		select {
+		case <-stream.Context().Done():
+			return stream.Send(kvStreamBatch(rank, 100, kvStreamStore(1)))
+		case response := <-f.out[rank]:
+			if err := stream.Send(response); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func kvStreamBatch(rank uint32, seq uint64, events ...*vllmpb.KvCacheEvent) *vllmpb.SubscribeKvEventsResponse {
+	return &vllmpb.SubscribeKvEventsResponse{Item: &vllmpb.SubscribeKvEventsResponse_Batch{Batch: &vllmpb.KvEventBatch{
+		SequenceNumber: seq, DataParallelRank: proto.Uint32(rank), Events: events,
+	}}}
+}
+
+func kvStreamHash(id uint32) []*vllmpb.BlockHash {
+	return []*vllmpb.BlockHash{{Value: &vllmpb.BlockHash_UnsignedValue{UnsignedValue: uint64(id)}}}
+}
+
+func kvStreamStore(id uint32) *vllmpb.KvCacheEvent {
+	return &vllmpb.KvCacheEvent{Event: &vllmpb.KvCacheEvent_BlockStored{BlockStored: &vllmpb.BlockStored{
+		BlockHashes: kvStreamHash(id), TokenIds: []uint32{id}, BlockSize: 1,
+	}}}
+}
+
+func TestKVEventsConfiguredTransport(t *testing.T) {
+	for _, transport := range []struct {
+		name   string
+		grpc   bool
+		shared bool
+	}{
+		{name: "grpc_shared", grpc: true, shared: true},
+		{name: "grpc_producer", grpc: true},
+		{name: "default_zmq", shared: true},
+	} {
+		t.Run(transport.name, func(t *testing.T) {
+			testKVEventsConfiguredTransport(t, transport.grpc, transport.shared)
+		})
+	}
+}
+
+func testKVEventsConfiguredTransport(t *testing.T, useGRPC, shared bool) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	handle := plugin.NewEppHandle(ctx, nil)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	f := &kvStreamFixture{}
+	pubs := make([]zmq4.Socket, 2)
+	metadata := make([]*fwkdl.EndpointMetadata, 2)
+	for rank := range metadata {
+		f.out[rank] = make(chan *vllmpb.SubscribeKvEventsResponse, 16)
+		f.stopped[rank] = make(chan struct{}, 16)
+		pubs[rank] = zmq4.NewPub(ctx)
+		t.Cleanup(func() { _ = pubs[rank].Close() })
+		require.NoError(t, pubs[rank].Listen("tcp://127.0.0.1:0"))
+		metadata[rank] = &fwkdl.EndpointMetadata{
+			ID:      k8stypes.NamespacedName{Name: fmt.Sprintf("%s-rank-%d", strings.ReplaceAll(t.Name(), "/", "-"), rank)},
+			Address: host, Port: port, RankIndex: rank, RankByHeader: true,
+			ZMQPort: pubs[rank].Addr().(*net.TCPAddr).Port,
+		}
+	}
+	vllmpb.RegisterControlServer(server, f)
+	vllmpb.RegisterKvEventsServer(server, f)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	if useGRPC {
+		directCtx, stopDirect := context.WithTimeout(ctx, 3*time.Second)
+		defer stopDirect()
+		conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		discovery, err := vllmpb.NewControlClient(conn).GetKvEventSources(directCtx, &vllmpb.GetKvEventSourcesRequest{})
+		require.NoError(t, err)
+		require.NotNil(t, discovery.GetSources()[0].DataParallelRank)
+		stream, err := vllmpb.NewKvEventsClient(conn).SubscribeKvEvents(directCtx, &vllmpb.SubscribeKvEventsRequest{})
+		require.NoError(t, err)
+		f.out[0] <- kvStreamBatch(0, 1, kvStreamStore(1))
+		first, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, []uint32{1}, first.GetBatch().GetEvents()[0].GetBlockStored().GetTokenIds())
+		stopDirect()
+		select {
+		case <-f.stopped[0]:
+		case <-time.After(3 * time.Second):
+			t.Fatal("direct client did not stop")
+		}
+	}
+
+	params := `{"podDiscoveryConfig":{"podLabelSelector":""}}`
+	if useGRPC {
+		params = `{"transport":"grpc","podDiscoveryConfig":{"podLabelSelector":""}}`
+	}
+	producerParams := `"kvEventsConfig":` + params
+	var extractor fwkdl.EndpointExtractor
+	if shared {
+		source, err := srckvevents.Factory("events", json.NewDecoder(strings.NewReader(params)), handle)
+		require.NoError(t, err)
+		handle.AddPlugin("events", source)
+		extractor = source.(*srckvevents.Source)
+		producerParams = `"kvEventsSourceRef":"events"`
+	}
+	var producers []*Producer
+	for _, name := range []string{"cache", "second-cache"} {
+		instance, err := PluginFactory(name, json.NewDecoder(strings.NewReader(
+			`{"tokenProcessorConfig":{"blockSizeTokens":1},`+producerParams+`}`)), handle)
+		require.NoError(t, err)
+		producers = append(producers, instance.(*Producer))
+		if !shared {
+			break
+		}
+	}
+	producer := producers[0]
+	if !shared {
+		extractor = producer
+
+	}
+	notify := func(eventType fwkdl.EventType, rank int) {
+		t.Helper()
+		require.NoError(t, extractor.Extract(ctx, fwkdl.EndpointEvent{
+			Type: eventType, Endpoint: fwkdl.NewEndpoint(metadata[rank], nil),
+		}))
+	}
+	for rank := range metadata {
+		notify(fwkdl.EventAddOrUpdate, rank)
+		notify(fwkdl.EventAddOrUpdate, rank)
+		if !useGRPC {
+			require.Eventually(t, func() bool {
+				return len(pubs[rank].(zmq4.Topics).Topics()) > 0
+			}, 3*time.Second, 10*time.Millisecond)
+		}
+	}
+	send := func(rank uint32, seq uint64, events ...*vllmpb.KvCacheEvent) {
+		t.Helper()
+		if useGRPC {
+			f.out[rank] <- kvStreamBatch(rank, seq, events...)
+			return
+		}
+		wire := make([]any, 0, len(events))
+		for _, ev := range events {
+			switch {
+			case ev.GetBlockStored() != nil:
+				store := ev.GetBlockStored()
+				wire = append(wire, []any{"BlockStored", []uint64{store.GetBlockHashes()[0].GetUnsignedValue()}, nil, store.GetTokenIds(), 1, nil, nil, nil})
+			case ev.GetBlockRemoved() != nil:
+				wire = append(wire, []any{"BlockRemoved", []uint64{ev.GetBlockRemoved().GetBlockHashes()[0].GetUnsignedValue()}, nil})
+			default:
+				wire = append(wire, []any{"AllBlocksCleared"})
+			}
+		}
+		payload, err := msgpack.Marshal([]any{1.0, wire, rank})
+		require.NoError(t, err)
+		require.NoError(t, pubs[rank].Send(zmq4.NewMsgFrom([]byte("kv@"+kvStreamTestModel), binary.BigEndian.AppendUint64(nil, seq), payload)))
+	}
+	tokens, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 1})
+	require.NoError(t, err)
+	ids := [...]uint32{1, 2, 3}
+	keys := make([]kvblock.BlockHash, 0, len(ids))
+	for _, id := range ids {
+		key, err := tokens.TokensToKVBlockKeys(kvblock.EmptyBlockHash, []uint32{id}, kvStreamTestModel, nil)
+		require.NoError(t, err)
+		require.Len(t, key, 1)
+		keys = append(keys, key[0])
+	}
+	expect := func(step string, want [2][3]bool) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			for _, consumer := range producers {
+				hits, err := consumer.kvCacheIndexer.KVBlockIndex().Lookup(ctx, keys, nil)
+				if !assert.NoError(c, err) {
+					return
+				}
+				var got [2][3]bool
+				for i, key := range keys {
+					for _, hit := range hits[key] {
+						for rank, md := range metadata {
+							if hit.PodIdentifier == srckvevents.PodIdentifier(md) {
+								got[rank][i] = true
+							}
+						}
+					}
+				}
+				assert.Equal(c, want, got, "%s: %s", consumer.TypedName(), step)
+			}
+		}, 3*time.Second, 10*time.Millisecond, step)
+	}
+	send(0, 1, kvStreamStore(1))
+	send(1, 1, kvStreamStore(1))
+	expect("configured stream stores on both ranks", [2][3]bool{{true}, {true}})
+
+	remove := &vllmpb.KvCacheEvent{Event: &vllmpb.KvCacheEvent_BlockRemoved{BlockRemoved: &vllmpb.BlockRemoved{BlockHashes: kvStreamHash(1)}}}
+	clearEvent := &vllmpb.KvCacheEvent{Event: &vllmpb.KvCacheEvent_AllBlocksCleared{AllBlocksCleared: &vllmpb.AllBlocksCleared{}}}
+	send(0, 2, remove, kvStreamStore(2))
+	expect("remove and store affect only rank zero", [2][3]bool{{false, true}, {true}})
+
+	// Sequence 3 would remove block 2. A later live batch does not recover
+	// the missed removal or discard existing state.
+	send(0, 4, kvStreamStore(1))
+	expect("forward gap leaves a stale block without a snapshot", [2][3]bool{{true, true}, {true}})
+	if useGRPC {
+		rankZero := metadata[0].ID.String()
+		require.Equal(t, float64(1), testutil.ToFloat64(metrics.EventsSequenceGaps.WithLabelValues(rankZero)))
+		require.Equal(t, float64(1), testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(rankZero)))
+		// Neither a foreign rank nor a malformed suffix may apply a clear.
+		f.out[0] <- kvStreamBatch(1, 5, clearEvent)
+		send(0, 6, clearEvent, &vllmpb.KvCacheEvent{})
+		large := kvStreamStore(3)
+		large.GetBlockStored().Locality = proto.String(strings.Repeat("x", 4<<20))
+		send(0, 7, clearEvent, large)
+		require.Eventually(t, func() bool { return f.starts[0].Load() == 3 }, 3*time.Second, 10*time.Millisecond)
+		select {
+		case <-f.stopped[0]:
+		case <-time.After(3 * time.Second):
+			t.Fatal("disconnected stream did not exit")
+		}
+	} else {
+		// A replacement publisher continues the sequence at the same socket.
+		address := pubs[0].Addr().String()
+		require.NoError(t, pubs[0].Close())
+		pubs[0] = zmq4.NewPub(ctx)
+		require.NoError(t, pubs[0].Listen("tcp://"+address))
+		require.Eventually(t, func() bool {
+			return len(pubs[0].(zmq4.Topics).Topics()) > 0
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+	send(0, 8, kvStreamStore(3))
+	expect("the first new batch after reconnect retains state", [2][3]bool{{true, true, true}, {true}})
+	send(0, 9, clearEvent, kvStreamStore(2))
+	expect("clear removes stale state before the next store in the batch", [2][3]bool{{false, true}, {true}})
+	notify(fwkdl.EventDelete, 0)
+	if useGRPC {
+		select {
+		case <-f.stopped[0]:
+		case <-time.After(3 * time.Second):
+			t.Fatal("removed endpoint did not cancel its stream")
+		}
+		require.EqualValues(t, 3, f.starts[0].Load())
+		require.EqualValues(t, 1, f.starts[1].Load())
+		for _, pub := range pubs {
+			require.Empty(t, pub.(zmq4.Topics).Topics(), "opt-in must not subscribe to ZMQ")
+		}
+	}
+	send(1, 2, kvStreamStore(2))
+	expect("retirement fences late events without affecting the other rank", [2][3]bool{{}, {true, true}})
+	if useGRPC {
+		cancel()
+		select {
+		case <-f.stopped[1]:
+		case <-time.After(3 * time.Second):
+			t.Fatal("plugin cancellation did not stop the remaining stream")
+		}
+		require.EqualValues(t, 1, f.starts[1].Load())
+	}
 }

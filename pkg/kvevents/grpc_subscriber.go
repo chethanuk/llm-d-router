@@ -1,0 +1,231 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package kvevents
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
+)
+
+const maxGRPCEventBytes = 4 << 20
+
+func validateTransport(cfg *Config) error {
+	switch cfg.Transport {
+	case "", "zmq":
+		return nil
+	case TransportGRPC:
+		if engineTypeOrDefault(cfg.EngineType) != EngineTypeVLLM {
+			return fmt.Errorf("KV event transport %q requires the vllm engine", cfg.Transport)
+		}
+		if !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
+			return fmt.Errorf("KV event transport %q requires per-endpoint discovery without zmqEndpoint", cfg.Transport)
+		}
+		if pd := cfg.PodDiscoveryConfig; pd.GrpcBasePort != 0 || pd.SnapshotSocketPort > 0 {
+			return fmt.Errorf("KV event transport %q does not use grpcBasePort or snapshotSocketPort", cfg.Transport)
+		}
+		if cfg.EventRecordingPath != "" {
+			return fmt.Errorf("KV event transport %q does not support eventRecordingPath", cfg.Transport)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported KV event transport %q", cfg.Transport)
+	}
+}
+
+// DiscoverGRPCSource resolves the wire rank and model on the serving connection.
+type DiscoverGRPCSource func(context.Context, grpc.ClientConnInterface) (rank uint32, model string, err error)
+
+type grpcBatchDecoder interface {
+	ParseGRPCResponse(*vllmpb.SubscribeKvEventsResponse) (uint64, EventBatch, error)
+}
+
+type grpcTask struct {
+	ctx       context.Context
+	batch     EventBatch
+	modelName string
+	done      chan struct{}
+}
+
+type grpcSubscriber struct {
+	pool     *Pool
+	decoder  grpcBatchDecoder
+	discover DiscoverGRPCSource
+	key      string
+	source   string
+	address  string
+	metrics  *metrics.SubscriberMetrics
+	queueMu  sync.Mutex
+	retired  bool
+
+	// These fields belong to the receive loop and survive stream reconnects.
+	rank       uint32
+	model      string
+	discovered bool
+	last       uint64
+	hasLast    bool
+}
+
+func (s *grpcSubscriber) run(ctx context.Context) {
+	logger := log.FromContext(ctx).WithValues("endpoint", s.address, "subscriber", s.key)
+	conn, err := grpc.NewClient(s.address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDisableRetry(), // The receive loop owns stream reconnection.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxGRPCEventBytes)))
+	if err != nil {
+		logger.Error(err, "Failed to create KV event serving connection")
+		return
+	}
+	defer func() { _ = conn.Close() }()
+
+	const minRetry = 200 * time.Millisecond
+	const maxRetry = 5 * time.Second
+	delay := minRetry
+	for ctx.Err() == nil {
+		delivered, err := s.receive(ctx, conn)
+		if ctx.Err() != nil {
+			return
+		}
+		logger.Error(err, "KV event stream ended")
+		switch status.Code(err) {
+		case codes.Unimplemented, codes.InvalidArgument, codes.FailedPrecondition, codes.PermissionDenied, codes.Unauthenticated:
+			return
+		case codes.ResourceExhausted:
+			s.metrics.RecordEventDropped("resource_exhausted")
+		}
+		if delivered {
+			delay = minRetry
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+			metrics.SubscriberReconnections.WithLabelValues(s.key).Inc()
+			delay = min(2*delay, maxRetry)
+		}
+	}
+}
+
+func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bool, error) {
+	rank, model, err := s.discover(ctx, conn)
+	if err != nil {
+		return false, fmt.Errorf("discover KV event source: %w", err)
+	}
+	if s.discovered && (rank != s.rank || model != s.model) {
+		return false, status.Error(codes.FailedPrecondition, "KV event source rank or model changed")
+	}
+	s.rank, s.model, s.discovered = rank, model, true
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := vllmpb.NewKvEventsClient(conn).SubscribeKvEvents(streamCtx,
+		&vllmpb.SubscribeKvEventsRequest{DataParallelRank: rank})
+	if err != nil {
+		return false, err
+	}
+
+	delivered := false
+	for ctx.Err() == nil {
+		response, err := stream.Recv()
+		if err != nil {
+			return delivered, err
+		}
+		metrics.MessagesReceived.WithLabelValues(s.key).Inc()
+		seq, batch, err := s.decoder.ParseGRPCResponse(response)
+		if err != nil || math.IsNaN(batch.Timestamp) || math.IsInf(batch.Timestamp, 0) {
+			s.metrics.RecordEventDropped("decode_error")
+			continue
+		}
+		if batch.DataParallelRank != nil && int64(*batch.DataParallelRank) != int64(rank) {
+			s.metrics.RecordEventDropped("rank_mismatch")
+			continue
+		}
+		if !s.deliver(ctx, seq, batch) {
+			break
+		}
+		delivered = true
+	}
+	return delivered, ctx.Err()
+}
+
+func (s *grpcSubscriber) deliver(ctx context.Context, seq uint64, batch EventBatch) bool {
+	if s.hasLast {
+		switch {
+		case seq == s.last:
+			return true
+		case seq < s.last:
+			log.FromContext(ctx).Info("KV event sequence reset", "endpoint", s.source, "previous", s.last, "current", seq)
+			if !s.queue(ctx, &RawMessage{reset: true}, EventBatch{}) {
+				return false
+			}
+		case seq-s.last > 1:
+			missed := seq - s.last - 1
+			metrics.EventsSequenceGaps.WithLabelValues(s.key).Inc()
+			metrics.EventsMissed.WithLabelValues(s.key).Add(float64(missed))
+			// There is no snapshot RPC to recover the missed events.
+			log.FromContext(ctx).Info("KV event stream sequence gap", "endpoint", s.source, "missed", missed)
+		}
+	}
+	if !s.queue(ctx, &RawMessage{Sequence: seq}, batch) {
+		return false
+	}
+	s.last, s.hasLast = seq, true
+	return true
+}
+
+// Wait for the worker before reading again. This bounds in-flight work to a
+// single batch per subscriber without changing the ZMQ queue policy.
+func (s *grpcSubscriber) queue(ctx context.Context, msg *RawMessage, batch EventBatch) bool {
+	s.queueMu.Lock()
+	if s.retired || ctx.Err() != nil {
+		s.queueMu.Unlock()
+		return false
+	}
+	task := &grpcTask{ctx: ctx, batch: batch, modelName: s.model, done: make(chan struct{})}
+	msg.grpc = task
+	msg.SourceEndpoint = s.source
+	msg.PodIdentifier = s.key
+	msg.subscriberMetrics = s.metrics
+	s.pool.dispatch(msg)
+	s.queueMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-task.done:
+		return ctx.Err() == nil
+	}
+}
+
+func (s *grpcSubscriber) retire(resetSource bool) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.retired = true
+	if resetSource {
+		s.pool.dispatch(&RawMessage{SourceEndpoint: s.source, reset: true, retire: true})
+	}
+}

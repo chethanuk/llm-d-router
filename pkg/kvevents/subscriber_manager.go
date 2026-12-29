@@ -18,6 +18,7 @@ package kvevents
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -25,7 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// SubscriberManager manages multiple ZMQ subscribers, one per LLM engine.
+// SubscriberManager manages KV event subscribers for serving endpoints.
 type SubscriberManager struct {
 	pool         *Pool
 	subscribers  map[string]*subscriberEntry
@@ -37,6 +38,7 @@ type SubscriberManager struct {
 // subscriberEntry represents a single subscriber and its cancellation.
 type subscriberEntry struct {
 	subscriber       *zmqSubscriber
+	grpc             *grpcSubscriber
 	cancel           context.CancelFunc
 	endpoint         string
 	sourceEndpoint   string
@@ -120,6 +122,56 @@ func (sm *SubscriberManager) EnsureSubscriber(
 		endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 }
 
+// EnsureGRPCSubscriber starts at most one serving stream per discovered endpoint.
+func (sm *SubscriberManager) EnsureGRPCSubscriber(
+	ctx context.Context, key, source, address string, discover DiscoverGRPCSource,
+) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sm.cancelLookupLocked(key)
+	if entry := sm.subscribers[key]; entry != nil && entry.grpc != nil &&
+		entry.sourceEndpoint == source && entry.endpoint == address {
+		select {
+		case <-entry.done:
+			// A terminal stream error stopped this subscriber. Replace it on this update.
+		default:
+			return nil
+		}
+	}
+	decoder, ok := sm.pool.adapter.(grpcBatchDecoder)
+	if !ok {
+		return errors.New("KV event adapter does not support protobuf streaming")
+	}
+	if entry := sm.subscribers[key]; entry != nil {
+		sm.retireSubscriber(entry)
+		defer cleanupSubscriberMetrics(entry)
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	subMetrics := metrics.RetainSubscriberMetrics(key)
+	subscriber := &grpcSubscriber{
+		pool: sm.pool, decoder: decoder, discover: discover, key: key,
+		source: source, address: address, metrics: subMetrics,
+	}
+	sm.subscribers[key] = &subscriberEntry{
+		grpc: subscriber, cancel: cancel, endpoint: address, sourceEndpoint: source,
+		releaseMetrics: subMetrics.Release, done: done,
+	}
+	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
+	if sm.pool.consumer != nil {
+		sm.pool.dispatch(&RawMessage{SourceEndpoint: source, reset: true})
+	}
+	go func() {
+		defer close(done)
+		subscriber.run(subCtx)
+	}()
+	return nil
+}
+
 // ensureSubscriberLocked requires sm.mu to be held.
 func (sm *SubscriberManager) ensureSubscriberLocked(
 	ctx context.Context,
@@ -130,7 +182,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 
 	// Check if subscriber already exists
 	if entry, exists := sm.subscribers[podIdentifier]; exists {
-		if entry.endpoint == endpoint && entry.sourceEndpoint == sourceEndpoint &&
+		if entry.grpc == nil && entry.endpoint == endpoint && entry.sourceEndpoint == sourceEndpoint &&
 			entry.snapshotEndpoint == snapshotEndpoint {
 			// Subscriber already exists with the same endpoint, nothing to do
 			log.FromContext(ctx).V(logging.TRACE).Info("Subscriber already exists", "podIdentifier", podIdentifier, "endpoint", endpoint)
@@ -227,7 +279,7 @@ func (sm *SubscriberManager) RequestResync(sourceEndpoint string) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	for _, entry := range sm.subscribers {
-		if entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
+		if entry.subscriber != nil && entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
 			entry.subscriber.resync.Store(true)
 		}
 	}
@@ -247,7 +299,11 @@ func (sm *SubscriberManager) retireSubscriber(entry *subscriberEntry) {
 		}
 	}
 	entry.cancel()
-	entry.subscriber.retire(resetSource)
+	if entry.grpc != nil {
+		entry.grpc.retire(resetSource)
+	} else {
+		entry.subscriber.retire(resetSource)
+	}
 }
 
 // cleanupSubscriberMetrics releases a removed receiver's registration after its
