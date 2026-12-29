@@ -1813,6 +1813,45 @@ func TestMirrorSubmitReleasesPayloadAfterCompletion(t *testing.T) {
 	}
 }
 
+func TestMirrorSubmitKeepsPayloadBudgetDuringShadowWrite(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
+	prod := &cancelledMirrorSubmitProducer{started: make(chan struct{})}
+	submit.targets[0].prod = prod
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	body := make([]byte, mirrorTestPayloadLimit)
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+	require.True(t, admitted)
+	job := <-submit.submitCh
+	job.metaWritten = true
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		submit.executeSubmitJob(ctx, job)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	select {
+	case <-prod.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mirror submit worker never called the shadow producer")
+	}
+
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+	require.False(t, admitted, "the running shadow write still holds the full payload budget")
+	cancel()
+	<-done
+
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+	require.True(t, admitted, "canceling the shadow write releases the payload budget")
+	submit.targets[0].prod = &mirrorSubmitTestProducer{}
+	runPendingMirrorSubmit(t, submit)
+}
+
 func TestMirrorSubmitConcurrentPayloadAdmission(t *testing.T) {
 	const submitters = 64
 	step, submit := newPausedMirrorSubmit(submitters)
