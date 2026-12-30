@@ -55,6 +55,7 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 type stubStep struct {
@@ -642,11 +643,12 @@ func TestDecodeRequestBody(t *testing.T) {
 		"model":           "m",
 		"stream":          true,
 		"prompt":          "hi",
-		"token_ids":       []any{1.0},
+		"token_ids":       parsed["token_ids"],
 		"sampling_params": map[string]any{"max_tokens": 5.0},
 		"features":        map[string]any{},
 		"tools":           json.RawMessage(tools),
 	}, parsed)
+	require.IsType(t, reqcommon.TokenArray{}, parsed["token_ids"])
 
 	for _, body := range []string{`[1,2]`, `null`, `"text"`} {
 		_, err := decodeRequestBody([]byte(body))
@@ -1923,4 +1925,76 @@ func TestHandleInference_KnownContentLengthReadErrorRecordsPartialRequestSize(t 
 
 	require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}))
 	require.InDelta(t, float64(len(partial)), histogramSum(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": coordmetrics.ModelUnknown}), 1e-9)
+}
+
+func newRenderLimitServer(t *testing.T, limit int, after ...pipeline.Step) *Server {
+	t.Helper()
+	gw := gateway.NewWithTransport(&http.Transport{}, stubGatewayURL)
+	render, err := steps.NewRenderStep(gw, map[string]any{"max_total_tokens": limit, "address": stubGatewayURL})
+	require.NoError(t, err)
+	srv, err := New(config.ServerConfig{}, pipeline.New(append([]pipeline.Step{render}, after...)), gw)
+	require.NoError(t, err)
+	return srv
+}
+
+func TestHandleInference_TokenArrayOverLimitAllocations(t *testing.T) {
+	ids := "[" + strings.Repeat("12345,", 4095) + "12345]"
+	for _, tc := range []struct{ name, path, body string }{
+		{"generate", reqcommon.PathVLLMGenerate, `{"model":"m","token_ids":` + ids + `}`},
+		{"completions", reqcommon.PathCompletions, `{"model":"m","prompt":` + ids + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newRenderLimitServer(t, 1)
+			allocs := testing.AllocsPerRun(10, func() {
+				rec := httptest.NewRecorder()
+				srv.handleInference(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400", rec.Code)
+				}
+			})
+			if allocs > 1000 {
+				t.Fatalf("rejecting 4096 tokens allocated %.0f times, want at most 1000", allocs)
+			}
+		})
+	}
+}
+
+func TestHandleInference_TokenArrayWithinLimit(t *testing.T) {
+	for _, tc := range []struct{ name, path, field string }{
+		{"generate", reqcommon.PathVLLMGenerate, "token_ids"},
+		{"completions", reqcommon.PathCompletions, reqcommon.FieldPrompt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ids []uint32
+			var forwarded []byte
+			srv := newRenderLimitServer(t, 3, stubStep{name: "capture", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				ids = rc.TokenIDs
+				var err error
+				forwarded, err = reqcommon.MarshalRequestBody(rc.Body)
+				return err
+			}})
+			// prompt_token_ids is dropped on text routes only.
+			body := `{"model":"m","prompt_token_ids":[9],"` + tc.field + `":[1, 2.0, 3e0]}`
+			rec := httptest.NewRecorder()
+			srv.handleInference(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body)))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, []uint32{1, 2, 3}, ids)
+			require.JSONEq(t, `{"model":"m","prompt_token_ids":[9],"`+tc.field+`":[1,2,3]}`, string(forwarded))
+			require.Contains(t, string(forwarded), "[1,2,3]")
+		})
+	}
+}
+
+func TestApplyHTTPPrompt_TokenArray(t *testing.T) {
+	for _, field := range []string{"token_ids", reqcommon.FieldPrompt} {
+		t.Run(field, func(t *testing.T) {
+			parsed, err := decodeRequestBody([]byte(`{"` + field + `":[1,2,3]}`))
+			require.NoError(t, err)
+			req := &vllmpb.GenerateRequest{}
+			n, err := applyHTTPPrompt(req, parsed)
+			require.NoError(t, err)
+			require.Equal(t, 3, n)
+			require.Equal(t, []uint32{1, 2, 3}, req.GetTokenIds().GetIds())
+		})
+	}
 }
