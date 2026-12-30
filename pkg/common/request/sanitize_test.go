@@ -303,6 +303,14 @@ func TestTransferParams(t *testing.T) {
 			wantBody:  `{"model":"m","vllm_xargs":{"k":"v"}}`,
 		},
 		{
+			name: "raw_nested_field_with_an_escaped_parent_and_key",
+			body: func() map[string]any {
+				return map[string]any{"sampling_params": json.RawMessage(`{"stop":["\n"],"extra\u005Fargs":{"\u006bv_transfer_params":` + kv + `,"k":"v"}}`)}
+			},
+			wantNames: []string{"sampling_params.extra_args.kv_transfer_params"},
+			wantBody:  `{"sampling_params":{"stop":["\n"],"extra_args":{"k":"v"}}}`,
+		},
+		{
 			name: "raw_parent_with_an_escape_and_without_the_field",
 			body: func() map[string]any {
 				return map[string]any{"sampling_params": json.RawMessage(`{"stop":["\n\n"],"extra_args":{"k":"v"}}`)}
@@ -372,19 +380,38 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 
 // The EPP keeps nested objects raw, and most requests carry sampling_params or
 // vllm_xargs without kv_transfer_params. The check of such a request must not
-// decode those objects.
+// decode those objects, including ones whose strings hold escapes other than \u.
 func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	clean := map[string]any{
 		"token_ids":       json.RawMessage(`[1,2,3]`),
-		"vllm_xargs":      json.RawMessage(`{"k":"v"}`),
-		"sampling_params": json.RawMessage(`{"max_tokens":4,"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
+		"vllm_xargs":      json.RawMessage(`{"guided_json":"{\"type\":\"object\"}","guided_regex":"\\d+\\.\\d+"}`),
+		"sampling_params": json.RawMessage(`{"max_tokens":4,"stop":["\n\n","\t","<\/s>"],"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
 	}
 
 	require.Nil(t, FindTransferParams(clean))
+	require.Nil(t, FindExternalTextFields(clean))
 	require.Zero(t, testing.AllocsPerRun(100, func() {
 		_ = FindTransferParams(clean)
 		_ = FindExternalTextFields(clean)
 	}))
+}
+
+func BenchmarkFindTransferParams(b *testing.B) {
+	tests := []struct {
+		name, raw string
+	}{
+		{"no_escape", `{"max_tokens":24,"stop":["###"],"extra_args":{"session_id":"abc"}}`},
+		{"escapes", `{"max_tokens":24,"stop":["\n\n"],"guided_regex":"\\d+","extra_args":{"session_id":"abc"}}`},
+	}
+	for _, tc := range tests {
+		b.Run(tc.name, func(b *testing.B) {
+			body := map[string]any{FieldSamplingParams: json.RawMessage(tc.raw)}
+			b.ReportAllocs()
+			for b.Loop() {
+				FindTransferParams(body)
+			}
+		})
+	}
 }
 
 func TestBodyFieldsSanitizationPolicy(t *testing.T) {
