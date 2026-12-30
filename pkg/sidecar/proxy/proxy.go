@@ -705,6 +705,7 @@ func (s *Server) createProxyHandler(
 			logger.Error(writeErr, "failed to send error response to client")
 		}
 	}
+	newProxy.BufferPool = sharedProxyBufferPool
 	cache.Add(hostPort, newProxy)
 
 	return newProxy, nil
