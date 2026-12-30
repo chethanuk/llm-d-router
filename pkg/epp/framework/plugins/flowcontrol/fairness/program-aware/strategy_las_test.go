@@ -282,6 +282,27 @@ func TestLAS_Pick_DeprioritizesProgramAfterTruncatedStreamWithEvents(t *testing.
 		"alpha accrued 2*500=1000 service from StreamedEvents and must rank behind beta (20)")
 }
 
+// Doubling alpha's completion count exceeds the int64 range where int is 64 bits wide.
+func TestLAS_Pick_DeprioritizesProgramWithVeryLargeReportedUsage(t *testing.T) {
+	s := &LASStrategy{weightService: 1.0, weightHeadWait: 0.0}
+	now := time.Now()
+
+	alphaResp := &fwkrh.Response{EndOfStream: true}
+	alphaResp.Usage.PromptTokens = 10
+	alphaResp.Usage.CompletionTokens = math.MaxInt/2 + 1
+	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "alpha"}, alphaResp)
+	betaResp := &fwkrh.Response{EndOfStream: true}
+	betaResp.Usage.PromptTokens = 10
+	betaResp.Usage.CompletionTokens = 5
+	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "beta"}, betaResp)
+
+	idA, qA := makeInfo("alpha", now)
+	idB, qB := makeInfo("beta", now)
+	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
+	require.NotNil(t, got)
+	assert.Equal(t, "beta", got.FlowKey().ID)
+}
+
 func TestLAS_OnCompleted_NilSafe(t *testing.T) {
 	s := &LASStrategy{}
 	s.OnCompleted(nil, nil, &fwkrh.Response{EndOfStream: true})
