@@ -335,3 +335,23 @@ func TestRangeNormalize(t *testing.T) {
 	assert.InDelta(t, 0.25, rangeNormalize(2.5, 0, 10), 0.001)
 	assert.True(t, math.IsNaN(rangeNormalize(0, 1, 1)) || rangeNormalize(0, 1, 1) == 0.5)
 }
+
+func TestLAS_Pick_DeprioritizesProgramWithVeryLargeReportedUsage(t *testing.T) {
+	s := &LASStrategy{weightService: 1.0, weightHeadWait: 0.0}
+	now := time.Now()
+
+	alphaResp := &fwkrh.Response{EndOfStream: true}
+	alphaResp.Usage.PromptTokens = 10
+	alphaResp.Usage.CompletionTokens = math.MaxInt/2 + 1
+	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "alpha"}, alphaResp)
+	betaResp := &fwkrh.Response{EndOfStream: true}
+	betaResp.Usage.PromptTokens = 10
+	betaResp.Usage.CompletionTokens = 5
+	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "beta"}, betaResp)
+
+	idA, qA := makeInfo("alpha", now)
+	idB, qB := makeInfo("beta", now)
+	got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
+	require.NotNil(t, got)
+	assert.Equal(t, "beta", got.FlowKey().ID)
+}
