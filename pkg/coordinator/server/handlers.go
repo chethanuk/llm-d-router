@@ -455,7 +455,7 @@ func readRequestBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error)
 
 // decodeRequestBody parses a JSON object body, applying inspectedRequestFields.
 func decodeRequestBody(raw []byte) (map[string]any, error) {
-	return reqcommon.DecodeRequestBody(raw, inspectedRequestFields)
+	return reqcommon.DecodeRequestBodyWithTokenArrays(raw, inspectedRequestFields)
 }
 
 // classifyPipelineError maps a pipeline error to a client-facing status and

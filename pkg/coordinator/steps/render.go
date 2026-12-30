@@ -220,7 +220,13 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
-	tokenIDs, err := extractTokenIDs(reqCtx.Body["token_ids"])
+	rawTokenIDs := reqCtx.Body["token_ids"]
+	if a, ok := rawTokenIDs.(reqcommon.TokenArray); ok {
+		if err := s.checkTokenLimit(a.Len()); err != nil {
+			return err
+		}
+	}
+	tokenIDs, err := extractTokenIDs(rawTokenIDs)
 	if err != nil {
 		return fmt.Errorf("render: %w", err)
 	}
@@ -285,6 +291,15 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 	prompt := reqCtx.Body["prompt"]
 
 	switch p := prompt.(type) {
+	case reqcommon.TokenArray:
+		if err := s.checkTokenLimit(p.Len()); err != nil {
+			return err
+		}
+		reqCtx.TokenIDs = p.IDs()
+		reqCtx.PreTokenized = nil
+		logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", p.Len())
+		return nil
+
 	case string:
 		// /v1/completions/render returns an array with one element per prompt.
 		// We reject batched prompts above, so we always expect length 1. We

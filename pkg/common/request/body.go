@@ -32,6 +32,29 @@ import (
 // length. Callers must not mutate raw or any returned json.RawMessage in
 // place; replace the map entry to modify a field.
 func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]any, error) {
+	return decodeRequestBody(raw, inspected, decodeAny)
+}
+
+// DecodeRequestBodyWithTokenArrays is DecodeRequestBody, except that an
+// inspected prompt or token_ids holding a TokenArray is not expanded.
+func DecodeRequestBodyWithTokenArrays(raw []byte, inspected map[string]struct{}) (map[string]any, error) {
+	return decodeRequestBody(raw, inspected, func(k string, v json.RawMessage) (any, error) {
+		if k == FieldPrompt || k == fieldTokenIDs {
+			if a, ok := newTokenArray(v); ok {
+				return a, nil
+			}
+		}
+		return decodeAny(k, v)
+	})
+}
+
+func decodeAny(_ string, v json.RawMessage) (any, error) {
+	var decoded any
+	err := json.Unmarshal(v, &decoded)
+	return decoded, err
+}
+
+func decodeRequestBody(raw []byte, inspected map[string]struct{}, decode func(string, json.RawMessage) (any, error)) (map[string]any, error) {
 	var parsed map[string]any
 	ok, err := VisitJSONObject(raw, func(k string, v json.RawMessage, _ bool) error {
 		if parsed == nil {
@@ -41,8 +64,8 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 			parsed[k] = v
 			return nil
 		}
-		var decoded any
-		if err := json.Unmarshal(v, &decoded); err != nil {
+		decoded, err := decode(k, v)
+		if err != nil {
 			return err
 		}
 		parsed[k] = decoded
@@ -70,8 +93,8 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 			parsed[k] = v
 			continue
 		}
-		var decoded any
-		if err := json.Unmarshal(v, &decoded); err != nil {
+		decoded, err := decode(k, v)
+		if err != nil {
 			return nil, err
 		}
 		parsed[k] = decoded
