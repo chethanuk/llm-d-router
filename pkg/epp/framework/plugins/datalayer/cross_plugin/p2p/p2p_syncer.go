@@ -51,6 +51,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
@@ -240,6 +241,9 @@ type keySpec struct {
 type sentValue struct {
 	data   []byte
 	sentAt time.Time
+	// load is a copy of the value that data encodes, set if hasLoad.
+	load    attrconcurrency.InFlightLoad
+	hasLoad bool
 }
 
 // receivedEndpoint holds the values that peers sent for one endpoint.
@@ -662,15 +666,16 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		hasFirst = true
 	}
 
-	// Published bytes are immutable. Capture only the slice headers so a slow
-	// contributor or a large comparison cannot block other publishers.
+	// data, load and hasLoad of a published entry are immutable. Capture only the
+	// pointers so a slow contributor or a large comparison cannot block other
+	// publishers.
 	now := time.Now()
-	recent := make([][]byte, len(endpointIDs))
+	recent := make([]*sentValue, len(endpointIDs))
 	s.sendMu.Lock()
 	sent := s.sent[spec.StateKey]
 	for i, endpointID := range endpointIDs {
 		if prev := sent[endpointID]; prev != nil && now.Sub(prev.sentAt) < s.refreshInterval {
-			recent[i] = prev.data
+			recent[i] = prev
 		}
 	}
 	s.sendMu.Unlock()
@@ -685,6 +690,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	}
 
 	values := make(map[string][]byte)
+	var loads map[string]attrconcurrency.InFlightLoad
 	var unheld []string
 	var prototype fwkdl.Cloneable
 	for i, endpointID := range endpointIDs {
@@ -702,18 +708,36 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			unheld = append(unheld, endpointID)
 			continue
 		}
+		prev := recent[i]
+		// Only InFlightLoad is compared before encoding: it holds plain numbers,
+		// while another type may share data that its contributor changes.
+		var snapshot attrconcurrency.InFlightLoad
+		load, isLoad := value.(*attrconcurrency.InFlightLoad)
+		isLoad = isLoad && load != nil
+		if isLoad {
+			snapshot = *load
+			if prev != nil && prev.hasLoad && prev.load == snapshot {
+				continue
+			}
+		}
 		data, err := crossreplica.EncodeValue(value)
 		if err != nil {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: encode: %w", err)
 			continue
 		}
-		if bytes.Equal(recent[i], data) {
+		if prev != nil && bytes.Equal(prev.data, data) {
 			continue
 		}
 		if prototype == nil {
 			prototype = value
 		}
 		values[endpointID] = data
+		if isLoad {
+			if loads == nil {
+				loads = make(map[string]attrconcurrency.InFlightLoad, len(endpointIDs)-i)
+			}
+			loads[endpointID] = snapshot
+		}
 	}
 
 	if len(unheld) > 0 {
@@ -744,7 +768,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		jobs, v1Msgs, recordFailures := s.encodeValuesV2(spec.StateKey, values, failures)
 		// A delete must see the snapshot in both sent and the v2 queues.
 		s.sendMu.Lock()
-		queued = s.recordSentLocked(spec.StateKey, values, recordFailures, now)
+		queued = s.recordSentLocked(spec.StateKey, values, loads, recordFailures, now)
 		s.queueTransfersV2(0, jobs)
 		s.sendMu.Unlock()
 		for _, msg := range v1Msgs {
@@ -756,7 +780,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 			msgs = append(msgs, msg)
 			return nil
 		})
-		queued = s.recordSent(spec.StateKey, values, failures, now)
+		queued = s.recordSent(spec.StateKey, values, loads, failures, now)
 		for _, msg := range msgs {
 			s.enqueue(msg)
 		}
@@ -768,14 +792,14 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 }
 
 // recordSent records the values about to be queued, read at now, and returns
-// how many there are.
-func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
+// how many there are. loads holds those that are an InFlightLoad.
+func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, loads map[string]attrconcurrency.InFlightLoad, failures map[string]error, now time.Time) int {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	return s.recordSentLocked(key, values, failures, now)
+	return s.recordSentLocked(key, values, loads, failures, now)
 }
 
-func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
+func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byte, loads map[string]attrconcurrency.InFlightLoad, failures map[string]error, now time.Time) int {
 	if s.sent[key] == nil {
 		s.sent[key] = make(map[string]*sentValue)
 	}
@@ -784,7 +808,8 @@ func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byt
 		if _, failed := failures[endpointID]; failed {
 			continue
 		}
-		s.sent[key][endpointID] = &sentValue{data: data, sentAt: now}
+		load, hasLoad := loads[endpointID]
+		s.sent[key][endpointID] = &sentValue{data: data, sentAt: now, load: load, hasLoad: hasLoad}
 		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
 		queued++
 	}
