@@ -464,6 +464,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.tolerations` | Tolerations for EPP pods. | `[]` |
 | `router.epp.topologySpreadConstraints` | Topology spread constraints for EPP pods. Each entry needs a `labelSelector` matching the EPP pod labels. | `[]` |
 | `router.epp.priorityClassName` | PriorityClass for EPP pods. | `""` |
+| `router.epp.deploymentAnnotations` | String-valued annotations added to the EPP Deployment's `metadata.annotations`. | `{}` |
 | `router.epp.podLabels` | Extra labels added to the EPP pod template. | `{}` |
 | `router.epp.podSecurityContext` | Pod-level `securityContext` for EPP pods, inherited by the EPP, proxy sidecar, and sidecar-mode latency predictor containers. | `{}` |
 | `router.epp.securityContext` | Container-level `securityContext` for the EPP container. | `{}` |
