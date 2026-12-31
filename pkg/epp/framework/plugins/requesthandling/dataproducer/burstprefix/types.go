@@ -119,6 +119,8 @@ type candidate struct {
 type entry struct {
 	hashes     [][]prefixhash.BlockHash
 	candidates []candidate
+	// canceled marks a request that left the batch before it sealed.
+	canceled bool
 	// enqueued is when the request joined the batch, used to report the window wait.
 	enqueued time.Time
 	// assigned is the replica ID this request is steered to, filled when the batch
@@ -131,6 +133,8 @@ type entry struct {
 // together once sealed.
 type batch struct {
 	entries []*entry
-	sealed  chan struct{}
-	closed  bool
+	// canceled counts the entries marked canceled.
+	canceled int
+	sealed   chan struct{}
+	closed   bool
 }
