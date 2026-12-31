@@ -243,6 +243,9 @@ func StripTransferParams(body map[string]any) []string {
 // ([[int, ...], ...]). String prompts, string arrays, empty arrays, and
 // malformed elements return false.
 func isTokenArrayCompletionsPrompt(prompt any) bool {
+	if _, ok := prompt.(TokenArray); ok {
+		return true
+	}
 	arr, ok := prompt.([]any)
 	if !ok || len(arr) == 0 {
 		return false
