@@ -105,8 +105,8 @@ router:
     # unreachable, for active/passive resiliency.
     failOpen: true
 
-    # Envoy ext_proc per-message timeout. The default FULL_DUPLEX_STREAMED body
-    # modes skip this timer. A per-route processing-mode override can enable it.
+    # Envoy ext_proc per-message timeout. See the Proxy Sidecar Parameters
+    # section of config/charts/README.md for when it applies.
     extProcMessageTimeout: "1000s"
 
     # How long Envoy keeps an idle connection to a model server. Keep it below the
