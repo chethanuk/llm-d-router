@@ -375,7 +375,10 @@ draining.
    client status (`classifyPipelineError`):
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
-     the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
+     the Gateway) is forwarded with that same `4xx` and the message from its JSON error
+     envelope, if present;
+   - a media download rejected by the media host returns `502 Bad Gateway` without the
+     host's error message; error metrics still use the host's status;
    - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
      the render service, or an HTTP `prefill` leg got `503` or, with `kv-nixl`, finished as
      `abort` without a KV handoff; see [Step re-runs](#step-re-runs)) returns
@@ -384,7 +387,6 @@ draining.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
 
-   Upstream response bodies are logged server-side only and never returned to the client.
    A step returning `ErrPipelineDone` instead stops the pipeline and reports success, used
    by `conditional-decode` when the decode worker serves the request directly. A step that
    answers the client with an error status itself returns a `ResponseWrittenError`: the
