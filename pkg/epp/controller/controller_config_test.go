@@ -18,11 +18,14 @@ limitations under the License.
 package controller
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
@@ -151,7 +154,9 @@ func TestPopulateWithDiscovery(t *testing.T) {
 			fakeDiscovery.Resources = tt.apiResourceLists
 
 			cc := &ControllerConfig{}
-			cc.populateWithDiscovery(fakeDiscovery)
+			if err := cc.populateWithDiscovery(fakeDiscovery); err != nil {
+				t.Fatalf("populateWithDiscovery() error = %v", err)
+			}
 
 			if cc.hasInferenceObjective != tt.wantInferenceObjective {
 				t.Errorf("populateWithDiscovery() hasInferenceObjective = %v, want %v", cc.hasInferenceObjective, tt.wantInferenceObjective)
@@ -193,5 +198,55 @@ func TestPopulateControllerConfig_Disable(t *testing.T) {
 	err := c.PopulateControllerConfig(nil)
 	if err != nil {
 		t.Errorf("expected nil error, got %v", err)
+	}
+}
+
+func TestPopulateControllerConfig_DiscoveryReply(t *testing.T) {
+	const (
+		v1Path       = "/apis/llm-d.ai/v1"
+		v1alpha2Path = "/apis/llm-d.ai/v1alpha2"
+		served       = `{"kind":"APIResourceList","resources":[{"kind":"InferenceObjective"},{"kind":"InferenceModelRewrite"}]}`
+	)
+	tests := []struct {
+		name string
+		// status per discovery path; 200 serves both kinds, unlisted paths are 404.
+		status  map[string]int
+		wantErr bool
+		wantGV  schema.GroupVersion
+	}{
+		{name: "nothing_served"},
+		{name: "only_v1alpha2_served", status: map[string]int{v1alpha2Path: http.StatusOK}, wantGV: inferenceAPIGV},
+		{name: "all_lookups_unavailable", status: map[string]int{v1Path: http.StatusServiceUnavailable, v1alpha2Path: http.StatusServiceUnavailable}, wantErr: true},
+		{name: "v1_unavailable_v1alpha2_served", status: map[string]int{v1Path: http.StatusServiceUnavailable, v1alpha2Path: http.StatusOK}, wantErr: true},
+		{name: "v1_served_v1alpha2_unavailable", status: map[string]int{v1Path: http.StatusOK, v1alpha2Path: http.StatusServiceUnavailable}, wantErr: true},
+		{name: "v1alpha2_unavailable_v1_absent", status: map[string]int{v1alpha2Path: http.StatusServiceUnavailable}, wantErr: true},
+		{name: "forbidden", status: map[string]int{v1Path: http.StatusForbidden}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch status := tt.status[r.URL.Path]; status {
+				case http.StatusOK:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(served))
+				case 0:
+					http.NotFound(w, r)
+				default:
+					http.Error(w, http.StatusText(status), status)
+				}
+			}))
+			defer server.Close()
+
+			cc := NewControllerConfig(true)
+			err := cc.PopulateControllerConfig(&rest.Config{Host: server.URL})
+
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("PopulateControllerConfig() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && cc.InferenceObjectiveGV != tt.wantGV {
+				t.Errorf("InferenceObjectiveGV = %v, want %v", cc.InferenceObjectiveGV, tt.wantGV)
+			}
+		})
 	}
 }
