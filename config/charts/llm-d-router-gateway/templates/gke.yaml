@@ -36,7 +36,7 @@ spec:
         portSpecification: "USE_FIXED_PORT"
         port: {{ $port }}
         {{- if $modelServers.grpcServiceName }}
-        grpcServiceName: {{ $modelServers.grpcServiceName | quote }}
+        grpcServiceName: {{ include "llm-d-router.quote" $modelServers.grpcServiceName }}
         {{- end }}
     {{- end }}
 {{- $eppHealthPort := int (.Values.router.epp.grpcHealthPort | default 9003) }}
