@@ -164,8 +164,8 @@ func TestStaleTouchDoesNotRewindRecency(t *testing.T) {
 	}
 }
 
-// An adapter the pod reports active (running or queued) must
-// not be chosen as a victim, and must count toward Blocked.
+// An adapter estimated on GPU and in the pod's last reported running label
+// must not be chosen as the GPU victim, and must count toward Blocked.
 func TestObserveActiveProtectsResidentAdapter(t *testing.T) {
 	p := NewPod(2, 4)
 	served(p, "a", 1)
@@ -180,14 +180,14 @@ func TestObserveActiveProtectsResidentAdapter(t *testing.T) {
 	}
 }
 
-// ActiveModels includes queued adapters, so it is not evidence of execution:
+// ActiveModels can be out of date, so it is not evidence of execution:
 // it must not touch recency or create residency.
 func TestObserveActiveDoesNotCreateResidency(t *testing.T) {
 	p := NewPod(1, 3)
 	served(p, "a", 1)
 	p.ObserveActive([]string{"x"})
 	if got := p.Admit("x").Tier; got != Absent {
-		t.Fatalf("Admit(x).Tier = %v, want Absent (active may mean queued)", got)
+		t.Fatalf("Admit(x).Tier = %v, want Absent (the report can be out of date)", got)
 	}
 	served(p, "b", 2)
 	p.ObserveActive([]string{"a"}) // a is in CPU, not GPU

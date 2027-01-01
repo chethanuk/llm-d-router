@@ -89,9 +89,8 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 		_, active := m.ActiveModels[request.TargetModel]
 		_, waiting := m.WaitingModels[request.TargetModel]
 
-		// ActiveModels and WaitingModels share the same source in current vLLM,
-		// so take the union to count each adapter once. This may change later if
-		// vLLM adds native support.
+		// ActiveModels and WaitingModels hold the same adapters with vLLM v0.36.0's default frontend,
+		// so take the union to count each adapter once.
 		unionCount := len(m.ActiveModels)
 		for k := range m.WaitingModels {
 			if _, ok := m.ActiveModels[k]; !ok {
@@ -100,11 +99,10 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 		}
 
 		// MaxActiveModels is 0 until the model server has reported max_lora.
-		// vLLM publishes vllm:lora_requests_info only once its engine has
-		// stepped, so an endpoint that has not served a request yet reports
-		// nothing. Treat that as unknown capacity, not as no capacity: scoring
-		// it 0.0 keeps requests away from it, so it never reports and stays
-		// at 0.0.
+		// vLLM's Rust frontend does not publish vllm:lora_requests_info before
+		// the first request. Treat that as unknown capacity, not as no capacity:
+		// scoring it 0.0 keeps requests away from it, so it never reports and
+		// stays at 0.0.
 		hasCapacity := m.MaxActiveModels == 0 || unionCount < m.MaxActiveModels
 
 		switch {
@@ -112,8 +110,8 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 			scores[endpoint] = 1.0
 		case hasCapacity:
 			scores[endpoint] = 0.8
-		// Unreachable against current vLLM (waiting implies active), but
-		// reachable with the simulator and future backends.
+		// Unreachable with vLLM v0.36.0's default frontend, whose labels hold the same adapters, but
+		// reachable with its Rust frontend, the simulator and other backends.
 		case waiting:
 			scores[endpoint] = 0.6
 		default:

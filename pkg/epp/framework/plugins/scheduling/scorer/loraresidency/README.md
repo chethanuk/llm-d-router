@@ -14,7 +14,7 @@ The plugin keeps one recency order per pod, built from evidence that an adapter 
 - **Started** (first successful response chunk): the adapter executed and is touched.
 - **Finished** (end of stream): a started request touches the adapter again. A request that ends before it started leaves no trace.
 
-The `max_lora` label of `vllm:lora_requests_info`, scraped as `MaxActiveModels`, sets each pod's GPU slots. Adapters reported active in `ActiveModels` (running or queued) are never chosen as GPU victims, and they count toward a pod being blocked. They do not make an adapter resident, because a queued adapter need not be loaded.
+The `max_lora` label of `vllm:lora_requests_info`, scraped as `MaxActiveModels`, sets each pod's GPU slots. Adapters that the scorer places on GPU and that are in `ActiveModels` (the last running label that the server reported) are never chosen as GPU victims, and they count toward a pod being blocked. They do not make an adapter resident, because the last report does not prove that it is still loaded.
 
 Endpoint lifecycle events keep the estimate per endpoint object. A deleted or replaced pod starts empty, and callbacks for requests on it are dropped. A candidate snapshot whose metrics were scraped before its pod was replaced is neither observed nor recorded, and a deleted candidate is scored as a pod that holds nothing.
 
@@ -39,7 +39,7 @@ Scores are min-max normalized over the candidates: the cheapest pod scores `1.0`
 
 ## Choosing a LoRA scorer
 
-`lora-affinity-scorer` reads only the scraped `running_lora_adapters` and `waiting_lora_adapters` labels and keeps no state. Use it when adapters fit in the pods' GPU slots, or when traffic reaches the pods through more than this EPP.
+`lora-affinity-scorer` reads only the scraped `max_lora`, `running_lora_adapters` and `waiting_lora_adapters` labels and keeps no state. Use it when adapters fit in the pods' GPU slots, or when traffic reaches the pods through more than this EPP.
 
 `lora-residency-scorer` keeps an estimate of each pod's GPU and CPU-cache adapters from the requests it routes, and prices the evictions a placement causes by demand. Use it when there are more adapters than GPU slots, so that misses and evictions decide latency, and the EPP routes all traffic to the pods.
 
@@ -93,6 +93,6 @@ The plugin is alpha and needs `--allow-experimental-plugins`.
 ## Operational notes
 
 - The estimate is never reconciled with what the pods hold. It covers only traffic this EPP routes: requests sent to the pods another way, adapters loaded through the vLLM API without a request, and evictions vLLM makes on its own are not seen, and the error they cause does not decay. An EPP restart, or a newly elected leader when there is more than one replica, starts empty.
-- Until a pod reports `max_lora`, it is treated as having one GPU slot. vLLM publishes the gauge only after a step, so an idle pod reports no value (see llm-d/llm-d-router#3361).
+- Until a pod reports `max_lora`, it is treated as having one GPU slot. In vLLM v0.36.0, the default Python frontend reports it at startup, but the Rust frontend reports no value before the first request (see llm-d/llm-d-router#3361).
 - The scorer does not consider pod load. A hot adapter stays on its pod even when that pod is overloaded, and queue-depth scorers may not see it either, because vLLM grows its batches rather than queueing requests. Pair it with an `endpoint-attribute-scorer` on `RunningRequestsSize` if that matters.
 - The default costs were not tuned. On H100 with vLLM v0.31.0, a CPU-to-GPU copy measured 0.03 to 0.24 of a load from storage, falling with rank.

@@ -228,7 +228,7 @@ func (s *Plugin) Score(ctx context.Context, req *fwksched.InferenceRequest, endp
 				if m.MaxActiveModels > 0 { // 0 means unreported
 					p.SetCapacity(m.MaxActiveModels, s.cpuSlots)
 				}
-				// ActiveModels is running OR queued, so it protects, never touches.
+				// ActiveModels does not prove that an adapter is running now, so it protects, never touches.
 				p.ObserveActive(slices.Collect(maps.Keys(m.ActiveModels)))
 			}
 		} else {

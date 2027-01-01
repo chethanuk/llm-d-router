@@ -151,10 +151,23 @@ The model server MUST expose the following LoRA adapter metrics via the same Pro
   * `max_lora`: The maximum number of adapters that can be loaded to GPU memory to serve a batch.
     Requests will be queued if the model server has reached MaxActiveAdapter and cannot load the
     requested adapter. Example: `"max_lora": "8"`.
-  * `running_lora_adapters`: A comma separated list of adapters that are currently loaded in GPU
-    memory and ready to serve requests. Example: `"running_lora_adapters": "adapter1, adapter2"`
+  * `running_lora_adapters`: A comma separated list of adapters that have running requests. Leave out
+    an adapter that is loaded but has no requests.
+    Example: `"running_lora_adapters": "adapter1, adapter2"`
   * `waiting_lora_adapters` (required by `lora-affinity-scorer` only): A comma separated list of
-    adapters that are waiting to be served. Example: `"waiting_lora_adapters": "adapter1, adapter2"`
+    adapters that have queued requests. A model server that does not track these can list the same
+    adapters as in `running_lora_adapters`.
+    Example: `"waiting_lora_adapters": "adapter1, adapter2"`
+
+In vLLM v0.36.0, the default Python frontend lists an adapter in both labels while it has an unfinished
+request that has produced output. A request that finishes on its first output may never appear in a
+Python sample. An adapter whose unfinished requests have produced no output is in neither Python label.
+The opt-in Rust frontend lists that adapter in `waiting_lora_adapters`. After a preemption, either
+frontend can still list the adapter as running.
+
+An idle model server should publish a newer sample with both labels empty, so that the EPP drops stale
+adapters; the default Python frontend does, while the Rust frontend removes the series and the EPP keeps
+the last adapters it read.
 
 ## Prefix Cache Reuse
 
