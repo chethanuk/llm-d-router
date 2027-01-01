@@ -1713,3 +1713,239 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
 	}), 1e-9)
 }
+
+// Keep the expected limit independent of the implementation so this test runs on main.
+const mirrorTestPayloadLimit = 32 << 20
+
+func TestMirrorSubmitRetainedPayloadLimit(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(4)
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit))
+	require.True(t, admitted, "a payload at the limit fits")
+	step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+
+	retained := 0
+	for len(submit.submitCh) != 0 {
+		job := <-submit.submitCh
+		retained += len(job.payload)
+		for range job.targets {
+			coordmetrics.DecMirrorInflight()
+		}
+	}
+	require.Equal(t, mirrorTestPayloadLimit, retained, "queued payload bytes must stay within the limit")
+}
+
+func TestMirrorSubmitDropsPreserveBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fillQueue bool
+	}{
+		{name: "payload_larger_than_limit"},
+		{name: "queue_slots_exhausted", fillQueue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step, submit := newPausedMirrorSubmit(1)
+			submit.targets[0].prod = &mirrorSubmitTestProducer{}
+			req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+			bodySize := mirrorTestPayloadLimit + 1
+			if tc.fillQueue {
+				_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+				require.True(t, admitted)
+				bodySize = 1
+			}
+
+			_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, bodySize))
+			require.False(t, admitted)
+			if tc.fillQueue {
+				runPendingMirrorSubmit(t, submit)
+			}
+			_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit))
+			require.True(t, admitted, "the entire budget must be available after the drop")
+			runPendingMirrorSubmit(t, submit)
+		})
+	}
+}
+
+func TestMirrorSubmitReleasesBudgetWhenEnqueueContextIsCanceled(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
+	submit.targets[0].prod = &mirrorSubmitTestProducer{}
+	primary := miniredis.RunT(t)
+	submit.primaryRDB = redis.NewClient(&redis.Options{Addr: primary.Addr()})
+	t.Cleanup(func() { _ = submit.primaryRDB.Close() })
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, admitted := step.mirrorRequest(ctx, req, asyncModeEnqueue, "team-a", time.Minute, nil)
+	require.False(t, admitted)
+	require.Empty(t, submit.submitCh)
+
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit))
+	require.True(t, admitted)
+	runPendingMirrorSubmit(t, submit)
+}
+
+func TestMirrorSubmitReleasesPayloadAfterCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "shadow_success"},
+		{name: "shadow_error", err: errors.New("shadow write failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step, submit := newPausedMirrorSubmit(1)
+			submit.targets[0].prod = &mirrorSubmitTestProducer{err: tc.err}
+			req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+			body := make([]byte, mirrorTestPayloadLimit)
+
+			for range 2 {
+				_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+				require.True(t, admitted)
+				job := <-submit.submitCh
+				_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+				require.False(t, admitted, "taking a job off the queue must not release its budget")
+				job.metaWritten = true
+				submit.executeSubmitJob(t.Context(), job)
+			}
+		})
+	}
+}
+
+func TestMirrorSubmitKeepsPayloadBudgetDuringShadowWrite(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
+	prod := &cancelledMirrorSubmitProducer{started: make(chan struct{})}
+	submit.targets[0].prod = prod
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	body := make([]byte, mirrorTestPayloadLimit)
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+	require.True(t, admitted)
+	job := <-submit.submitCh
+	job.metaWritten = true
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		submit.executeSubmitJob(ctx, job)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	select {
+	case <-prod.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mirror submit worker never called the shadow producer")
+	}
+
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+	require.False(t, admitted, "the running shadow write still holds the full payload budget")
+	cancel()
+	<-done
+
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+	require.True(t, admitted, "canceling the shadow write releases the payload budget")
+	submit.targets[0].prod = &mirrorSubmitTestProducer{}
+	runPendingMirrorSubmit(t, submit)
+}
+
+func TestMirrorSubmitConcurrentPayloadAdmission(t *testing.T) {
+	const submitters = 64
+	step, submit := newPausedMirrorSubmit(submitters)
+	submit.targets[0].prod = &mirrorSubmitTestProducer{}
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	body := make([]byte, 1<<20)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for range submitters {
+		wg.Go(func() {
+			<-start
+			step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	require.Len(t, submit.submitCh, mirrorTestPayloadLimit/len(body))
+	for len(submit.submitCh) != 0 {
+		runPendingMirrorSubmit(t, submit)
+	}
+}
+
+func TestMirrorSubmitShutdownDiscardsQueuedPayload(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(2)
+	db := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: db.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	prod := &cancelledMirrorSubmitProducer{started: make(chan struct{})}
+	submit.primaryRDB = rdb
+	submit.targets[0].rdb = redis.NewClient(&redis.Options{Addr: db.Addr()})
+	submit.targets[0].prod = prod
+	submit.bgCancel = func() {}
+	submit.drainTimeout = time.Millisecond
+	workerCtx, cancel := context.WithCancel(t.Context())
+	submit.workerCancel = cancel
+	t.Cleanup(func() { assert.NoError(t, submit.close()) })
+	submit.workerWG.Go(func() { submit.runSubmitWorker(workerCtx) })
+
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	body := make([]byte, mirrorTestPayloadLimit/2)
+	for range 2 {
+		_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+		require.True(t, admitted)
+	}
+	select {
+	case <-prod.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mirror submit worker never called the shadow producer")
+	}
+
+	require.NoError(t, submit.close())
+	require.Empty(t, submit.submitCh)
+	require.Zero(t, submit.submitUsed)
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+	require.False(t, admitted)
+}
+
+type cancelledMirrorSubmitProducer struct {
+	scriptedShadowProducer
+	started chan struct{}
+	once    sync.Once
+}
+
+func (p *cancelledMirrorSubmitProducer) SubmitRequest(ctx context.Context, _ api.Request) error {
+	p.once.Do(func() { close(p.started) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func newPausedMirrorSubmit(queueSize int) (*Step, *mirrorManager) {
+	submit := &mirrorManager{
+		targets:  []*mirrorTarget{{}},
+		submitCh: make(chan mirrorSubmitJob, queueSize),
+		draining: make(chan struct{}),
+		logger:   logr.Discard(),
+	}
+	return &Step{cfg: &asyncBrokerConfig{}, mirrors: submit}, submit
+}
+
+func runPendingMirrorSubmit(t *testing.T, submit *mirrorManager) {
+	t.Helper()
+	require.NotEmpty(t, submit.submitCh)
+	job := <-submit.submitCh
+	job.metaWritten = true
+	submit.executeSubmitJob(t.Context(), job)
+}
+
+type mirrorSubmitTestProducer struct {
+	scriptedShadowProducer
+	err error
+}
+
+func (p *mirrorSubmitTestProducer) SubmitRequest(context.Context, api.Request) error {
+	return p.err
+}
