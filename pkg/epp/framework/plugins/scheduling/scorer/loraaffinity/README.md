@@ -15,7 +15,7 @@ For each candidate endpoint, the plugin checks endpoint metrics for the request'
 
 The checks run in that order. The `0.8` check counts adapters that have requests running or waiting, not adapters loaded on the GPU: vLLM reports an adapter only while it has requests, so an endpoint whose slots hold idle adapters still scores `0.8`.
 
-Against current vLLM the `0.6` tier is unreachable. vLLM lists every adapter that has requests in both its running and its waiting label, so a waiting target is already in `ActiveModels` and scores `1.0`. The tier is reachable with the simulator and other backends.
+With vLLM's default frontend the `0.6` tier is unreachable. It lists every adapter that has requests in both its running and its waiting label, so a waiting target is already in `ActiveModels` and scores `1.0`. The tier is reachable with vLLM's Rust frontend, the simulator and other backends.
 
 ## Scheduling intent
 

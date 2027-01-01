@@ -27,7 +27,7 @@ type Metrics struct {
 	// ActiveModels holds only adapters that have at least one running or queued request.
 	ActiveModels map[string]int
 	// WaitingModels is intended to track adapters with only queued requests,
-	// but current vLLM populates it with the same adapters as in ActiveModels.
+	// but vLLM's default frontend populates it with the same adapters as in ActiveModels.
 	// Not useful until vLLM replaces it with a residency signal.
 	WaitingModels map[string]int
 	// MaxActiveModels is the maximum number of adapters the model server can load (max_lora).

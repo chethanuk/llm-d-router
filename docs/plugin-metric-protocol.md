@@ -151,14 +151,18 @@ The model server MUST expose the following LoRA adapter metrics via the same Pro
   * `max_lora`: The maximum number of adapters that can be loaded to GPU memory to serve a batch.
     Requests will be queued if the model server has reached MaxActiveAdapter and cannot load the
     requested adapter. Example: `"max_lora": "8"`.
-  * `running_lora_adapters`: A comma separated list of adapters that have running requests.
+  * `running_lora_adapters`: A comma separated list of adapters that have running or queued
+    requests. Leave out an adapter that is loaded but has no requests.
     Example: `"running_lora_adapters": "adapter1, adapter2"`
   * `waiting_lora_adapters` (required by `lora-affinity-scorer` only): A comma separated list of
-    adapters that have queued requests. Example: `"waiting_lora_adapters": "adapter1, adapter2"`
+    adapters that have queued requests. A model server that does not track these separately can list
+    the same adapters as in `running_lora_adapters`.
+    Example: `"waiting_lora_adapters": "adapter1, adapter2"`
 
-  An adapter that is loaded but has no requests is in neither label. vLLM's default Python frontend
-  lists every adapter that has running or queued requests in both labels. Its opt-in Rust frontend
-  (`VLLM_USE_RUST_FRONTEND=1`) lists running and queued adapters separately.
+In vLLM v0.36.0, the default Python frontend lists the same adapters in both labels. The opt-in Rust
+frontend lists an adapter that has only queued requests in `waiting_lora_adapters` alone. For that
+adapter, `lora-affinity-scorer` scores the endpoint `0.8`, or `0.6` when it has no capacity, instead
+of `1.0`, and `lora-residency-scorer` does not treat the adapter as active on the endpoint.
 
 ## Prefix Cache Reuse
 

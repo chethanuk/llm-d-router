@@ -89,7 +89,7 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 		_, active := m.ActiveModels[request.TargetModel]
 		_, waiting := m.WaitingModels[request.TargetModel]
 
-		// ActiveModels and WaitingModels share the same source in current vLLM,
+		// ActiveModels and WaitingModels hold the same adapters with vLLM's default frontend,
 		// so take the union to count each adapter once. This may change later if
 		// vLLM adds native support.
 		unionCount := len(m.ActiveModels)
@@ -112,8 +112,8 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 			scores[endpoint] = 1.0
 		case hasCapacity:
 			scores[endpoint] = 0.8
-		// Unreachable against current vLLM (waiting implies active), but
-		// reachable with the simulator and future backends.
+		// Unreachable with vLLM's default frontend (waiting implies active), but
+		// reachable with its Rust frontend, the simulator and other backends.
 		case waiting:
 			scores[endpoint] = 0.6
 		default:
