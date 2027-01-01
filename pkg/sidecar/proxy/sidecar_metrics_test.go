@@ -3713,6 +3713,10 @@ func TestHandleNIXLV2ParallelWritePrefillOutcomes(t *testing.T) {
 		status     int
 		body       string
 		disconnect bool
+		// contentLength replaces the length declared with the status.
+		contentLength string
+		// leaveOnReturn cancels the client as the prefill proxy returns.
+		leaveOnReturn bool
 		// leaveOnLog cancels the client once the sidecar logs this, which
 		// is after prefill failed and before the failure is handled.
 		leaveOnLog string
@@ -3722,6 +3726,12 @@ func TestHandleNIXLV2ParallelWritePrefillOutcomes(t *testing.T) {
 	}{
 		{name: "client_disconnects_before_response", disconnect: true},
 		{name: "client_disconnects_during_body", status: http.StatusOK, body: "{", disconnect: true},
+		{name: "client_disconnects_during_error_body", status: http.StatusInternalServerError, body: `{"error":`,
+			disconnect: true, wantErrors: 1},
+		{name: "client_disconnects_after_oversized_length", status: http.StatusOK, disconnect: true,
+			contentLength: strconv.Itoa(reqcommon.MaxPrefillResponseBytes + 1), wantErrors: 1},
+		{name: "client_leaves_as_upstream_error_completes", status: http.StatusBadGateway, body: `{"error":"down"}`,
+			leaveOnReturn: true, wantErrors: 1},
 		{name: "upstream_error_status", status: http.StatusInternalServerError, body: `{"error":"boom"}`,
 			wantCode: http.StatusInternalServerError, wantBody: "boom", wantErrors: 1},
 		{name: "upstream_drops_body", status: http.StatusOK, body: "{",
@@ -3749,6 +3759,9 @@ func TestHandleNIXLV2ParallelWritePrefillOutcomes(t *testing.T) {
 				if tt.status != 0 {
 					if tt.status == http.StatusOK {
 						w.Header().Set("Content-Length", "100")
+					}
+					if tt.contentLength != "" {
+						w.Header().Set("Content-Length", tt.contentLength)
 					}
 					w.WriteHeader(tt.status)
 					_, _ = io.WriteString(w, tt.body)
@@ -3779,6 +3792,9 @@ func TestHandleNIXLV2ParallelWritePrefillOutcomes(t *testing.T) {
 			if tt.status != 0 {
 				s.prefillerProxies.Add(prefillURL.Host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					prefillProxy.ServeHTTP(&writeHeaderSignal{ResponseWriter: w, written: sent}, r)
+					if tt.leaveOnReturn {
+						cancel()
+					}
 				}))
 			}
 			var left atomic.Bool
@@ -3812,13 +3828,12 @@ func TestHandleNIXLV2ParallelWritePrefillOutcomes(t *testing.T) {
 				WithContext(context.WithValue(ctx, http.ServerContextKey, &http.Server{})))
 			before := snapshotStageMetrics(t)
 			rw := httptest.NewRecorder()
-			s.handleNIXLV2(rw, req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+			w, written := captureResponseStatus(rw)
+			s.handleNIXLV2(w, req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
 
 			assert.Equal(t, tt.leaveOnLog != "", left.Load())
-			if tt.disconnect || tt.leaveOnLog != "" {
-				// The recorder keeps 200 and no body when nothing is written.
-				assert.Equal(t, http.StatusOK, rw.Code)
-				assert.Empty(t, rw.Body.String())
+			if tt.disconnect || tt.leaveOnReturn || tt.leaveOnLog != "" {
+				assert.Zero(t, written.statusCode, "nothing must be written for a client that left")
 			} else {
 				assert.Equal(t, tt.wantCode, rw.Code)
 				assert.Contains(t, rw.Body.String(), tt.wantBody)

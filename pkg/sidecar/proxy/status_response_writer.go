@@ -41,6 +41,8 @@ type bufferedResponseWriter struct {
 	bodyLimit      int
 	overflowed     bool
 	discardSuccess bool
+	// onStatus, if set, is called when the final status is written.
+	onStatus func()
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -73,6 +75,9 @@ func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
 		return
 	}
 	w.statusCode = statusCode
+	if w.onStatus != nil {
+		w.onStatus()
+	}
 	if w.bodyLimit <= 0 || (w.discardSuccess && !isHTTPError(statusCode)) {
 		return
 	}

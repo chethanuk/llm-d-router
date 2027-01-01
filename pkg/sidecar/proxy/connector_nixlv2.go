@@ -837,12 +837,17 @@ func (s *Server) executeNIXLV2WriteParallel(
 	go func() {
 		defer close(prefillDone)
 		defer prefillSpan.End()
-		pw := &bufferedResponseWriter{}
+		// dispatchCtx is also cancelled by the sidecar itself, so only parentCtx
+		// reports a disconnect.
+		statusBeforeDisconnect := false
+		pw := &bufferedResponseWriter{onStatus: func() { statusBeforeDisconnect = parentCtx.Err() == nil }}
 		prefillErr = servePrefill(prefillHandler, pw, preq)
-		// Read as prefill ends, so a failure that precedes a disconnect is
-		// counted. dispatchCtx is also cancelled by the sidecar itself.
-		prefillClientGone = parentCtx.Err() != nil
 		aborted := errors.Is(prefillErr, errPrefillAborted)
+		// A disconnect makes the proxy write its own 502 or interrupts the body.
+		// An earlier error status, a complete response or an oversized one is
+		// prefill's own outcome.
+		prefillClientGone = parentCtx.Err() != nil &&
+			(!statusBeforeDisconnect || aborted && !prefillAttemptFailed(pw))
 		prefillFailed = prefillErr != nil
 		if !prefillFailed {
 			prefillResp = pw
