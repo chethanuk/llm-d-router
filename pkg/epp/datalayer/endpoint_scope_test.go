@@ -464,3 +464,39 @@ func TestRegisterScopeSpecs_ConcurrentReadsAndWrites(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestScopeBuffer_ReservedInvocationsKeepIndependentScopes(t *testing.T) {
+	first := &producerPlugin{testPlugin{name: "reserve-first", produces: map[fwkplugin.DataKey]any{producedKey: nil}}}
+	second := &producerPlugin{testPlugin{name: "reserve-second", produces: map[fwkplugin.DataKey]any{undeclaredKey: nil}}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{first, second})
+	request := &fwksched.InferenceRequest{}
+	endpoints := []fwksched.Endpoint{newEndpoint(t)}
+	var buffer ScopeBuffer
+	buffer.ReserveInvocations(2)
+	logger := logr.Discard()
+
+	previous, previousEndpoints, previousViolations := buffer.ScopeInvocation(logger, "Scorer", first, request, endpoints)
+	// Copy the wrapper because the next call overwrites the buffer-owned wrapper.
+	previousEndpoint := *previousEndpoints[0].(*ScopedEndpoint)
+	current, _, currentViolations := buffer.ScopeInvocation(logger, "Scorer", second, request, endpoints)
+	current.PutAttribute(undeclaredKey, "second")
+	_, _, fallbackViolations := buffer.ScopeInvocation(logger, "Scorer", second, request, endpoints)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		previous.PutAttribute(undeclaredKey, "stale")
+		previousEndpoint.Put(undeclaredKey, cloneableStr("stale"))
+	}()
+	<-done
+
+	value, ok := current.GetAttribute(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, "second", value)
+	endpointValue, ok := endpoints[0].Get(undeclaredKey)
+	require.True(t, ok)
+	assert.Equal(t, cloneableStr("secret"), endpointValue)
+	assert.Error(t, previousViolations.Write())
+	assert.NoError(t, currentViolations.Write())
+	assert.NoError(t, fallbackViolations.Write())
+}

@@ -337,15 +337,19 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin, typedName fwkplugin.Ty
 }
 
 func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
+	scope := new(invocationScope)
+	initializeInvocationScope(scope, logger, extensionPoint, p)
+	return scope
+}
+
+func initializeInvocationScope(scope *invocationScope, logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) {
 	typedName := p.TypedName()
 	spec := scopeSpecFor(logger, p, typedName)
-	return &invocationScope{
-		allowedPut:     spec.allowedPut,
-		allowedGet:     spec.allowedGet,
-		typedName:      typedName,
-		extensionPoint: extensionPoint,
-		logger:         logger,
-	}
+	scope.allowedPut = spec.allowedPut
+	scope.allowedGet = spec.allowedGet
+	scope.typedName = typedName
+	scope.extensionPoint = extensionPoint
+	scope.logger = logger
 }
 
 // ScopeBuffer reuses ScopedEndpoint wrappers and endpoint slices across
@@ -362,6 +366,26 @@ type ScopeBuffer struct {
 	scoped    []fwksched.Endpoint
 	unscoped  []fwksched.Endpoint
 	lastScope *invocationScope
+	scopes    []invocationScope
+}
+
+// ReserveInvocations allocates one scope per upcoming plugin invocation.
+// Each slot is used once because a scoped request can outlive the plugin call.
+// A retained scoped request keeps the entire batch of scopes alive.
+func (b *ScopeBuffer) ReserveInvocations(count int) {
+	if count > 1 {
+		b.scopes = make([]invocationScope, count)
+	}
+}
+
+func (b *ScopeBuffer) nextScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
+	if len(b.scopes) == 0 {
+		return newInvocationScope(logger, extensionPoint, p)
+	}
+	scope := &b.scopes[0]
+	b.scopes = b.scopes[1:]
+	initializeInvocationScope(scope, logger, extensionPoint, p)
+	return scope
 }
 
 func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
@@ -384,7 +408,7 @@ func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksche
 // Scope confines endpoints to the plugin's declarations and reuses the
 // buffer's backing slices.
 func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, p)
+	scope := b.nextScope(logger, extensionPoint, p)
 	return b.scopeEndpoints(scope, endpoints), &scope.violations
 }
 
@@ -393,7 +417,7 @@ func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplug
 func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
-	scope := newInvocationScope(logger, extensionPoint, p)
+	scope := b.nextScope(logger, extensionPoint, p)
 	var scopedReq *fwksched.InferenceRequest
 	if request != nil {
 		scopedReq = request.WithAttributeScope(scope)
