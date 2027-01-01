@@ -60,6 +60,16 @@ func chatBodyWithPayload(payload fwkrequest.RequestPayload) *fwkrequest.Inferenc
 	}
 }
 
+func responsesWithReturnPromptText(value any) *fwkrequest.InferenceRequestBody {
+	return &fwkrequest.InferenceRequestBody{
+		Responses: &fwkrequest.ResponsesRequest{},
+		Payload: fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: value,
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[3,4]}`),
+		},
+	}
+}
+
 func TestProduce_UsesClientPromptTokenIDs(t *testing.T) {
 	tests := map[string]struct {
 		params any
@@ -126,6 +136,60 @@ func TestProduce_ClientPromptTokenIDsOnEveryChatShapedAPI(t *testing.T) {
 			body.Payload = fwkrequest.PayloadMap{
 				reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[3,4]}`),
 			}
+			req := &scheduling.InferenceRequest{Body: body}
+
+			require.NoError(t, p.Produce(context.Background(), req, nil))
+
+			require.NotNil(t, req.Body.TokenizedRequest)
+			assert.Equal(t, []uint32{3, 4}, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
+		})
+	}
+}
+
+func TestProduce_ClientPromptTokenIDsKeptWithoutReturnPromptText(t *testing.T) {
+	ids := json.RawMessage(`{"prompt_token_ids":[3,4]}`)
+	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
+		"chat_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: false, reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`false`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_zero": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: float64(0), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_zero": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`0`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_string_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: "false", reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_string_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`"false"`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_string_uppercase_false": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: "FALSE", reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_null": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: nil, reqcommon.FieldKVTransferParams: ids,
+		}),
+		"chat_raw_null": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`null`), reqcommon.FieldKVTransferParams: ids,
+		}),
+		"responses_false":        responsesWithReturnPromptText(false),
+		"responses_null":         responsesWithReturnPromptText(json.RawMessage(`null`)),
+		"responses_zero":         responsesWithReturnPromptText(float64(0)),
+		"responses_raw_zero":     responsesWithReturnPromptText(json.RawMessage(`0`)),
+		"responses_decimal_zero": responsesWithReturnPromptText(json.Number("0.0")),
+		"responses_empty_string": responsesWithReturnPromptText(""),
+		"responses_empty_array":  responsesWithReturnPromptText(json.RawMessage(`[]`)),
+		"responses_empty_object": responsesWithReturnPromptText(map[string]any{}),
+		"messages_true": {Messages: &fwkrequest.MessagesRequest{}, Payload: fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: true, reqcommon.FieldKVTransferParams: ids,
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPlugin(failingTokenizer(t))
 			req := &scheduling.InferenceRequest{Body: body}
 
 			require.NoError(t, p.Produce(context.Background(), req, nil))
@@ -292,6 +356,10 @@ func TestProduce_KVPromptTokenIDsWithReasoningTextOptions(t *testing.T) {
 		},
 		"return prompt text false": {
 			payload: fwkrequest.PayloadMap{reqcommon.FieldReturnPromptText: false},
+			want:    clientTokens,
+		},
+		"return_prompt_text_zero": {
+			payload: fwkrequest.PayloadMap{reqcommon.FieldReturnPromptText: json.RawMessage(`0`)},
 			want:    clientTokens,
 		},
 		"echo as a string": {
@@ -486,6 +554,31 @@ func TestProduce_ClientPromptTokenIDsFallsBackToBackend(t *testing.T) {
 			reqcommon.FieldEcho:             true,
 			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
 		}),
+		"return_prompt_text_true": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: true,
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
+		"return_prompt_text_string": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: "true",
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
+		"return_prompt_text_raw_number": chatBodyWithPayload(fwkrequest.PayloadMap{
+			reqcommon.FieldReturnPromptText: json.RawMessage(`1`),
+			reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+		}),
+		"responses_string_false":    responsesWithReturnPromptText("false"),
+		"responses_string_zero":     responsesWithReturnPromptText(json.RawMessage(`"0"`)),
+		"responses_nonzero":         responsesWithReturnPromptText(json.Number("-1")),
+		"responses_nonempty_array":  responsesWithReturnPromptText([]any{false}),
+		"responses_nonempty_object": responsesWithReturnPromptText(json.RawMessage(`{"k":null}`)),
+		"responses_invalid_json":    responsesWithReturnPromptText(json.RawMessage(`[`)),
+		"return_prompt_text_responses": {
+			Responses: &fwkrequest.ResponsesRequest{},
+			Payload: fwkrequest.PayloadMap{
+				reqcommon.FieldReturnPromptText: true,
+				reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[7]}`),
+			},
+		},
 		"raw payload": chatBodyWithPayload(fwkrequest.RawPayload(`{}`)),
 		"completions text prompt": {
 			Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Raw: "hi"}},

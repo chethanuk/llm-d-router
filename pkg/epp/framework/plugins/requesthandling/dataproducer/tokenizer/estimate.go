@@ -238,6 +238,12 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		b.mmSalt = mmKwargsSalt(body.Payload)
 	}
 
+	// Older workers can report usage for the supplied IDs even when the
+	// client asks for prompt text. Keep that estimate out of calibration.
+	if b.calibrator != nil && promptTextWithSuppliedIDs(body) {
+		b.calibrator = nil
+	}
+
 	tp, err := b.estimate(ctx, body)
 	if err != nil || !hasTruncatePromptTokens(body) {
 		return tp, err
@@ -253,6 +259,18 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		tp.Prompts[i].TokenIDs = nil
 	}
 	return tp, nil
+}
+
+func promptTextWithSuppliedIDs(body *fwkrequest.InferenceRequestBody) bool {
+	if body.ChatCompletions == nil && body.Responses == nil {
+		return false
+	}
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok || !returnPromptTextEnabled(body, payload) {
+		return false
+	}
+	_, present := kvPromptTokenIDs(payload)
+	return present
 }
 
 func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -77,9 +78,10 @@ func hasContentParts(body *fwkrequest.InferenceRequestBody) bool {
 // a token-array completions prompt, a token-array embeddings input, or
 // kv_transfer_params.prompt_token_ids on a text-only chat-path request (see
 // chatPathTextOnly). Returns nil otherwise, when truncate_prompt_tokens is set
-// on completions or embeddings, or when echo is set, since vLLM then transforms
-// or renders the input instead of using the raw IDs. When the request carries
-// IDs that are not used, ignored names the reason.
+// on completions or embeddings, when echo is enabled, or when a Chat Completions
+// or Responses request asks for prompt text. In those cases vLLM transforms or
+// renders the input instead of using the raw IDs. When the request carries IDs
+// that are not used, ignored names the reason.
 func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32, ignored string) {
 	if body.Completions != nil {
 		// The completions path reads the prompt; it does not read
@@ -117,10 +119,70 @@ func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32
 	if echo, _ := payload[reqcommon.FieldEcho].(bool); echo {
 		return nil, "echo is set"
 	}
+	// vLLM renders chat completions and Responses requests that set
+	// return_prompt_text; Messages requests drop the field on conversion.
+	if returnPromptTextEnabled(body, payload) {
+		return nil, "return_prompt_text is set"
+	}
 	if parsed := parseTokenIDList(rawIDs); parsed != nil {
 		return [][]uint32{parsed}, ""
 	}
 	return nil, "malformed or empty"
+}
+
+// returnPromptTextEnabled reports whether vLLM renders the request instead of
+// reusing kv_transfer_params.prompt_token_ids because the client asked for the
+// prompt text. A Chat Completions request parses the field as a pydantic bool,
+// while Responses keeps the original JSON value and tests its Python truth value.
+// Messages requests drop the field when vLLM converts them.
+func returnPromptTextEnabled(body *fwkrequest.InferenceRequestBody, payload fwkrequest.PayloadMap) bool {
+	if body.Messages != nil {
+		return false
+	}
+	value, set := reqcommon.FieldValue(payload, reqcommon.FieldReturnPromptText)
+	if !set {
+		return false
+	}
+	if body.Responses != nil {
+		switch v := value.(type) {
+		case string:
+			return v != ""
+		case []any:
+			return len(v) != 0
+		case map[string]any:
+			return len(v) != 0
+		}
+	}
+	return pydanticBoolSet(value)
+}
+
+// pydanticBoolSet reports whether pydantic reads a boolean field value as true.
+// It accepts booleans, 0 and 1, and the true/false spellings in any letter case;
+// a value it cannot parse reaches the worker as a request error, so count it as
+// set.
+func pydanticBoolSet(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f != 0
+		}
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case string:
+		switch strings.ToLower(v) {
+		case "0", "off", "f", "false", "n", "no":
+			return false
+		case "1", "on", "t", "true", "y", "yes":
+			return true
+		}
+	}
+	return true
 }
 
 // hasTruncatePromptTokens reports whether the request carries a non-null
@@ -222,14 +284,11 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 	return false
 }
 
-// responsesNeedsRender reports whether vLLM may render a Responses request
-// instead of using the client's IDs: it does so to return the prompt text or
-// echo, and when the stored turn behind previous_response_id carries media,
-// which the request does not show.
+// Echo requires rendering, and a previous response can contain media that
+// the current request does not show.
 func responsesNeedsRender(body *fwkrequest.InferenceRequestBody) bool {
 	payload, _ := body.Payload.(fwkrequest.PayloadMap)
 	return body.Responses.PreviousResponseID != "" ||
-		reqcommon.BoolFieldEnabled(payload, reqcommon.FieldReturnPromptText) ||
 		reqcommon.BoolFieldEnabled(payload, reqcommon.FieldEcho)
 }
 
