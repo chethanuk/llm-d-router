@@ -24,8 +24,8 @@ import (
 
 // Metrics holds the latest metrics snapshot scraped from a pod.
 type Metrics struct {
-	// ActiveModels holds the adapters that the model server reports as having running
-	// requests. It leaves out adapters that are loaded but idle.
+	// ActiveModels holds the adapters in the last running label that the model server
+	// reported. It keeps them while the server reports no LoRA series.
 	ActiveModels map[string]int
 	// WaitingModels is intended to track adapters with only queued requests,
 	// but vLLM's default frontend populates it with the same adapters as in ActiveModels.

@@ -53,11 +53,11 @@ func parseStringToLoRASpec(spec string) (*LoRASpec, error) {
 // vLLM creates vllm:lora_requests_info only when LoRA is enabled, so a scrape
 // of a server without LoRA legitimately has no family present. With LoRA
 // enabled, the family has no series until the engine first reports scheduler
-// stats; after that it is set on every logging interval, with empty adapter
-// labels when no adapter has requests. Both "family missing" and "family
-// present but no matching labels" are reported as a nil metric so the extractor
-// can skip the LoRA section silently rather than incrementing
-// LlmdDataLayerExtractErrorsTotal on every poll (#926).
+// stats. When no adapter has requests, the default Python frontend reports
+// empty adapter labels and the Rust frontend removes the series. Both "family
+// missing" and "family present but no matching labels" are reported as a nil
+// metric so the extractor can skip the LoRA section silently rather than
+// incrementing LlmdDataLayerExtractErrorsTotal on every poll (#926).
 func (spec *LoRASpec) getLatestMetric(families sourcemetrics.PrometheusMetricMap, rank rankFilter) *dto.Metric {
 	family, exists := families[spec.Name]
 	if !exists || len(family.GetMetric()) == 0 {
