@@ -151,10 +151,14 @@ The model server MUST expose the following LoRA adapter metrics via the same Pro
   * `max_lora`: The maximum number of adapters that can be loaded to GPU memory to serve a batch.
     Requests will be queued if the model server has reached MaxActiveAdapter and cannot load the
     requested adapter. Example: `"max_lora": "8"`.
-  * `running_lora_adapters`: A comma separated list of adapters that are currently loaded in GPU
-    memory and ready to serve requests. Example: `"running_lora_adapters": "adapter1, adapter2"`
+  * `running_lora_adapters`: A comma separated list of adapters that have running requests.
+    Example: `"running_lora_adapters": "adapter1, adapter2"`
   * `waiting_lora_adapters` (required by `lora-affinity-scorer` only): A comma separated list of
-    adapters that are waiting to be served. Example: `"waiting_lora_adapters": "adapter1, adapter2"`
+    adapters that have queued requests. Example: `"waiting_lora_adapters": "adapter1, adapter2"`
+
+  An adapter that is loaded but has no requests is in neither label. vLLM's default Python frontend
+  lists every adapter that has running or queued requests in both labels. Its opt-in Rust frontend
+  (`VLLM_USE_RUST_FRONTEND=1`) lists running and queued adapters separately.
 
 ## Prefix Cache Reuse
 
