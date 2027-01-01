@@ -670,32 +670,25 @@ func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Req
 
 func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http.Request, uuidStr string, prefillResp *bufferedResponseWriter, prefillErr error) {
 	logger := log.FromContext(r.Context())
-	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+	// No response to relay: it was interrupted or exceeded the size limit.
+	if prefillResp == nil {
+		logger.Info("concurrent-dispatch: prefill failed; aborting decode",
+			"request_id", uuidStr, "error", prefillErr)
 		if err := errorBadGateway(w, r); err != nil {
 			logger.Error(err, "failed to send prefill error to client (concurrent-dispatch)")
 		}
 		return
 	}
-	status := http.StatusBadGateway
-	if prefillResp != nil {
-		status = prefillResp.statusCode
-		for key, values := range prefillResp.Header() {
-			for _, v := range values {
-				w.Header().Add(key, v)
-			}
+	for key, values := range prefillResp.Header() {
+		for _, v := range values {
+			w.Header().Add(key, v)
 		}
-	}
-	bodyBytes := 0
-	if prefillResp != nil {
-		bodyBytes = prefillResp.buffer.Len()
 	}
 	logger.Info("concurrent-dispatch: prefill failed; returning prefill error and aborting decode",
-		"request_id", uuidStr, "p_status", status, logBodyBytesKey, bodyBytes)
-	w.WriteHeader(status)
-	if prefillResp != nil {
-		if _, writeErr := w.Write(prefillResp.bodyBytes()); writeErr != nil {
-			logger.Error(writeErr, "failed to send prefill error to client (concurrent-dispatch)")
-		}
+		"request_id", uuidStr, "p_status", prefillResp.statusCode, logBodyBytesKey, prefillResp.buffer.Len())
+	w.WriteHeader(prefillResp.statusCode)
+	if _, writeErr := w.Write(prefillResp.bodyBytes()); writeErr != nil {
+		logger.Error(writeErr, "failed to send prefill error to client (concurrent-dispatch)")
 	}
 }
 
@@ -845,14 +838,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 		defer prefillSpan.End()
 		pw := &bufferedResponseWriter{}
 		prefillErr = servePrefill(prefillHandler, pw, preq)
-		if errors.Is(prefillErr, errPrefillAborted) {
-			if pCtx.Err() == nil {
-				prefillSpan.SetStatus(codes.Error, "prefill handler aborted")
-				cancel()
-				log.FromContext(pCtx).Error(nil, "concurrent-dispatch prefill handler aborted", "request_id", uuidStr)
-			}
-			return
-		}
+		aborted := errors.Is(prefillErr, errPrefillAborted)
 		prefillFailed = prefillErr != nil
 		if !prefillFailed {
 			prefillResp = pw
@@ -864,6 +850,14 @@ func (s *Server) executeNIXLV2WriteParallel(
 			semconv.LLMDPDProxyPrefillStatusCode(pw.statusCode),
 			semconv.LLMDPDProxyPrefillDurationMs(float64(prefillDuration.Milliseconds())),
 		)
+		if aborted {
+			if pCtx.Err() == nil {
+				prefillSpan.SetStatus(codes.Error, "prefill handler aborted")
+				cancel()
+				log.FromContext(pCtx).Error(nil, "concurrent-dispatch prefill handler aborted", "request_id", uuidStr)
+			}
+			return
+		}
 		if prefillFailed && pCtx.Err() == nil {
 			prefillSpan.SetStatus(codes.Error, "prefill request failed")
 			cancel() // KV will never arrive -> abort decode instead of hanging
@@ -958,8 +952,13 @@ func (s *Server) executeNIXLV2WriteParallel(
 			// Prefill failed: abort decode and return the prefill error verbatim.
 			cancel()
 			dcw.abort()
-			observeStageError(r.Context(), routing.StagePrefill)
 			clientResponded = true
+			// A client that disconnects fails prefill without a prefill failure.
+			if r.Context().Err() != nil {
+				logger.Info("client disconnected during prefill", "request_id", uuidStr)
+				break
+			}
+			observeStageError(r.Context(), routing.StagePrefill)
 			leg.relayPrefillFailure(w, r, uuidStr, prefillResp, prefillErr)
 		case <-timer.C:
 			// Prefill did not resolve within the backstop window: cancel both requests
@@ -997,10 +996,10 @@ func (s *Server) executeNIXLV2WriteParallel(
 	}
 
 	// Decode errors are attributed only when the commit point let decode's
-	// response reach the client. When the commit point wrote the response
-	// itself (prefill error or KV-wait timeout), decode's output was discarded
-	// and the failure is counted as a prefill error. Decode duration is also
-	// sampled on the KV-wait timeout, where decode waited the full timeout.
+	// response reach the client. When the commit point ended the request itself
+	// (prefill error, KV-wait timeout or client disconnect), decode's output was
+	// discarded and no decode error is counted. Decode duration is also sampled
+	// on the KV-wait timeout, where decode waited the full timeout.
 	if !clientResponded {
 		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
 		if decodeAborted.Load() || dcw.failed() || finalizeErr != nil {
