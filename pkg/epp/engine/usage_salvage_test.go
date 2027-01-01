@@ -794,7 +794,7 @@ func TestSGLangLogprobsUsageUnderLimit(t *testing.T) {
 
 // A count that is negative, fractional or out of range is not recorded from a
 // dropped line.
-func TestOversizedUsageLineInvalidCounts(t *testing.T) {
+func TestSalvageInvalidCounts(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -811,27 +811,9 @@ func TestOversizedUsageLineInvalidCounts(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			stream := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
-				`"}}],"usage":` + tc.usage + `}` + "\n\n" +
-				"data: [DONE]"
-
-			deps := SessionDeps{
-				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				Director:       &noopDirector{},
-			}
-			reqCtx := &Session{
-				deps: &deps,
-				RequestContext: requestcontrol.RequestContext{
-					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-				},
-			}
-			for i := 0; i < len(stream); i += 65536 {
-				end := min(i+65536, len(stream))
-				reqCtx.handleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
-			}
-
-			assert.Equal(t, tc.want, reqCtx.Usage)
+			got := scanDroppedSSEUsage([]byte(`data: {"usage":` + tc.usage + `}`))
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, *got)
 		})
 	}
 }
