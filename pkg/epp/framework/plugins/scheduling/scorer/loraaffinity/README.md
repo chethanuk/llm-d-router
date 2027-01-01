@@ -15,7 +15,7 @@ For each candidate endpoint, the plugin checks endpoint metrics for the request'
 
 The checks run in that order. The `0.8` check counts the adapters in the last reported labels, not the adapters loaded on the GPU. With vLLM's default frontend, both labels are empty when no adapter has requests, so an endpoint whose slots hold only idle adapters still scores `0.8`. The Rust frontend stops reporting the metric instead, so the endpoint keeps the last adapters it reported and can still count as full.
 
-With vLLM's default frontend the `0.6` tier is unreachable. Both its labels hold the same adapters, those with a request that has produced output, so a target whose requests have not started is in neither and scores `0.0` when the endpoint has no capacity. The tier is reachable with vLLM's Rust frontend, the simulator and other backends.
+With the default frontend of vLLM v0.36.0, the `0.6` tier is unreachable. Both its labels hold the same adapters, those with a request that has produced output, so a target whose requests have not started is in neither and scores `0.0` when the endpoint has no capacity. The tier is reachable with vLLM's Rust frontend, the simulator and other backends.
 
 ## Scheduling intent
 

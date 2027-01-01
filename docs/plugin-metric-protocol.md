@@ -161,8 +161,11 @@ The model server MUST expose the following LoRA adapter metrics via the same Pro
 
 In vLLM v0.36.0, the default Python frontend lists an adapter in both labels once one of its requests
 has produced output. An adapter whose requests have not started is in neither label. The opt-in Rust
-frontend lists that adapter in `waiting_lora_adapters`. On an endpoint with no capacity,
-`lora-affinity-scorer` scores it `0.0` with the Python frontend and `0.6` with the Rust frontend.
+frontend lists that adapter in `waiting_lora_adapters`.
+
+An idle model server should publish a newer sample with both labels empty, so that the EPP drops stale
+adapters; the default Python frontend does, while the Rust frontend removes the series and the EPP keeps
+the last adapters it read.
 
 ## Prefix Cache Reuse
 

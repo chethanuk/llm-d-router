@@ -90,8 +90,7 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 		_, waiting := m.WaitingModels[request.TargetModel]
 
 		// ActiveModels and WaitingModels hold the same adapters with vLLM's default frontend,
-		// so take the union to count each adapter once. This may change later if
-		// vLLM adds native support.
+		// so take the union to count each adapter once.
 		unionCount := len(m.ActiveModels)
 		for k := range m.WaitingModels {
 			if _, ok := m.ActiveModels[k]; !ok {
