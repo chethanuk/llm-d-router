@@ -228,9 +228,10 @@ func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) erro
 		case *steps.ReplaceMediaURLsStep:
 			hasReplaceMediaURLs = true
 		case *steps.EncodeStep:
-			// Before replace-media-urls, only native vLLM gRPC can supply
-			// media. It rejects a kv-sglang prefill or decode before reading
-			// the encoder descriptors.
+			// Before replace-media-urls, only vLLM gRPC legs can supply
+			// media: native requests, or HTTP generate translated to gRPC.
+			// They reject a kv-sglang prefill or decode before reading the
+			// encoder descriptors.
 			if !hasReplaceMediaURLs && (prefillKV == kv.SGLang || nextConsumerUsesSGLang(pipelineSteps[i+1:])) {
 				encodeEC, pendingEC = "", false
 				continue
