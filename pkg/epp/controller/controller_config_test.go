@@ -20,8 +20,11 @@ package controller
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery/fake"
@@ -206,17 +209,25 @@ const (
 	objectiveV1Alpha2Path = "/apis/llm-d.ai/v1alpha2"
 )
 
-// discoveryServer answers each path with its status. 200 serves both kinds and
-// unlisted paths are 404.
-func discoveryServer(t *testing.T, statuses map[string]int) *rest.Config {
+// discoveryServer answers the requests to each path with its statuses in order,
+// then repeats the last one. 200 serves both kinds and unlisted paths are 404.
+func discoveryServer(t *testing.T, statuses map[string][]int) *rest.Config {
 	t.Helper()
+	requests := make(map[string]*atomic.Int32, len(statuses))
+	for path := range statuses {
+		requests[path] = &atomic.Int32{}
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch status := statuses[r.URL.Path]; status {
+		replies, ok := statuses[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		n := int(requests[r.URL.Path].Add(1))
+		switch status := replies[min(n, len(replies))-1]; status {
 		case http.StatusOK:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"kind":"APIResourceList","resources":[{"kind":"InferenceObjective"},{"kind":"InferenceModelRewrite"}]}`))
-		case 0:
-			http.NotFound(w, r)
 		default:
 			http.Error(w, http.StatusText(status), status)
 		}
@@ -228,11 +239,12 @@ func discoveryServer(t *testing.T, statuses map[string]int) *rest.Config {
 func TestPopulateControllerConfig_AbsentCRDs(t *testing.T) {
 	tests := []struct {
 		name     string
-		statuses map[string]int
+		statuses map[string][]int
 		wantGV   schema.GroupVersion
 	}{
 		{name: "nothing_served"},
-		{name: "only_v1alpha2_served", statuses: map[string]int{objectiveV1Alpha2Path: http.StatusOK}, wantGV: inferenceAPIGV},
+		{name: "only_v1alpha2_served", statuses: map[string][]int{objectiveV1Alpha2Path: {http.StatusOK}}, wantGV: inferenceAPIGV},
+		{name: "only_v1_served", statuses: map[string][]int{objectiveV1Path: {http.StatusOK}}, wantGV: inferenceObjectiveV1GV},
 	}
 
 	for _, tt := range tests {
@@ -244,27 +256,43 @@ func TestPopulateControllerConfig_AbsentCRDs(t *testing.T) {
 			if cc.InferenceObjectiveGV != tt.wantGV {
 				t.Errorf("InferenceObjectiveGV = %v, want %v", cc.InferenceObjectiveGV, tt.wantGV)
 			}
+			if !cc.SecondaryObjectiveGV.Empty() {
+				t.Errorf("SecondaryObjectiveGV = %v, want empty", cc.SecondaryObjectiveGV)
+			}
 		})
 	}
 }
 
 func TestPopulateControllerConfig_DiscoveryError(t *testing.T) {
+	const unavailable = http.StatusServiceUnavailable
 	tests := []struct {
 		name     string
-		statuses map[string]int
+		statuses map[string][]int
+		wantGV   schema.GroupVersion
+		wantKind func(error) bool
 	}{
-		{name: "all_lookups_unavailable", statuses: map[string]int{objectiveV1Path: http.StatusServiceUnavailable, objectiveV1Alpha2Path: http.StatusServiceUnavailable}},
-		{name: "v1_unavailable_v1alpha2_served", statuses: map[string]int{objectiveV1Path: http.StatusServiceUnavailable, objectiveV1Alpha2Path: http.StatusOK}},
-		{name: "v1_served_v1alpha2_unavailable", statuses: map[string]int{objectiveV1Path: http.StatusOK, objectiveV1Alpha2Path: http.StatusServiceUnavailable}},
-		{name: "v1alpha2_unavailable_v1_absent", statuses: map[string]int{objectiveV1Alpha2Path: http.StatusServiceUnavailable}},
-		{name: "forbidden", statuses: map[string]int{objectiveV1Path: http.StatusForbidden}},
+		{name: "all_lookups_unavailable", statuses: map[string][]int{objectiveV1Path: {unavailable}, objectiveV1Alpha2Path: {unavailable}}, wantGV: inferenceObjectiveV1GV, wantKind: apierrors.IsServiceUnavailable},
+		{name: "v1_unavailable_v1alpha2_served", statuses: map[string][]int{objectiveV1Path: {unavailable}, objectiveV1Alpha2Path: {http.StatusOK}}, wantGV: inferenceObjectiveV1GV, wantKind: apierrors.IsServiceUnavailable},
+		{name: "v1_served_v1alpha2_unavailable", statuses: map[string][]int{objectiveV1Path: {http.StatusOK}, objectiveV1Alpha2Path: {unavailable}}, wantGV: inferenceAPIGV, wantKind: apierrors.IsServiceUnavailable},
+		{name: "v1_served_first_v1alpha2_lookup_unavailable", statuses: map[string][]int{objectiveV1Path: {http.StatusOK}, objectiveV1Alpha2Path: {unavailable, http.StatusOK}}, wantGV: inferenceAPIGV, wantKind: apierrors.IsServiceUnavailable},
+		{name: "v1_served_second_v1alpha2_lookup_unavailable", statuses: map[string][]int{objectiveV1Path: {http.StatusOK}, objectiveV1Alpha2Path: {http.StatusOK, unavailable}}, wantGV: inferenceAPIGV, wantKind: apierrors.IsServiceUnavailable},
+		{name: "v1alpha2_unavailable_v1_absent", statuses: map[string][]int{objectiveV1Alpha2Path: {unavailable}}, wantGV: inferenceAPIGV, wantKind: apierrors.IsServiceUnavailable},
+		{name: "forbidden", statuses: map[string][]int{objectiveV1Path: {http.StatusForbidden}}, wantGV: inferenceObjectiveV1GV, wantKind: apierrors.IsForbidden},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cc := NewControllerConfig(true)
-			if err := cc.PopulateControllerConfig(discoveryServer(t, tt.statuses)); err == nil {
+			err := cc.PopulateControllerConfig(discoveryServer(t, tt.statuses))
+			if err == nil {
 				t.Fatal("PopulateControllerConfig() error = nil, want error")
+			}
+			if !tt.wantKind(err) {
+				t.Errorf("PopulateControllerConfig() error kind = %v (%v)", apierrors.ReasonForError(err), err)
+			}
+			// The colon keeps llm-d.ai/v1 from matching llm-d.ai/v1alpha2.
+			if want := tt.wantGV.String() + ":"; !strings.Contains(err.Error(), want) {
+				t.Errorf("PopulateControllerConfig() error = %q, want it to contain %q", err, want)
 			}
 		})
 	}
