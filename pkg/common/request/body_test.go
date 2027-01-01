@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -124,6 +125,24 @@ func TestDecodeRequestBody(t *testing.T) {
 			raw:       `{"\u006dodel":1e1000,"model":"ok"}`,
 			inspected: map[string]struct{}{"model": {}},
 			want:      map[string]any{"model": "ok"},
+		},
+		{
+			name:      "duplicate_inspected_valid_then_overflow",
+			raw:       `{"model":"ok","model":1e1000}`,
+			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
+		{
+			name:      "escaped_duplicate_inspected_valid_then_overflow",
+			raw:       `{"model":"ok","\u006dodel":1e1000}`,
+			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
+		{
+			name:      "escaped_string_in_fallback",
+			raw:       `{"model":1e1000,"\u006dodel":"a\u00e9\n"}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{"model": "aé\n"},
 		},
 		{
 			name:      "inspected_field_overflow_errors",
@@ -324,6 +343,59 @@ func BenchmarkDecodeRequestBody(b *testing.B) {
 					b.Fatal(err)
 				}
 				_ = out
+			}
+		})
+	}
+}
+
+func TestTokenArraySurvivesSanitizedBodyReplacement(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"compact", "[1,2,3]"},
+		{"normalized", "[1.0, 2e0,3]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"prompt":` + tc.input + `,"kv_transfer_params":{"data":"` + strings.Repeat("x", 65536) + `"}}`)
+			body, err := DecodeRequestBodyWithTokenIDs(raw, map[string]struct{}{FieldPrompt: {}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			StripTransferParams(body)
+			clear(raw)
+			got, err := MarshalRequestBody(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != `{"prompt":[1,2,3]}` {
+				t.Fatalf("sanitized body = %s", got)
+			}
+		})
+	}
+}
+
+func TestPaddedTokenArrayStorage(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"long_exponent", "1e+" + strings.Repeat("0", 4<<20) + "1", "10"},
+		{"negative_exponent", "10E-" + strings.Repeat("0", 64) + "1", "1"},
+		{"zero_exponent", "-0e" + strings.Repeat("0", 64), "-0"},
+		{"one_gap", "1," + strings.Repeat(" ", 4<<20) + "2", "1,2"},
+		{"long_decimal", strings.Repeat("0."+strings.Repeat("0", 62)+",", 32767) + "0", strings.Repeat("0,", 32767) + "0"},
+		{"distributed", strings.Repeat("0"+strings.Repeat(" ", 62)+",", 32767) + "0", strings.Repeat("0,", 32767) + "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"prompt":[` + tc.input + `]}`)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			body, err := DecodeRequestBodyWithTokenIDs(raw, map[string]struct{}{FieldPrompt: {}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := MarshalRequestBody(body)
+			runtime.ReadMemStats(&after)
+			if err != nil || string(got) != `{"prompt":[`+tc.want+`]}` {
+				t.Fatalf("unexpected body of length %d, error = %v", len(got), err)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+				t.Fatalf("padded tokens allocated %d bytes, want at most 1 MiB", n)
 			}
 		})
 	}
