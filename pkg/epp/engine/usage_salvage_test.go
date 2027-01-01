@@ -791,3 +791,29 @@ func TestSGLangLogprobsUsageUnderLimit(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, want, got.Usage)
 }
+
+// A count that is negative, fractional or out of range is not recorded from a
+// dropped line.
+func TestSalvageInvalidCounts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		usage string
+		want  fwkrequest.Usage
+	}{
+		{name: "negative_completion", usage: `{"prompt_tokens":10,"completion_tokens":-5}`, want: fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}},
+		{name: "fractional_completion", usage: `{"prompt_tokens":10,"completion_tokens":10.9}`, want: fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}},
+		{name: "out_of_range_completion", usage: `{"prompt_tokens":10,"completion_tokens":1e30}`, want: fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}},
+		{name: "fractional_total", usage: `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":99.5}`, want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{name: "negative_cache_read", usage: `{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":-3}`, want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := scanDroppedSSEUsage([]byte(`data: {"usage":` + tc.usage + `}`))
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, *got)
+		})
+	}
+}

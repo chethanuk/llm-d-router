@@ -259,7 +259,7 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	var completion int
 	for _, key := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
 		if f, ok := fields[key].(float64); ok {
-			completion = int(f)
+			completion, _ = usagepkg.Count(f)
 			break
 		}
 	}
@@ -271,7 +271,7 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 		CompletionTokens: completion,
 	}
 	if f, ok := fields[reqcommon.FieldTotalTokens].(float64); ok {
-		usage.TotalTokens = int(f)
+		usage.TotalTokens, _ = usagepkg.Count(f)
 	}
 	if usage.TotalTokens == 0 {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
@@ -281,8 +281,10 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	}
 	// Anthropic reports the cache read at the root of the usage object.
 	if usage.PromptTokenDetails == nil {
-		if f, ok := fields[reqcommon.FieldCacheReadInputTokens].(float64); ok && int(f) != 0 {
-			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: int(f)}
+		if f, ok := fields[reqcommon.FieldCacheReadInputTokens].(float64); ok {
+			if cached, ok := usagepkg.Count(f); ok && cached != 0 {
+				usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: cached}
+			}
 		}
 	}
 	return usage
