@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -783,6 +785,20 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 		wantStreamedEvents int
 		wantErr            bool
 	}{
+		{
+			name:               "streaming_negative_prompt_and_cache",
+			body:               "data: " + `{"meta_info":{"prompt_tokens":-7,"completion_tokens":3,"cached_tokens":-2,"finish_reason":{"type":"stop"}}}` + "\n",
+			headers:            map[string]string{"content-type": "text/event-stream"},
+			want:               &fwkrequest.Usage{CompletionTokens: 3, TotalTokens: 3},
+			wantStreamedEvents: 1,
+		},
+		{
+			name:               "streaming_total_overflow",
+			body:               "data: " + `{"meta_info":{"prompt_tokens":` + strconv.Itoa(math.MaxInt) + `,"completion_tokens":1,"finish_reason":{"type":"stop"}}}` + "\n",
+			headers:            map[string]string{"content-type": "text/event-stream"},
+			want:               &fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1},
+			wantStreamedEvents: 1,
+		},
 		{
 			name: "non-streaming response",
 			body: `{"text":"hello","meta_info":{"prompt_tokens":10,"completion_tokens":5}}`,

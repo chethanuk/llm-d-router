@@ -139,6 +139,26 @@ func TestLAS_OnCompleted_AccumulatesWeightedCost(t *testing.T) {
 	assert.Equal(t, 200.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
 }
 
+func TestLAS_OnCompleted_LargeCompletionCost(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{
+		{"representable_json_number", math.MaxInt/2 + 1},
+		{"maximum_int", math.MaxInt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &LASStrategy{}
+			req := &fwksched.InferenceRequest{FairnessID: "alpha"}
+			resp := &fwkrh.Response{EndOfStream: true}
+			resp.Usage.PromptTokens = 1
+			resp.Usage.CompletionTokens = tc.count
+			s.OnCompleted(nil, req, resp)
+			assert.Equal(t, 1+2*float64(tc.count), s.getOrCreateState("alpha").Service(time.Now(), 0))
+		})
+	}
+}
+
 func TestLAS_OnCompleted_StreamedEventsFallback(t *testing.T) {
 	tests := []struct {
 		name             string

@@ -191,7 +191,7 @@ func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.Inference
 		return
 	}
 	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
-	cost := float64(weightInputToken*int64(promptTokens) + weightOutputToken*int64(completionTokens))
+	cost := weightInputToken*float64(promptTokens) + weightOutputToken*float64(completionTokens)
 	id := programIDFor(request)
 	service := s.getOrCreateState(id).AddService(cost, time.Now(), s.halfLifeSeconds)
 	setProgramGauge(s.attainedServiceTokens, id, service)

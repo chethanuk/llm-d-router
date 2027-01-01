@@ -32,6 +32,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -714,7 +715,7 @@ func salvageMetaInfo(obj []byte) *request.Usage {
 	if err := json.Unmarshal(obj, &meta); err != nil || !hasJSONValue(meta.FinishReason) {
 		return nil
 	}
-	return meta.tokenUsage()
+	return meta.validatedStreamUsage()
 }
 
 // ParseResponse extracts token usage and stream event counts from a /generate response.
@@ -787,9 +788,9 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		if parsed.Usage == nil {
-			parsed.Usage = event.MetaInfo.tokenUsage()
+			parsed.Usage = event.MetaInfo.validatedStreamUsage()
 		}
-		if event.MetaInfo.CompletionTokens != nil {
+		if event.MetaInfo.CompletionTokens != nil && *event.MetaInfo.CompletionTokens >= 0 {
 			if parsed.SampleCompletionTokens == nil {
 				parsed.SampleCompletionTokens = make(map[int]int, 1)
 			}
@@ -805,6 +806,23 @@ func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
 		return nil, err
 	}
 	return resp.MetaInfo.tokenUsage(), nil
+}
+
+func (m metaInfo) validatedStreamUsage() *request.Usage {
+	if m.PromptTokens != nil && *m.PromptTokens < 0 {
+		m.PromptTokens = nil
+	}
+	if m.CompletionTokens != nil && *m.CompletionTokens < 0 {
+		m.CompletionTokens = nil
+	}
+	if m.CachedTokens != nil && *m.CachedTokens < 0 {
+		m.CachedTokens = nil
+	}
+	counts := m.tokenUsage()
+	if counts != nil {
+		counts.TotalTokens, _ = usage.AddCounts(counts.PromptTokens, counts.CompletionTokens)
+	}
+	return counts
 }
 
 func (m metaInfo) tokenUsage() *request.Usage {

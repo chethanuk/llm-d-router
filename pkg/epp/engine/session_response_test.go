@@ -20,6 +20,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -1189,6 +1190,45 @@ func TestSessionHandleResponseBody_AnthropicUsageAccumulation(t *testing.T) {
 	outputTokens := findHistogramMetric(t, "llm_d_epp_request_output_tokens", labels)
 	require.Equal(t, uint64(1), outputTokens.GetSampleCount())
 	require.Equal(t, float64(200), outputTokens.GetSampleSum())
+}
+
+func TestSessionMessagesDisjointInput(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     int
+		delta     string
+		oversized bool
+		want      fwkrequest.Usage
+	}{
+		{"input_bucket_sum_overflow", math.MaxInt, `"cache_read_input_tokens":1,"output_tokens":5`, false, fwkrequest.Usage{CompletionTokens: 5, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 1}}},
+		{"input_bucket_sum_overflow_with_creation", math.MaxInt, `"cache_read_input_tokens":1,"cache_creation_input_tokens":2,"output_tokens":5`, false, fwkrequest.Usage{CompletionTokens: 5, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 1}}},
+		{"creation_bucket_sum_overflow", math.MaxInt - 1, `"cache_read_input_tokens":1,"cache_creation_input_tokens":1,"output_tokens":5`, false, fwkrequest.Usage{CompletionTokens: 5, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 1}}},
+		{"derived_total_overflow", math.MaxInt, `"output_tokens":5`, false, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 5}},
+		{"salvaged_prompt_output_only_delta", 25, `"output_tokens":5`, true, fwkrequest.Usage{PromptTokens: 32, CompletionTokens: 5, TotalTokens: 37, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 7}}},
+		{"salvaged_prompt_explicit_zero_delta", 25, `"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":5`, true, fwkrequest.Usage{PromptTokens: 32, CompletionTokens: 5, TotalTokens: 37, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 7}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+				Director:       &noopDirector{},
+			})
+			sess.ModelServerStreaming = true
+			sess.Request.Headers = map[string]string{":path": "/v1/messages"}
+			sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+			sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+			start := `data: {"type":"message_start","message":{"usage":{"input_tokens":` + strconv.Quote(strconv.Itoa(tc.input)) + `}}}` + "\n\n"
+			if tc.oversized {
+				start = `data: {"type":"message_start","message":{"content":"` + strings.Repeat("x", maxSSELineBytes) + `","usage":{"input_tokens":25,"cache_read_input_tokens":7}}}` + "\n\n"
+			}
+
+			delta := `data: {"type":"message_delta","usage":{` + tc.delta + `}}` + "\n\n"
+			sess.OnResponseBodyChunk(ctx, []byte(start), false)
+			sess.OnResponseBodyChunk(ctx, []byte(delta), true)
+			assert.Equal(t, tc.want, sess.Usage)
+		})
+	}
 }
 
 func TestSessionHandleResponseBody_AnthropicCumulativeUsage(t *testing.T) {

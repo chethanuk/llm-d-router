@@ -17,6 +17,8 @@ limitations under the License.
 package usage
 
 import (
+	"math"
+
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
@@ -63,6 +65,14 @@ func OpenAITokens(fields map[string]any) Tokens {
 	return t
 }
 
+// AddCounts adds non-negative token counts when their sum fits in an int.
+func AddCounts(a, b int) (int, bool) {
+	if a < 0 || b < 0 || a > math.MaxInt-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
 // MergeTokens folds the counts of one usage block into the counts accumulated
 // for a response. A zero is read as unreported and leaves the accumulated
 // value alone, and a later zero cached count only fills in a cached count that
@@ -82,7 +92,7 @@ func MergeTokens(dst *Tokens, src Tokens) {
 		dst.TotalTokens = src.TotalTokens
 		return
 	}
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	dst.TotalTokens, _ = AddCounts(dst.PromptTokens, dst.CompletionTokens)
 }
 
 // MessagesInput holds the three Messages API input counts. input_tokens counts
@@ -132,5 +142,10 @@ func (in *MessagesInput) Merge(src MessagesInput) {
 // PromptTokens returns the prompt the server processed, the sum of the three
 // counts.
 func (in MessagesInput) PromptTokens() int {
-	return in.Uncached + in.CacheRead + in.CacheCreation
+	sum, ok := AddCounts(in.Uncached, in.CacheRead)
+	if !ok {
+		return 0
+	}
+	sum, _ = AddCounts(sum, in.CacheCreation)
+	return sum
 }

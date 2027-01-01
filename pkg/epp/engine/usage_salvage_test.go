@@ -18,6 +18,8 @@ package engine
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -64,6 +66,46 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 	assert.Equal(t, 2901, reqCtx.Usage.PromptTokens, "usage must be salvaged from the dropped line")
 	assert.Equal(t, 42, reqCtx.Usage.CompletionTokens)
 	assert.Equal(t, 2943, reqCtx.Usage.TotalTokens)
+}
+
+func TestOversizedChatUsageValidatesCounts(t *testing.T) {
+	tests := []struct {
+		name  string
+		usage string
+		want  fwkrequest.Usage
+	}{
+		{"negative", `{"prompt_tokens":10,"completion_tokens":-5}`, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}},
+		{"fractional", `{"prompt_tokens":10,"completion_tokens":10.9}`, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}},
+		{"out_of_range", `{"prompt_tokens":10,"completion_tokens":1e30}`, fwkrequest.Usage{PromptTokens: 10, TotalTokens: 10}},
+		{"negative_total", `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":-1}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{"fractional_total", `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":99.5}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{"out_of_range_total", `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":1e30}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{"negative_cache_read", `{"prompt_tokens":10,"completion_tokens":2,"cache_read_input_tokens":-7}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{"fractional_cache_read", `{"prompt_tokens":10,"completion_tokens":2,"cache_read_input_tokens":4.5}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{"out_of_range_cache_read", `{"prompt_tokens":10,"completion_tokens":2,"cache_read_input_tokens":1e30}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}},
+		{"reported_string_counts", `{"prompt_tokens":10,"completion_tokens":"2","total_tokens":"15","cache_read_input_tokens":"7"}`, fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 15, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 7}}},
+		{"large_numeric_completion", `{"prompt_tokens":1,"completion_tokens":` + strconv.Itoa(math.MaxInt/2+1) + "}", fwkrequest.Usage{PromptTokens: 1, CompletionTokens: math.MaxInt/2 + 1, TotalTokens: math.MaxInt/2 + 2}},
+		{"large_string_completion", `{"prompt_tokens":1,"completion_tokens":` + strconv.Quote(strconv.Itoa(math.MaxInt)) + "}", fwkrequest.Usage{PromptTokens: 1, CompletionTokens: math.MaxInt}},
+		{"sum_overflow", `{"prompt_tokens":` + strconv.Quote(strconv.Itoa(math.MaxInt)) + `,"completion_tokens":1}`, fwkrequest.Usage{PromptTokens: math.MaxInt, CompletionTokens: 1}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Session{
+				deps: &SessionDeps{
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+					Director:       &noopDirector{},
+				},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
+			}
+			line := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
+				`"}}],"usage":` + tc.usage + "}\n"
+			s.handleResponseBody(t.Context(), []byte(line), true)
+			assert.Equal(t, tc.want, s.Usage)
+		})
+	}
 }
 
 // A response.completed event far above the cap repeats instructions and output before
@@ -178,6 +220,23 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	}, reqCtx.Usage)
 }
 
+func TestOversizedSGLangUsageIgnoresNegativeCounts(t *testing.T) {
+	s := &Session{
+		deps: &SessionDeps{
+			ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+			Director:       &noopDirector{},
+		},
+		RequestContext: requestcontrol.RequestContext{
+			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
+	}
+	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) + `","meta_info":{"prompt_tokens":-7,"completion_tokens":3,"cached_tokens":-2,"finish_reason":{"type":"stop"}}}` + "\n\n"
+	s.handleResponseBody(t.Context(), []byte(line), true)
+	assert.Equal(t, fwkrequest.Usage{CompletionTokens: 3, TotalTokens: 3}, s.Usage)
+}
+
 // A parallel-sampling final event over maxSSELineBytes loses its sample index
 // when salvaged, but its completion tokens must still add to the other samples
 // whichever order the samples finish in.
@@ -194,13 +253,26 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 
 	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"input_token_logprobs":[` + logprobs + `],"finish_reason":{"type":"stop"}}}` + "\n\n"
 
-	for name, stream := range map[string]string{
-		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
-		"oversized sample first": running + big + small + "data: [DONE]\n\n",
-		// No chunk lists a sample, so only the salvaged counts can be summed.
-		"every sample oversized": running + big0 + big + "data: [DONE]\n\n",
-	} {
-		t.Run(name, func(t *testing.T) {
+	huge := strings.Replace(big, `"completion_tokens":5`, `"completion_tokens":`+strconv.Itoa(math.MaxInt), 1)
+	tests := []struct {
+		name       string
+		events     string
+		completion int
+		total      int
+	}{
+		{"oversized_sample_last", small + big, 8, 18},
+		{"oversized_sample_first", big + small, 8, 18},
+		{"every_sample_oversized", big0 + big, 8, 18},
+		{"indexed_sample_sum_overflow", small + huge, 0, 0},
+		{"salvaged_sample_sum_overflow", big0 + huge, 0, 0},
+		{"negative_salvaged_sample", small + strings.Replace(big, `"completion_tokens":5`, `"completion_tokens":-7`, 1), 3, 13},
+		{"negative_indexed_sample", strings.Replace(small, `"completion_tokens":3`, `"completion_tokens":-7`, 1) + big, 5, 15},
+		{"sample_total_overflow", huge, math.MaxInt, 0},
+		{"overflow_then_oversized_sample", huge + huge + big0, 0, 0},
+		{"overflow_then_indexed_sample", huge + huge + small, 0, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			deps := SessionDeps{
 				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
@@ -214,12 +286,13 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
 			}
+			stream := running + tc.events + "data: [DONE]\n\n"
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
 				reqCtx.handleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
 			}
-			assert.Equal(t, 8, reqCtx.Usage.CompletionTokens, "the salvaged sample must add to the indexed one")
-			assert.Equal(t, 18, reqCtx.Usage.TotalTokens)
+			assert.Equal(t, tc.completion, reqCtx.Usage.CompletionTokens)
+			assert.Equal(t, tc.total, reqCtx.Usage.TotalTokens)
 		})
 	}
 }
