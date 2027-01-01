@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,10 +44,12 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
@@ -1683,10 +1687,11 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 		sub:   prod,
 		quota: &asyncQuotaClassifier{rdb: primaryRDB, cfg: cfg.Quota, logger: logger},
 		mirrors: &mirrorManager{
-			targets:    []*mirrorTarget{{cfg: asyncMirroringConfig{}}},
-			primaryRDB: primaryRDB,
-			submitCh:   fullSubmitCh,
-			logger:     logger,
+			targets:      []*mirrorTarget{{cfg: asyncMirroringConfig{}}},
+			primaryRDB:   primaryRDB,
+			submitCh:     fullSubmitCh,
+			submitBudget: semaphore.NewWeighted(mirrorSubmitMaxBytes),
+			logger:       logger,
 		},
 		logger: logger,
 	}
@@ -1712,4 +1717,290 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_requests_total", map[string]string{
 		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
 	}), 1e-9)
+}
+
+const mirrorTestPayloadLimit = 32 << 20
+
+func TestMirrorSubmitRetainedPayloadLimit(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(4)
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit))
+	require.True(t, admitted, "a payload at the limit fits")
+	step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+
+	retained := 0
+	for len(submit.submitCh) != 0 {
+		job := <-submit.submitCh
+		retained += len(job.payload)
+	}
+	require.Equal(t, mirrorTestPayloadLimit, retained, "queued payload bytes must stay within the limit")
+}
+
+func TestMirrorSubmitBodyOverBudgetNeedsIdleQueue(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(4)
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	large := make([]byte, mirrorTestPayloadLimit+1)
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, large)
+	require.True(t, admitted, "a body over the budget is mirrored when nothing else is pending")
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+	require.False(t, admitted, "the large body holds the whole budget")
+	runPendingMirrorSubmit(t, submit)
+
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+	require.True(t, admitted)
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, large)
+	require.False(t, admitted, "a pending submission keeps the large body out")
+	runPendingMirrorSubmit(t, submit)
+	requireMirrorBudgetFree(t, submit)
+}
+
+func TestMirrorSubmitFullQueueReleasesBudget(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, nil)
+	require.True(t, admitted)
+	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, nil)
+	require.False(t, admitted)
+	runPendingMirrorSubmit(t, submit)
+	requireMirrorBudgetFree(t, submit)
+}
+
+func TestMirrorSubmitFullBudgetSkipsBodyCopy(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
+	require.True(t, submit.submitBudget.TryAcquire(mirrorTestPayloadLimit))
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	req.OriginalBody = make([]byte, 8<<20)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, nil)
+	runtime.ReadMemStats(&after)
+
+	require.False(t, admitted)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "a rejected body must not be copied")
+}
+
+func TestMirrorSubmitPayloadIsIndependentOfRequestBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{name: "original_body", body: []byte(`{"model": "test-model"}`), want: `{"model": "test-model"}`},
+		{name: "no_original_body", want: `{"model":"test-model"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step, submit := newPausedMirrorSubmit(1)
+			req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+			req.OriginalBody = tc.body
+
+			_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, nil)
+			require.True(t, admitted)
+			clear(req.OriginalBody)
+			require.Equal(t, tc.want, string((<-submit.submitCh).payload))
+		})
+	}
+}
+
+func TestMirrorSubmitCanceledEnqueueReleasesBudget(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
+	submit.primaryRDB = redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = submit.primaryRDB.Close() })
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, admitted := step.mirrorRequest(ctx, req, asyncModeEnqueue, "team-a", time.Minute, []byte("{}"))
+	require.False(t, admitted)
+	require.Empty(t, submit.submitCh)
+	requireMirrorBudgetFree(t, submit)
+}
+
+func TestMirrorSubmitHoldsBudgetUntilShadowWriteEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "shadow_success"},
+		{name: "shadow_error", err: errors.New("shadow write failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step, submit := newPausedMirrorSubmit(1)
+			prod := &blockingMirrorSubmitProducer{started: make(chan struct{}, 1), unblock: make(chan struct{}), err: tc.err}
+			submit.targets[0].prod = prod
+			req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+
+			_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit))
+			require.True(t, admitted)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				job := <-submit.submitCh
+				job.metaWritten = true
+				submit.executeSubmitJob(context.Background(), job)
+			}()
+			<-prod.started
+
+			_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
+			assert.False(t, admitted, "the running shadow write holds the budget")
+			close(prod.unblock)
+			<-done
+			requireMirrorBudgetFree(t, submit)
+		})
+	}
+}
+
+func TestMirrorSubmitConcurrentAdmissionStaysWithinBudget(t *testing.T) {
+	const submitters = 64
+	step, submit := newPausedMirrorSubmit(submitters)
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	body := make([]byte, 1<<20)
+
+	var wg sync.WaitGroup
+	for range submitters {
+		wg.Go(func() {
+			step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, body)
+		})
+	}
+	wg.Wait()
+
+	require.Len(t, submit.submitCh, mirrorTestPayloadLimit/len(body))
+}
+
+func TestMirrorSubmitFullBudgetKeepsPrimary(t *testing.T) {
+	coordmetrics.Reset()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	shadowA, shadowB := miniredis.RunT(t), miniredis.RunT(t)
+	step, primaryRDB, _ := newMirrorTestStep(t, nil, map[string]any{
+		"mirroring_config": []any{
+			map[string]any{"redis_url": "redis://" + shadowA.Addr(), "default_queue": "shadow-a"},
+			map[string]any{"redis_url": "redis://" + shadowB.Addr(), "default_queue": "shadow-b"},
+		},
+	})
+	require.True(t, step.mirrors.submitBudget.TryAcquire(mirrorTestPayloadLimit))
+	t.Cleanup(func() { step.mirrors.submitBudget.Release(mirrorTestPayloadLimit) })
+
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"hi"}`, map[string]string{
+		defaultModeHeader:   "enqueue",
+		defaultTenantHeader: "team-a",
+	})
+	require.ErrorIs(t, step.Execute(t.Context(), reqCtx), pipeline.ErrPipelineDone)
+
+	assert.Equal(t, http.StatusAccepted, rec.Code)
+	queued, err := primaryRDB.ZCard(t.Context(), "primary-team-queue").Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), queued)
+	assert.InDelta(t, 2.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_requests_total", map[string]string{
+		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
+	}), 1e-9)
+}
+
+func TestMirrorSubmitDrainTimeoutReleasesQueuedBodies(t *testing.T) {
+	const jobs = 16
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	step, submit := newPausedMirrorSubmit(jobs)
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	prod := &blockingMirrorSubmitProducer{started: make(chan struct{}, jobs)}
+	submit.primaryRDB = rdb
+	submit.targets[0].rdb = rdb
+	submit.targets[0].prod = prod
+	submit.bgCancel = func() {}
+	submit.drainTimeout = time.Millisecond
+	workerCtx, cancel := context.WithCancel(context.Background())
+	submit.workerCancel = cancel
+	submit.workerWG.Go(func() { submit.runSubmitWorker(workerCtx) })
+
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	for range jobs {
+		_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit/jobs))
+		assert.True(t, admitted)
+	}
+	<-prod.started
+
+	require.NoError(t, submit.close())
+	require.Empty(t, submit.submitCh)
+	requireMirrorBudgetFree(t, submit)
+	require.InDelta(t, float64(jobs), counterMetricValue(t, reg, "llm_d_coordinator_mirror_requests_total", map[string]string{
+		"model_name": "test-model", "mode": "passthrough", "status": "enqueue_error",
+	}), 1e-9)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	i := slices.IndexFunc(families, func(mf *dto.MetricFamily) bool {
+		return mf.GetName() == "llm_d_coordinator_mirror_inflight"
+	})
+	require.GreaterOrEqual(t, i, 0)
+	require.InDelta(t, 0, families[i].GetMetric()[0].GetGauge().GetValue(), 1e-9)
+}
+
+func TestMirrorSubmitRacingShutdownLeavesNothingQueued(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(64)
+	submit.targets[0].rdb = redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	submit.primaryRDB = submit.targets[0].rdb
+	submit.bgCancel = func() {}
+	submit.drainTimeout = time.Minute
+	workerCtx, cancel := context.WithCancel(context.Background())
+	submit.workerCancel = cancel
+	submit.workerWG.Go(func() { submit.runSubmitWorker(workerCtx) })
+
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, nil)
+		})
+	}
+	require.NoError(t, submit.close())
+	wg.Wait()
+
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, nil)
+	require.False(t, admitted, "no worker is left to submit the copy")
+	require.Empty(t, submit.submitCh)
+	requireMirrorBudgetFree(t, submit)
+}
+
+// blockingMirrorSubmitProducer holds each submission until unblock closes or ctx ends.
+type blockingMirrorSubmitProducer struct {
+	scriptedShadowProducer
+	started chan struct{}
+	unblock chan struct{}
+	err     error
+}
+
+func (p *blockingMirrorSubmitProducer) SubmitRequest(ctx context.Context, _ api.Request) error {
+	p.started <- struct{}{}
+	select {
+	case <-p.unblock:
+		return p.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func newPausedMirrorSubmit(queueSize int) (*Step, *mirrorManager) {
+	submit := &mirrorManager{
+		targets:      []*mirrorTarget{{prod: &scriptedShadowProducer{}}},
+		submitCh:     make(chan mirrorSubmitJob, queueSize),
+		submitBudget: semaphore.NewWeighted(mirrorSubmitMaxBytes),
+		draining:     make(chan struct{}),
+		logger:       logr.Discard(),
+	}
+	return &Step{cfg: &asyncBrokerConfig{}, mirrors: submit}, submit
+}
+
+func runPendingMirrorSubmit(t *testing.T, submit *mirrorManager) {
+	t.Helper()
+	require.NotEmpty(t, submit.submitCh)
+	job := <-submit.submitCh
+	job.metaWritten = true
+	submit.executeSubmitJob(t.Context(), job)
+}
+
+func requireMirrorBudgetFree(t *testing.T, submit *mirrorManager) {
+	t.Helper()
+	require.True(t, submit.submitBudget.TryAcquire(mirrorTestPayloadLimit), "the whole budget must be available")
+	submit.submitBudget.Release(mirrorTestPayloadLimit)
 }
