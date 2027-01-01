@@ -1718,7 +1718,7 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 	}), 1e-9)
 }
 
-const mirrorTestPayloadLimit = 32 << 20
+const mirrorTestPayloadLimit = 64 << 10
 
 func TestMirrorSubmitRetainedPayloadLimit(t *testing.T) {
 	step, submit := newPausedMirrorSubmit(4)
