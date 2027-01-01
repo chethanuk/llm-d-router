@@ -400,7 +400,7 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	clean := map[string]any{
 		"token_ids":       json.RawMessage(`[1,2,3]`),
-		"vllm_xargs":      json.RawMessage(`{"guided_json":"{\"type\":\"object\"}","guided_regex":"\\d+\\.\\d+","note":"it\u2019s \u4e2d"}`),
+		"vllm_xargs":      json.RawMessage(`{"guided_json":"{\"type\":\"object\"}","guided_regex":"\\d+\\.\\d+","note":"it\u2019s \u4e2d","html":"\u003cs\u003e"}`),
 		"sampling_params": json.RawMessage(`{"max_tokens":4,"stop":["\n\n","\t","<\/s>","\u2019"],"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
 	}
 

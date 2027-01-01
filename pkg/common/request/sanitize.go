@@ -145,9 +145,10 @@ var nestedTransferParams = []struct {
 	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "sampling_params.vllm_xargs.kv_cache_report_mode"},
 }
 
-// EscapesKeyChar reports whether raw holds a \u escape of '_' or a lower-case
+// EscapesKeyChar reports whether raw may hold a \u escape of '_' or a lower-case
 // letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params, the other
-// transfer keys, both P/D flags, and the bootstrap fields.
+// transfer keys, both P/D flags, and the bootstrap fields. It returns true for
+// any escape from U+0050 to U+007F.
 func EscapesKeyChar(raw []byte) bool {
 	for {
 		i := bytes.Index(raw, []byte(`\u00`))
