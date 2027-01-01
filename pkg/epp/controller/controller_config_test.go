@@ -18,11 +18,14 @@ limitations under the License.
 package controller
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
@@ -151,7 +154,9 @@ func TestPopulateWithDiscovery(t *testing.T) {
 			fakeDiscovery.Resources = tt.apiResourceLists
 
 			cc := &ControllerConfig{}
-			cc.populateWithDiscovery(fakeDiscovery)
+			if err := cc.populateWithDiscovery(fakeDiscovery); err != nil {
+				t.Fatalf("populateWithDiscovery() error = %v", err)
+			}
 
 			if cc.hasInferenceObjective != tt.wantInferenceObjective {
 				t.Errorf("populateWithDiscovery() hasInferenceObjective = %v, want %v", cc.hasInferenceObjective, tt.wantInferenceObjective)
@@ -193,5 +198,74 @@ func TestPopulateControllerConfig_Disable(t *testing.T) {
 	err := c.PopulateControllerConfig(nil)
 	if err != nil {
 		t.Errorf("expected nil error, got %v", err)
+	}
+}
+
+const (
+	objectiveV1Path       = "/apis/llm-d.ai/v1"
+	objectiveV1Alpha2Path = "/apis/llm-d.ai/v1alpha2"
+)
+
+// discoveryServer answers each path with its status. 200 serves both kinds and
+// unlisted paths are 404.
+func discoveryServer(t *testing.T, statuses map[string]int) *rest.Config {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch status := statuses[r.URL.Path]; status {
+		case http.StatusOK:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"kind":"APIResourceList","resources":[{"kind":"InferenceObjective"},{"kind":"InferenceModelRewrite"}]}`))
+		case 0:
+			http.NotFound(w, r)
+		default:
+			http.Error(w, http.StatusText(status), status)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return &rest.Config{Host: server.URL}
+}
+
+func TestPopulateControllerConfig_AbsentCRDs(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses map[string]int
+		wantGV   schema.GroupVersion
+	}{
+		{name: "nothing_served"},
+		{name: "only_v1alpha2_served", statuses: map[string]int{objectiveV1Alpha2Path: http.StatusOK}, wantGV: inferenceAPIGV},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := NewControllerConfig(true)
+			if err := cc.PopulateControllerConfig(discoveryServer(t, tt.statuses)); err != nil {
+				t.Fatalf("PopulateControllerConfig() error = %v", err)
+			}
+			if cc.InferenceObjectiveGV != tt.wantGV {
+				t.Errorf("InferenceObjectiveGV = %v, want %v", cc.InferenceObjectiveGV, tt.wantGV)
+			}
+		})
+	}
+}
+
+func TestPopulateControllerConfig_DiscoveryError(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses map[string]int
+	}{
+		{name: "all_lookups_unavailable", statuses: map[string]int{objectiveV1Path: http.StatusServiceUnavailable, objectiveV1Alpha2Path: http.StatusServiceUnavailable}},
+		{name: "v1_unavailable_v1alpha2_served", statuses: map[string]int{objectiveV1Path: http.StatusServiceUnavailable, objectiveV1Alpha2Path: http.StatusOK}},
+		{name: "v1_served_v1alpha2_unavailable", statuses: map[string]int{objectiveV1Path: http.StatusOK, objectiveV1Alpha2Path: http.StatusServiceUnavailable}},
+		{name: "v1alpha2_unavailable_v1_absent", statuses: map[string]int{objectiveV1Alpha2Path: http.StatusServiceUnavailable}},
+		{name: "forbidden", statuses: map[string]int{objectiveV1Path: http.StatusForbidden}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := NewControllerConfig(true)
+			if err := cc.PopulateControllerConfig(discoveryServer(t, tt.statuses)); err == nil {
+				t.Fatal("PopulateControllerConfig() error = nil, want error")
+			}
+		})
 	}
 }

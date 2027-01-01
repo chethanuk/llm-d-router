@@ -18,6 +18,9 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
@@ -86,45 +89,63 @@ func (cc *ControllerConfig) PopulateControllerConfig(cfg *rest.Config) error {
 	if err != nil {
 		return err
 	}
-	cc.populateWithDiscovery(dc)
-	return nil
+	return cc.populateWithDiscovery(dc)
 }
 
-func (cc *ControllerConfig) populateWithDiscovery(dc discovery.DiscoveryInterface) {
-	if gv, found := findGroupVersion(dc, "InferenceObjective", supportedObjectiveAPIGVs); found {
+func (cc *ControllerConfig) populateWithDiscovery(dc discovery.DiscoveryInterface) error {
+	gv, found, err := findGroupVersion(dc, "InferenceObjective", supportedObjectiveAPIGVs)
+	if err != nil {
+		return err
+	}
+	if found {
 		cc.hasInferenceObjective = true
 		cc.InferenceObjectiveGV = gv
 		cc.hasV1InferenceObjective = gv == inferenceObjectiveV1GV
 		if gv == inferenceObjectiveV1GV {
-			if gvkExists(dc, inferenceAPIGV.WithKind("InferenceObjective")) {
+			served, err := gvkExists(dc, inferenceAPIGV.WithKind("InferenceObjective"))
+			if err != nil {
+				return err
+			}
+			if served {
 				cc.SecondaryObjectiveGV = inferenceAPIGV
 			}
 		}
 	}
-	if gvkExists(dc, inferenceAPIGV.WithKind("InferenceModelRewrite")) {
+	served, err := gvkExists(dc, inferenceAPIGV.WithKind("InferenceModelRewrite"))
+	if err != nil {
+		return err
+	}
+	if served {
 		cc.hasInferenceModelRewrites = true
 		cc.InferenceModelRewriteGV = inferenceAPIGV
 	}
+	return nil
 }
 
-func findGroupVersion(dc discovery.DiscoveryInterface, kind string, groupVersions []schema.GroupVersion) (schema.GroupVersion, bool) {
+func findGroupVersion(dc discovery.DiscoveryInterface, kind string, groupVersions []schema.GroupVersion) (schema.GroupVersion, bool, error) {
 	for _, gv := range groupVersions {
-		if gvkExists(dc, gv.WithKind(kind)) {
-			return gv, true
+		served, err := gvkExists(dc, gv.WithKind(kind))
+		if err != nil || served {
+			return gv, served, err
 		}
 	}
-	return schema.GroupVersion{}, false
+	return schema.GroupVersion{}, false, nil
 }
 
-func gvkExists(dc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) bool {
+// gvkExists treats only a "not found" reply as an absent CRD. Any other failure
+// is returned, so that startup does not continue without the reconciler.
+func gvkExists(dc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (bool, error) {
 	apiResourceList, err := dc.ServerResourcesForGroupVersion(gvk.GroupVersion().String())
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, fmt.Errorf("discover %s: %w", gvk.GroupVersion(), err)
 	}
 	for _, r := range apiResourceList.APIResources {
 		if r.Kind == gvk.Kind {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
