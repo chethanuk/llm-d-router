@@ -328,6 +328,18 @@ func WithAutoSharedScrape() Option {
 	return func(o *options) { o.autoSharedScrape = true }
 }
 
+// SharedScrapeAuto is the sharedScrapeTTL value that selects WithAutoSharedScrape.
+const SharedScrapeAuto = "auto"
+
+// ParseSharedScrapeMode is ParseSharedScrapeOption that also accepts
+// SharedScrapeAuto.
+func ParseSharedScrapeMode(raw string) (Option, error) {
+	if raw == SharedScrapeAuto {
+		return WithAutoSharedScrape(), nil
+	}
+	return ParseSharedScrapeOption(raw)
+}
+
 // ParseSharedScrapeOption parses a duration string from plugin parameters and
 // returns a WithSharedScrape Option. An empty string returns a no-op Option so
 // callers can always append the result.
