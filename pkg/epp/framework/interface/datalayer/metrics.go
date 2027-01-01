@@ -24,7 +24,8 @@ import (
 
 // Metrics holds the latest metrics snapshot scraped from a pod.
 type Metrics struct {
-	// ActiveModels holds only adapters that have at least one running or queued request.
+	// ActiveModels holds the adapters that the model server reports as having running
+	// requests. It leaves out adapters that are loaded but idle.
 	ActiveModels map[string]int
 	// WaitingModels is intended to track adapters with only queued requests,
 	// but vLLM's default frontend populates it with the same adapters as in ActiveModels.

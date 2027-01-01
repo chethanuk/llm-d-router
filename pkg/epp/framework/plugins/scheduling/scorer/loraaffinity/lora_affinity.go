@@ -112,7 +112,7 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 			scores[endpoint] = 1.0
 		case hasCapacity:
 			scores[endpoint] = 0.8
-		// Unreachable with vLLM's default frontend (waiting implies active), but
+		// Unreachable with vLLM's default frontend, whose labels hold the same adapters, but
 		// reachable with its Rust frontend, the simulator and other backends.
 		case waiting:
 			scores[endpoint] = 0.6
