@@ -180,8 +180,8 @@ func TestLoraAffinityScorer(t *testing.T) {
 			},
 		},
 		{
-			// vLLM reports max_lora only after its first engine step, so an
-			// endpoint that has not served yet has zero-value LoRA metrics.
+			// vLLM's Rust frontend does not report max_lora before the first
+			// request, so an endpoint that has not served yet has zero-value LoRA metrics.
 			name:    "Capacity not reported yet: scores as free, active still wins, full still loses",
 			request: &fwksched.InferenceRequest{TargetModel: "adapter-1"},
 			endpoints: []fwksched.Endpoint{

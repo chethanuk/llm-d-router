@@ -30,7 +30,7 @@ The plugin consumes:
 
 It also relies on the endpoint metric `MaxActiveModels` (vLLM's `max_lora` label) for the `0.8` check.
 
-`MaxActiveModels` is `0` until the model server has reported `max_lora`. vLLM only publishes `vllm:lora_requests_info` after its first engine step, so an endpoint that has not served a request yet reports nothing. The scorer treats that as unknown capacity and scores it `0.8`, the same as an endpoint with a free slot. Scoring it `0.0` would keep requests away from it, and it would never report.
+`MaxActiveModels` is `0` until the model server has reported `max_lora`. In vLLM v0.36.0, the default Python frontend reports it at startup, but the Rust frontend does not publish `vllm:lora_requests_info` before the first request. The scorer treats an endpoint with no report as having unknown capacity and scores it `0.8`, the same as an endpoint with a free slot. Scoring it `0.0` would keep requests away from it, and it would never report.
 
 A model server that never reports `max_lora` at all, for example a frontend that omits the label, keeps scoring `0.8` for adapters it is not running. The scorer cannot tell when such an endpoint is full.
 
