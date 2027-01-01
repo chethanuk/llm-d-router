@@ -27,9 +27,8 @@ type Metrics struct {
 	// ActiveModels holds the adapters in the last running label that the model server
 	// reported. It keeps them while the server reports no LoRA series.
 	ActiveModels map[string]int
-	// WaitingModels is intended to track adapters with only queued requests,
-	// but vLLM's default frontend populates it with the same adapters as in ActiveModels.
-	// Not useful until vLLM replaces it with a residency signal.
+	// WaitingModels holds the adapters in the last waiting label that the model server
+	// reported. vLLM's default frontend lists the same adapters there as in the running label.
 	WaitingModels map[string]int
 	// MaxActiveModels is the maximum number of adapters the model server can load (max_lora).
 	// It is 0 until the model server has reported it.
