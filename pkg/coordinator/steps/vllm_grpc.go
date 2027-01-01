@@ -1034,12 +1034,15 @@ type httpGenerateUnaryResponse struct {
 }
 
 type httpGenerateChoice struct {
-	Index        uint32                `json:"index"`
-	Text         *string               `json:"text,omitempty"`
-	TokenIDs     []uint32              `json:"token_ids"`
-	FinishReason *string               `json:"finish_reason"`
-	StopReason   any                   `json:"stop_reason"`
-	Logprobs     *httpGenerateLogprobs `json:"logprobs"`
+	Index        uint32   `json:"index"`
+	Text         *string  `json:"text,omitempty"`
+	TokenIDs     []uint32 `json:"token_ids"`
+	FinishReason *string  `json:"finish_reason"`
+	StopReason   any      `json:"stop_reason"`
+	// vLLM writes both as null when the worker reports none.
+	SamplingMask   [][]uint32                  `json:"sampling_mask"`
+	WeightVersions []httpGenerateWeightVersion `json:"weight_versions"`
+	Logprobs       *httpGenerateLogprobs       `json:"logprobs"`
 }
 
 type httpGenerateStreamChunk struct {
@@ -1053,12 +1056,21 @@ type httpGenerateStreamChunk struct {
 }
 
 type httpGenerateStreamChoice struct {
-	Index        uint32                `json:"index"`
-	Text         *string               `json:"text,omitempty"`
-	TokenIDs     []uint32              `json:"token_ids"`
-	FinishReason *string               `json:"finish_reason"`
-	StopReason   any                   `json:"stop_reason"`
-	Logprobs     *httpGenerateLogprobs `json:"logprobs,omitempty"`
+	Index        uint32   `json:"index"`
+	Text         *string  `json:"text,omitempty"`
+	TokenIDs     []uint32 `json:"token_ids"`
+	FinishReason *string  `json:"finish_reason"`
+	StopReason   any      `json:"stop_reason"`
+	// vLLM writes both as null when the worker reports none.
+	SamplingMask   [][]uint32                  `json:"sampling_mask"`
+	WeightVersions []httpGenerateWeightVersion `json:"weight_versions"`
+	Logprobs       *httpGenerateLogprobs       `json:"logprobs,omitempty"`
+}
+
+type httpGenerateWeightVersion struct {
+	Version string `json:"version"`
+	Start   uint32 `json:"start"`
+	End     uint32 `json:"end"`
 }
 
 type httpGeneratePromptDetails struct {
@@ -1137,12 +1149,14 @@ func buildHTTPGenerateResponse(
 		Model:      reqCtx.Model,
 		OutputMode: outputMode,
 		Choices: [1]httpGenerateChoice{{
-			Index:        sc.Index,
-			Text:         sc.Text,
-			TokenIDs:     sc.TokenIDs,
-			FinishReason: sc.FinishReason,
-			StopReason:   sc.StopReason,
-			Logprobs:     sc.Logprobs,
+			Index:          sc.Index,
+			Text:           sc.Text,
+			TokenIDs:       sc.TokenIDs,
+			FinishReason:   sc.FinishReason,
+			StopReason:     sc.StopReason,
+			SamplingMask:   sc.SamplingMask,
+			WeightVersions: sc.WeightVersions,
+			Logprobs:       sc.Logprobs,
 		}},
 		Usage:            buildHTTPGenerateUsage(promptTokens, completionTokens, cachedPtr),
 		PromptTokenIDs:   promptTokenIDs,
@@ -1167,13 +1181,44 @@ func buildHTTPGenerateStreamChoice(seq *vllmpb.SequenceOutput, outputMode string
 		textPtr = &t
 	}
 	return httpGenerateStreamChoice{
-		Index:        seq.GetIndex(),
-		Text:         textPtr,
-		TokenIDs:     tokenIDs,
-		FinishReason: finishReason,
-		StopReason:   stopReason,
-		Logprobs:     buildHTTPSequenceLogprobs(seq),
+		Index:          seq.GetIndex(),
+		Text:           textPtr,
+		TokenIDs:       tokenIDs,
+		FinishReason:   finishReason,
+		StopReason:     stopReason,
+		SamplingMask:   buildHTTPSamplingMask(seq),
+		WeightVersions: buildHTTPWeightVersions(seq.GetFinishInfo()),
+		Logprobs:       buildHTTPSequenceLogprobs(seq),
 	}
+}
+
+func buildHTTPSamplingMask(seq *vllmpb.SequenceOutput) [][]uint32 {
+	rows := seq.GetSamplingMask()
+	if len(rows) == 0 {
+		return nil
+	}
+	mask := make([][]uint32, len(rows))
+	for i, row := range rows {
+		mask[i] = row.GetIds()
+		if mask[i] == nil {
+			mask[i] = []uint32{}
+		}
+	}
+	return mask
+}
+
+// buildHTTPWeightVersions returns an empty list for a report with no spans and
+// nil for no report.
+func buildHTTPWeightVersions(fin *vllmpb.FinishInfo) []httpGenerateWeightVersion {
+	report := fin.GetWeightVersions()
+	if report == nil {
+		return nil
+	}
+	spans := make([]httpGenerateWeightVersion, 0, len(report.GetSpans()))
+	for _, s := range report.GetSpans() {
+		spans = append(spans, httpGenerateWeightVersion{Version: s.GetVersion(), Start: s.GetStart(), End: s.GetEnd()})
+	}
+	return spans
 }
 
 func buildHTTPSequenceLogprobs(seq *vllmpb.SequenceOutput) *httpGenerateLogprobs {

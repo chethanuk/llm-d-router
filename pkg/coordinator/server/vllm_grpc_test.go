@@ -3246,3 +3246,116 @@ func TestVLLMGRPC_DropsClientKVHintsAcrossLegsAndHMACGateway(t *testing.T) {
 		require.Contains(t, st.Message(), "num_sequences > 1 is not supported")
 	})
 }
+
+func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T) {
+	t.Parallel()
+
+	mask := []*vllmpb.TokenIds{{Ids: []uint32{7, 8}}, {}}
+	spans := &vllmpb.WeightVersionSpans{Spans: []*vllmpb.WeightVersionSpan{
+		{Version: "a", End: 1},
+		{Version: "b", Start: 1, End: 2},
+	}}
+	const (
+		wantMask  = `[[7,8],[]]`
+		wantSpans = `[{"version":"a","start":0,"end":1},{"version":"b","start":1,"end":2}]`
+		unary     = `{"model":"m","token_ids":[1,2]}`
+		stream    = `{"model":"m","token_ids":[1,2],"stream":true}`
+		// max_tokens bounds the merge reservation of force_stream.
+		bounded = `{"model":"m","token_ids":[1,2],"sampling_params":{"max_tokens":2}}`
+	)
+	cases := []struct {
+		name        string
+		body        string
+		forceStream bool
+		mask        []*vllmpb.TokenIds
+		spans       *vllmpb.WeightVersionSpans
+		wantMask    string
+		wantSpans   string
+	}{
+		{name: "unary", body: unary, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
+		{name: "stream_last_message_only", body: stream, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
+		{name: "force_stream_last_message_only", body: bounded, forceStream: true, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
+		{name: "unary_absent", body: unary, wantMask: `null`, wantSpans: `null`},
+		{name: "stream_absent", body: stream, wantMask: `null`, wantSpans: `null`},
+		{name: "force_stream_absent", body: bounded, forceStream: true, wantMask: `null`, wantSpans: `null`},
+		// A repeated field has no presence, so an empty mask reads as absent.
+		{name: "unary_empty", body: unary, mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantMask: `null`, wantSpans: `[]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			streamed := tc.forceStream || tc.body == stream
+			upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+					last := &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{
+						NumTokens:    1,
+						TokenIds:     []uint32{10},
+						SamplingMask: tc.mask,
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:    vllmpb.FinishInfo_STOP,
+							NumOutputTokens: 2,
+							WeightVersions:  tc.spans,
+						},
+					}}
+					if !streamed {
+						return []*vllmpb.GenerateResponse{last}, nil
+					}
+					first := &vllmpb.GenerateResponse{
+						PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 2},
+						Outputs:    &vllmpb.SequenceOutput{NumTokens: 1, TokenIds: []uint32{9}},
+					}
+					return []*vllmpb.GenerateResponse{first, last}, nil
+				},
+			})
+			gw := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+			decode, err := steps.NewDecodeStep(gw, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+			require.NoError(t, err)
+			if tc.forceStream {
+				require.NoError(t, steps.EnableForceStream([]pipeline.Step{decode}, "1GiB", "256KiB", "buffered"))
+			}
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decode}), gw,
+				server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+			req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			data, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "%s", data)
+			call, ok := upstream.LastCall()
+			require.True(t, ok)
+			wantCall := vllmpb.Inference_Generate_FullMethodName
+			if streamed {
+				wantCall = vllmpb.Inference_GenerateStream_FullMethodName
+			}
+			require.Equal(t, wantCall, call.Path)
+
+			replies := []string{string(data)}
+			if tc.body == stream {
+				replies = nil
+				for _, line := range strings.Split(string(data), "\n") {
+					if payload, ok := strings.CutPrefix(line, reqcommon.SSEDataPrefix); ok && payload != "[DONE]" {
+						replies = append(replies, payload)
+					}
+				}
+				require.Len(t, replies, 2)
+			}
+			for i, reply := range replies {
+				var got struct {
+					Choices []map[string]json.RawMessage `json:"choices"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(reply), &got))
+				require.Len(t, got.Choices, 1)
+				want := [2]string{tc.wantMask, tc.wantSpans}
+				if i < len(replies)-1 {
+					want = [2]string{`null`, `null`}
+				}
+				require.Equal(t, want[0], string(got.Choices[0]["sampling_mask"]), "sampling_mask in %s", reply)
+				require.Equal(t, want[1], string(got.Choices[0]["weight_versions"]), "weight_versions in %s", reply)
+			}
+		})
+	}
+}
