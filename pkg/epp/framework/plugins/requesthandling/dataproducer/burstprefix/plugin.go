@@ -154,9 +154,15 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		time.AfterFunc(p.window, func() { p.seal(b) })
 	}
 	b := p.batch
-	if p.config.MaxBatchSize != unlimitedBatchSize && len(b.entries) >= p.config.MaxBatchSize {
+	if p.config.MaxBatchSize != unlimitedBatchSize && len(b.entries)-b.canceled >= p.config.MaxBatchSize {
 		p.mu.Unlock()
 		return fmt.Errorf("burst prefix batch full: maxBatchSize %d reached", p.config.MaxBatchSize)
+	}
+	// Compacting only once canceled entries are the majority keeps cancellation
+	// cheap and bounds the batch to about twice its live requests.
+	if b.canceled > len(b.entries)/2 {
+		b.entries = slices.DeleteFunc(b.entries, func(e *entry) bool { return e.canceled })
+		b.canceled = 0
 	}
 	b.entries = append(b.entries, e)
 	p.mu.Unlock()
@@ -170,7 +176,9 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		p.mu.Lock()
 		// Once sealed, assign owns the entries outside the lock.
 		if !b.closed {
-			b.entries = slices.DeleteFunc(b.entries, func(candidate *entry) bool { return candidate == e })
+			// assign skips an entry without hashes, so it can stay in place.
+			e.canceled, e.hashes, e.candidates = true, nil, nil
+			b.canceled++
 		}
 		p.mu.Unlock()
 		return ctx.Err()

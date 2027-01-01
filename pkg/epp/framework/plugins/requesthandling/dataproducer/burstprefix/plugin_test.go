@@ -182,6 +182,103 @@ func TestProduce_CancelledRequestLeavesOpenBatch(t *testing.T) {
 	})
 }
 
+func TestProduce_CancelledRequestsDoNotOccupyBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		survivors int
+	}{
+		{name: "last_open_request", survivors: 0},
+		{name: "one_survivor", survivors: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := defaultConfig
+				cfg.MaxBatchSize = tc.survivors + 2
+				cfg.BlockSizeTokens = 4
+				p, err := newDataProducer(t.Context(), "burst", cfg)
+				require.NoError(t, err)
+				prompt := []uint32{1, 2, 3, 4}
+				enqueue := func(ctx context.Context) ([]fwksched.Endpoint, <-chan error) {
+					pods := []fwksched.Endpoint{testEndpoint("pod1")}
+					done := make(chan error, 1)
+					go func() { done <- p.Produce(ctx, tokenizedRequest(prompt), pods) }()
+					synctest.Wait()
+					return pods, done
+				}
+				waiting := make([]<-chan error, 0, cfg.MaxBatchSize)
+				served := make([][]fwksched.Endpoint, 0, cfg.MaxBatchSize)
+				for range tc.survivors {
+					pods, done := enqueue(t.Context())
+					served, waiting = append(served, pods), append(waiting, done)
+				}
+
+				for range 10 * cfg.MaxBatchSize {
+					ctx, cancel := context.WithCancel(t.Context())
+					_, done := enqueue(ctx)
+					cancel()
+					require.ErrorIs(t, <-done, context.Canceled)
+				}
+				p.mu.Lock()
+				held := len(p.batch.entries)
+				for _, e := range p.batch.entries {
+					if e.canceled {
+						assert.Nil(t, e.hashes)
+						assert.Nil(t, e.candidates)
+					}
+				}
+				p.mu.Unlock()
+				assert.LessOrEqual(t, held, 2*tc.survivors+1, "canceled entries must not accumulate")
+
+				for range cfg.MaxBatchSize - tc.survivors {
+					pods, done := enqueue(t.Context())
+					served, waiting = append(served, pods), append(waiting, done)
+				}
+				err = p.Produce(t.Context(), tokenizedRequest(prompt), []fwksched.Endpoint{testEndpoint("pod1")})
+				require.ErrorContains(t, err, "batch full")
+				for i, done := range waiting {
+					require.NoError(t, <-done)
+					assert.Equal(t, "pod1", p.assignedReplica(t, served[i]))
+				}
+			})
+		})
+	}
+}
+
+func TestProduce_CancelRacingSeal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.BlockSizeTokens = 4
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+		prompt := []uint32{1, 2, 3, 4}
+		for range 50 {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancelled := make(chan error, 1)
+			go func() {
+				cancelled <- p.Produce(ctx, tokenizedRequest(prompt), []fwksched.Endpoint{testEndpoint("pod1")})
+			}()
+			survivor := []fwksched.Endpoint{testEndpoint("pod1")}
+			served := make(chan error, 1)
+			go func() { served <- p.Produce(t.Context(), tokenizedRequest(prompt), survivor) }()
+			synctest.Wait()
+			p.mu.Lock()
+			b := p.batch
+			p.mu.Unlock()
+
+			go cancel()
+			p.seal(b)
+
+			// The canceled request succeeds if the seal releases it first.
+			if err := <-cancelled; err != nil {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.NoError(t, <-served)
+			_, ok := survivor[0].Get(p.dk)
+			require.True(t, ok)
+		}
+	})
+}
+
 type cancelOnPutEndpoint struct {
 	fwksched.Endpoint
 	cancel context.CancelFunc
