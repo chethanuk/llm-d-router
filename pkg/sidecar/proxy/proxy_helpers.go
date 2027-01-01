@@ -231,6 +231,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			logger.Error(writeError, "failed to send error response to client")
 		}
 	}
+	decoderProxy.BufferPool = sharedProxyBufferPool
 	return decoderProxy
 }
 
