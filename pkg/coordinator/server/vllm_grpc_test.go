@@ -3270,18 +3270,20 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 		forceStream bool
 		mask        []*vllmpb.TokenIds
 		spans       *vllmpb.WeightVersionSpans
-		wantMask    string
-		wantSpans   string
+		// Raw JSON value on the last choice. Empty means the key is absent.
+		wantMask  string
+		wantSpans string
 	}{
 		{name: "unary", body: unary, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "stream_last_message_only", body: stream, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "stream_usage_chunk_follows", body: usage, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "force_stream_last_message_only", body: bounded, forceStream: true, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "unary_absent", body: unary, wantMask: `null`, wantSpans: `null`},
-		{name: "stream_absent", body: stream, wantMask: `null`, wantSpans: `null`},
+		{name: "stream_absent", body: stream},
 		{name: "force_stream_absent", body: bounded, forceStream: true, wantMask: `null`, wantSpans: `null`},
 		// A repeated field has no presence, so an empty mask reads as absent.
 		{name: "unary_empty", body: unary, mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantMask: `null`, wantSpans: `[]`},
+		{name: "stream_empty", body: stream, mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantSpans: `[]`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3363,7 +3365,7 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 					want[2] = [2]string{`[9]`, `[10]`}[i]
 				}
 				if i < len(replies)-1 {
-					want[0], want[1] = `null`, `null`
+					want[0], want[1] = "", ""
 				}
 				require.Equal(t, want[0], string(got.Choices[0]["sampling_mask"]), "sampling_mask in %s", reply)
 				require.Equal(t, want[1], string(got.Choices[0]["weight_versions"]), "weight_versions in %s", reply)

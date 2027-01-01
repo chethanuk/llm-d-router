@@ -1061,9 +1061,9 @@ type httpGenerateStreamChoice struct {
 	TokenIDs     []uint32 `json:"token_ids"`
 	FinishReason *string  `json:"finish_reason"`
 	StopReason   any      `json:"stop_reason"`
-	// vLLM writes both as null when the worker reports none.
-	SamplingMask   [][]uint32                  `json:"sampling_mask"`
-	WeightVersions []httpGenerateWeightVersion `json:"weight_versions"`
+	// vLLM's stream leaves out each one that the worker does not report.
+	SamplingMask   [][]uint32                  `json:"sampling_mask,omitzero"`
+	WeightVersions []httpGenerateWeightVersion `json:"weight_versions,omitzero"`
 	Logprobs       *httpGenerateLogprobs       `json:"logprobs,omitempty"`
 }
 
