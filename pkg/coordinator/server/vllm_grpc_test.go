@@ -3322,10 +3322,7 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decode}), gw,
 				server.WithWorkerProtocol(config.WorkerProtocolGRPC))
 
-			req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(tc.body))
-			require.NoError(t, err)
-			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := http.Post("http://"+addr+reqcommon.PathVLLMGenerate, reqcommon.ContentTypeJSON, strings.NewReader(tc.body))
 			require.NoError(t, err)
 			defer func() { _ = resp.Body.Close() }()
 			data, err := io.ReadAll(resp.Body)
