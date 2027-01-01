@@ -14,7 +14,7 @@ The plugin keeps one recency order per pod, built from evidence that an adapter 
 - **Started** (first successful response chunk): the adapter executed and is touched.
 - **Finished** (end of stream): a started request touches the adapter again. A request that ends before it started leaves no trace.
 
-The `max_lora` label of `vllm:lora_requests_info`, scraped as `MaxActiveModels`, sets each pod's GPU slots. Adapters reported active in `ActiveModels` (running or queued) are never chosen as GPU victims, and they count toward a pod being blocked. They do not make an adapter resident, because a queued adapter need not be loaded.
+The `max_lora` label of `vllm:lora_requests_info`, scraped as `MaxActiveModels`, sets each pod's GPU slots. Adapters in `ActiveModels` (the last running label that the server reported) are never chosen as GPU victims, and they count toward a pod being blocked. They do not make an adapter resident, because the last report does not prove that it is still loaded.
 
 Endpoint lifecycle events keep the estimate per endpoint object. A deleted or replaced pod starts empty, and callbacks for requests on it are dropped. A candidate snapshot whose metrics were scraped before its pod was replaced is neither observed nor recorded, and a deleted candidate is scored as a pod that holds nothing.
 
