@@ -671,6 +671,12 @@ func (opts *Options) Validate() error {
 	if err := validatePortRange(msPort, opts.DataParallelSize); err != nil {
 		return fmt.Errorf("%s %w", portFlagName, err)
 	}
+	// Ranks listen on all interfaces and dial the model server on localhost, so
+	// both ranges share one port space.
+	if size := opts.DataParallelSize; size > 1 && port < msPort+size && msPort < port+size {
+		return fmt.Errorf("--port range [%d, %d] overlaps %s range [%d, %d] with --data-parallel-size %d",
+			port, port+size-1, portFlagName, msPort, msPort+size-1, size)
+	}
 
 	// Validate KV connector
 	if _, ok := supportedKVConnectors[opts.KVConnector]; !ok {
