@@ -387,6 +387,17 @@ func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	}))
 }
 
+func TestFindTransferParamsSkipsCleanNonUnicodeEscapes(t *testing.T) {
+	body := map[string]any{
+		FieldVLLMXArgs:      json.RawMessage(`{"label":"line\nbreak","path":"one\/two"}`),
+		FieldSamplingParams: json.RawMessage(`{"extra_args":{"label":"a\"b"}}`),
+	}
+	require.Nil(t, FindTransferParams(body))
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		FindTransferParams(body)
+	}))
+}
+
 func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.NoError(t, BodyFieldsSanitizationPolicy("").Validate())
 	require.NoError(t, BodyFieldsSanitizationPolicyStrip.Validate())
@@ -398,4 +409,25 @@ func TestBodyFieldsSanitizationPolicy(t *testing.T) {
 	require.Equal(t, BodyFieldsSanitizationPolicyStrip, BodyFieldsSanitizationPolicyStrip.Effective())
 	require.Equal(t, BodyFieldsSanitizationPolicyReject, BodyFieldsSanitizationPolicyReject.Effective())
 	require.Equal(t, BodyFieldsSanitizationPolicyTrustCaller, BodyFieldsSanitizationPolicyTrustCaller.Effective())
+}
+
+func BenchmarkNestedTransferParams(b *testing.B) {
+	const clean = `{"max_tokens":24,"extra_args":{"session_id":"abc"},"vllm_xargs":{"q":1}}`
+	const escaped = `{"max_tokens":24,"extra_args":{"session_id":"abc\/def"},"vllm_xargs":{"q":"r\ns"}}`
+	tests := []struct {
+		name, raw string
+	}{
+		{"find_clean", clean},
+		{"find_clean_escaped", escaped},
+	}
+	for _, tt := range tests {
+		b.Run(tt.name, func(b *testing.B) {
+			var input any = json.RawMessage(tt.raw)
+			body := map[string]any{FieldSamplingParams: input}
+			b.ReportAllocs()
+			for b.Loop() {
+				FindTransferParams(body)
+			}
+		})
+	}
 }

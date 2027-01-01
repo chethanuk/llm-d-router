@@ -167,10 +167,9 @@ func nestedKey(value any, parents []string, key string, strip bool) (any, bool) 
 		}
 		return value, found
 	case json.RawMessage:
-		// A key that is not written literally has an escape, and an escape
-		// has a backslash. An object without both cannot hold key, so most
-		// requests skip the decoding.
-		if !bytes.Contains(obj, []byte(key)) && bytes.IndexByte(obj, '\\') < 0 {
+		// Only a \u escape can spell part of a transfer key without
+		// writing it literally.
+		if !bytes.Contains(obj, []byte(key)) && !bytes.Contains(obj, []byte(`\u`)) {
 			return value, false
 		}
 		var fields map[string]json.RawMessage
