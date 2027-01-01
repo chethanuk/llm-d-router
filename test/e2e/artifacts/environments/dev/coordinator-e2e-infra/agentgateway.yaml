@@ -55,8 +55,9 @@ data:
           - path:
               pathPrefix: /
           # Retry transient connection failures to the coordinator ClusterIP
-          # up to three times. The required codes list matches HTTP responses.
-          # Use 599 so a coordinator 503 does not trigger a replay.
+          # up to three times after the first try. A failed connection is
+          # retried whatever codes lists. codes is required and matches HTTP
+          # responses. Use 599 so a coordinator 503 does not trigger a replay.
           policies:
             retry:
               attempts: 3
