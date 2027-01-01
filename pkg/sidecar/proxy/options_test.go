@@ -971,6 +971,7 @@ func TestValidatePorts(t *testing.T) {
 		{"two_ranks_equal_ports", "8000", "8000", 2, `--port range [8000, 8001] overlaps --model-server-port range [8000, 8001] with --data-parallel-size 2`},
 		{"two_ranks_model_server_range_starts_inside_port_range", "8000", "8001", 2, `--port range [8000, 8001] overlaps --model-server-port range [8001, 8002] with --data-parallel-size 2`},
 		{"two_ranks_port_range_starts_inside_model_server_range", "8001", "8000", 2, `--port range [8001, 8002] overlaps --model-server-port range [8000, 8001] with --data-parallel-size 2`},
+		{"three_ranks_ranges_share_last_port", "8000", "8002", 3, `--port range [8000, 8002] overlaps --model-server-port range [8002, 8004] with --data-parallel-size 3`},
 		{"two_ranks_adjacent_model_server_range_above", "8000", "8002", 2, ""},
 		{"two_ranks_adjacent_model_server_range_below", "8002", "8000", 2, ""},
 		{"two_ranks_overlap_ending_at_max_port", "65534", "65533", 2, `--port range [65534, 65535] overlaps --model-server-port range [65533, 65534] with --data-parallel-size 2`},
