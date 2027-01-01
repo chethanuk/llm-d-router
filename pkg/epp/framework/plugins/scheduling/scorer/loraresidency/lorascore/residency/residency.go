@@ -92,7 +92,7 @@ type Pod struct {
 	gpu, cpu int
 	entries  map[string]*entry
 	pending  map[string]int
-	// active is the latest running-or-queued snapshot (llm-d ActiveModels):
+	// active is the last reported running label (llm-d ActiveModels):
 	// it protects GPU adapters from eviction but is not evidence of execution.
 	active map[string]bool
 }
@@ -146,9 +146,9 @@ func (p *Pod) Finished(adapter string, t time.Time, started bool) {
 	p.prune()
 }
 
-// ObserveActive replaces the snapshot of adapters the pod reports running or
-// queued (llm-d's ActiveModels). It does not touch recency or create
-// residency, since a queued adapter need not be loaded; it only keeps adapters
+// ObserveActive replaces the snapshot of adapters in the pod's last reported
+// running label (llm-d's ActiveModels). It does not touch recency or create
+// residency, since the report can be out of date; it only keeps adapters
 // already estimated on GPU from being chosen as victims.
 func (p *Pod) ObserveActive(adapters []string) {
 	p.active = make(map[string]bool, len(adapters))
