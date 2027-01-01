@@ -802,7 +802,7 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 
 		created := newMemoryEvalTransport()
 		logger := logr.Discard()
-		mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, created, primaryRDB, logger)
+		mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, cfg.MirrorMaxPendingBytes, created, primaryRDB, logger)
 		require.NoError(t, err)
 
 		step := &Step{
@@ -1354,7 +1354,7 @@ func TestMirroringCloseCancelsHungEvalWrite(t *testing.T) {
 	require.NoError(t, err)
 
 	blocking := &blockingEvalTransport{started: make(chan struct{})}
-	mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, blocking, primaryRDB, logr.Discard())
+	mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, cfg.MirrorMaxPendingBytes, blocking, primaryRDB, logr.Discard())
 	require.NoError(t, err)
 	mirrors.drainTimeout = 50 * time.Millisecond
 
@@ -1687,11 +1687,10 @@ func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
 		sub:   prod,
 		quota: &asyncQuotaClassifier{rdb: primaryRDB, cfg: cfg.Quota, logger: logger},
 		mirrors: &mirrorManager{
-			targets:      []*mirrorTarget{{cfg: asyncMirroringConfig{}}},
-			primaryRDB:   primaryRDB,
-			submitCh:     fullSubmitCh,
-			submitBudget: semaphore.NewWeighted(mirrorSubmitMaxBytes),
-			logger:       logger,
+			targets:    []*mirrorTarget{{cfg: asyncMirroringConfig{}}},
+			primaryRDB: primaryRDB,
+			submitCh:   fullSubmitCh,
+			logger:     logger,
 		},
 		logger: logger,
 	}
@@ -1737,23 +1736,37 @@ func TestMirrorSubmitRetainedPayloadLimit(t *testing.T) {
 	require.Equal(t, mirrorTestPayloadLimit, retained, "queued payload bytes must stay within the limit")
 }
 
-func TestMirrorSubmitBodyOverBudgetNeedsIdleQueue(t *testing.T) {
-	step, submit := newPausedMirrorSubmit(4)
+func TestMirrorSubmitBodyOverLimitIsDropped(t *testing.T) {
+	step, submit := newPausedMirrorSubmit(1)
 	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
-	large := make([]byte, mirrorTestPayloadLimit+1)
 
-	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, large)
-	require.True(t, admitted, "a body over the budget is mirrored when nothing else is pending")
-	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
-	require.False(t, admitted, "the large body holds the whole budget")
-	runPendingMirrorSubmit(t, submit)
-
-	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, []byte("{}"))
-	require.True(t, admitted)
-	_, admitted = step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, large)
-	require.False(t, admitted, "a pending submission keeps the large body out")
-	runPendingMirrorSubmit(t, submit)
+	_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit+1))
+	require.False(t, admitted)
 	requireMirrorBudgetFree(t, submit)
+}
+
+func TestMirrorSubmitWithoutByteLimitKeepsEveryBody(t *testing.T) {
+	const jobs = 8
+	step, submit := newPausedMirrorSubmit(jobs)
+	submit.submitBudget = nil
+	req, _ := asyncReqCtx(t, `{"model":"test-model"}`, nil)
+	for range jobs {
+		_, admitted := step.mirrorRequest(t.Context(), req, asyncModePassthrough, "team-a", 0, make([]byte, mirrorTestPayloadLimit))
+		require.True(t, admitted)
+	}
+	for range jobs {
+		runPendingMirrorSubmit(t, submit)
+	}
+}
+
+func TestMirrorMaxPendingBytesDefaultsToNoLimit(t *testing.T) {
+	step, _, _ := newMirrorTestStep(t, nil, nil)
+	require.Nil(t, step.mirrors.submitBudget)
+}
+
+func TestMirrorMaxPendingBytesRejectsNegative(t *testing.T) {
+	_, err := New(nil, map[string]any{"redis_url": "redis://127.0.0.1:6379", "mirror_max_pending_bytes": -1})
+	require.ErrorContains(t, err, "mirror_max_pending_bytes must not be negative")
 }
 
 func TestMirrorSubmitFullQueueReleasesBudget(t *testing.T) {
@@ -1876,6 +1889,7 @@ func TestMirrorSubmitFullBudgetKeepsPrimary(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	shadowA, shadowB := miniredis.RunT(t), miniredis.RunT(t)
 	step, primaryRDB, _ := newMirrorTestStep(t, nil, map[string]any{
+		"mirror_max_pending_bytes": mirrorTestPayloadLimit,
 		"mirroring_config": []any{
 			map[string]any{"redis_url": "redis://" + shadowA.Addr(), "default_queue": "shadow-a"},
 			map[string]any{"redis_url": "redis://" + shadowB.Addr(), "default_queue": "shadow-b"},
@@ -1984,7 +1998,7 @@ func newPausedMirrorSubmit(queueSize int) (*Step, *mirrorManager) {
 	submit := &mirrorManager{
 		targets:      []*mirrorTarget{{prod: &scriptedShadowProducer{}}},
 		submitCh:     make(chan mirrorSubmitJob, queueSize),
-		submitBudget: semaphore.NewWeighted(mirrorSubmitMaxBytes),
+		submitBudget: semaphore.NewWeighted(mirrorTestPayloadLimit),
 		draining:     make(chan struct{}),
 		logger:       logr.Discard(),
 	}

@@ -140,7 +140,7 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 			_ = rdb.Close()
 			return nil, fmt.Errorf("async-broker: %w", err)
 		}
-		mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, evalTransport, rdb, logger)
+		mirrors, err := newMirrorManager(cfg.MirroringConfig, cfg.EvalQueue, cfg.MirrorMaxPendingBytes, evalTransport, rdb, logger)
 		if err != nil {
 			_ = evalTransport.close()
 			_ = rdb.Close()

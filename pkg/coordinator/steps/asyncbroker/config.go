@@ -271,6 +271,9 @@ type asyncBrokerConfig struct {
 	// MirroringConfig configures one or more asynchronous shadow traffic
 	// mirrors (e.g., for concurrent A/B model evaluations).
 	MirroringConfig []asyncMirroringConfig `json:"mirroring_config,omitempty"`
+	// MirrorMaxPendingBytes limits the request bodies held by queued and running
+	// shadow submissions across all mirrors. Zero sets no byte limit.
+	MirrorMaxPendingBytes int64 `json:"mirror_max_pending_bytes,omitempty"`
 }
 
 func (c *asyncBrokerConfig) applyDefaults() {
@@ -356,6 +359,9 @@ func (c *asyncBrokerConfig) validate() error {
 	}
 	if c.WaitCapSeconds < 0 {
 		return fmt.Errorf("wait_cap_seconds must not be negative, got %d", c.WaitCapSeconds)
+	}
+	if c.MirrorMaxPendingBytes < 0 {
+		return fmt.Errorf("mirror_max_pending_bytes must not be negative, got %d", c.MirrorMaxPendingBytes)
 	}
 	for mode, b := range c.Timeouts {
 		if mode != string(asyncModeEnqueue) && mode != string(asyncModeWait) {

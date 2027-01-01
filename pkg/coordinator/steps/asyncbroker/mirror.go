@@ -46,7 +46,6 @@ const (
 	evalStoreTimeout           = 5 * time.Second
 	mirrorDrainTimeout         = 5 * time.Second
 	mirrorSubmitQueueSize      = 1024
-	mirrorSubmitMaxBytes       = 32 << 20 // request bodies held by queued and running shadow submissions
 	mirrorSubmitWorkers        = 4
 	evalWriteQueueSize         = 1024
 	evalWriteWorkers           = 2
@@ -252,8 +251,8 @@ type mirrorManager struct {
 	logger           logr.Logger
 
 	submitCh     chan mirrorSubmitJob
-	submitBudget *semaphore.Weighted
-	submitMu     sync.Mutex // orders submitCh sends before draining closes
+	submitBudget *semaphore.Weighted // nil without mirror_max_pending_bytes
+	submitMu     sync.Mutex          // orders submitCh sends before draining closes
 	evalWriteCh  chan evalWriteJob
 
 	stopOnce      sync.Once
@@ -271,6 +270,7 @@ type mirrorManager struct {
 func newMirrorManager(
 	cfgs []asyncMirroringConfig,
 	primaryEvalQueue string,
+	maxPendingBytes int64,
 	evalTransport evalTransport,
 	primaryRDB *redis.Client,
 	logger logr.Logger,
@@ -322,13 +322,15 @@ func newMirrorManager(
 		evalTransport:    evalTransport,
 		logger:           logger.WithName("mirror"),
 		submitCh:         make(chan mirrorSubmitJob, mirrorSubmitQueueSize),
-		submitBudget:     semaphore.NewWeighted(mirrorSubmitMaxBytes),
 		evalWriteCh:      make(chan evalWriteJob, evalWriteQueueSize),
 		bgCancel:         bgCancel,
 		draining:         make(chan struct{}),
 		workerCancel:     workerCancel,
 		drainTimeout:     mirrorDrainTimeout,
 		sweepInterval:    primarySweepInterval,
+	}
+	if maxPendingBytes > 0 {
+		m.submitBudget = semaphore.NewWeighted(maxPendingBytes)
 	}
 
 	for _, t := range targets {
@@ -394,7 +396,7 @@ func (m *mirrorManager) close() error {
 		// Workers leave queued jobs behind when the drain times out.
 		for len(m.submitCh) > 0 {
 			job := <-m.submitCh
-			m.submitBudget.Release(mirrorSubmitCharge(job.payload))
+			m.releaseSubmit(job.payload)
 			for range job.targets {
 				coordmetrics.DecMirrorInflight()
 				coordmetrics.IncMirrorRequests(job.model, string(job.mode), coordmetrics.MirrorStatusEnqueueError)
@@ -446,10 +448,15 @@ func (m *mirrorManager) maxMetaDeadline(primaryTimeout time.Duration, targets []
 	return maxDeadline
 }
 
-// mirrorSubmitCharge caps the charge at the whole budget so a larger body is
-// mirrored when no other submission is pending.
-func mirrorSubmitCharge(payload []byte) int64 {
-	return int64(min(len(payload), mirrorSubmitMaxBytes))
+// reserveSubmit reports whether payload fits in mirror_max_pending_bytes.
+func (m *mirrorManager) reserveSubmit(payload []byte) bool {
+	return m.submitBudget == nil || m.submitBudget.TryAcquire(int64(len(payload)))
+}
+
+func (m *mirrorManager) releaseSubmit(payload []byte) {
+	if m.submitBudget != nil {
+		m.submitBudget.Release(int64(len(payload)))
+	}
 }
 
 // enqueueSubmit hands job to the submit workers without blocking. It rejects
@@ -473,7 +480,7 @@ func (m *mirrorManager) enqueueSubmit(job mirrorSubmitJob) error {
 
 func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJob) {
 	defer func() {
-		m.submitBudget.Release(mirrorSubmitCharge(job.payload))
+		m.releaseSubmit(job.payload)
 		for range job.targets {
 			coordmetrics.DecMirrorInflight()
 		}
@@ -927,19 +934,18 @@ func (s *Step) mirrorRequest(
 		}
 	}
 
-	charge := mirrorSubmitCharge(payload)
-	if !s.mirrors.submitBudget.TryAcquire(charge) {
+	if !s.mirrors.reserveSubmit(payload) {
 		for range sampled {
 			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
 		}
-		s.mirrors.logger.Error(errors.New("mirror submit byte budget full"), "dropped mirrored shadow request",
+		s.mirrors.logger.Error(errors.New("mirror_max_pending_bytes reached"), "dropped mirrored shadow request",
 			"id", reqCtx.RequestID, "bytes", len(payload))
 		return "", false
 	}
 	enqueued := false
 	defer func() {
 		if !enqueued {
-			s.mirrors.submitBudget.Release(charge)
+			s.mirrors.releaseSubmit(payload)
 		}
 	}()
 	if cloneBody {
