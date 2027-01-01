@@ -140,6 +140,34 @@ func TestResponseDetectorJSON(t *testing.T) {
 			body:    `{"choices":[{"message":{"content":"tool_calls"}}]}`,
 		},
 		{
+			name:    "null_function_call_before_tool_calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"function_call":null,"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "empty_function_call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"function_call":{}}}]}`,
+		},
+		{
+			name:    "duplicate_tool_calls_key",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[],"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "invalid_utf8_key_before_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"\xff\":\"x\",\"type\":\"tool_use\"}]}",
+			want:    true,
+		},
+		{
+			name:    "invalid_utf8_type_is_not_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"type\":\"tool_use\xff\"}]}",
+		},
+		{
 			name:       "malformed response",
 			surface:    reqcommon.APITypeChatCompletions,
 			body:       `{"choices":[`,
@@ -177,6 +205,42 @@ func TestResponseDetectorFragmentedJSON(t *testing.T) {
 			require.False(t, detector.DetectionIncomplete())
 			require.Empty(t, detector.eventData)
 		}
+	}
+}
+
+func TestResponseDetectorAllocationCeiling(t *testing.T) {
+	// vLLM sends "function_call":null on non-streamed text replies.
+	logprob := `{"token":" word","logprob":-0.25,"bytes":[32,119,111,114,100],"top_logprobs":[]}`
+	for _, tt := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "text_reply_with_logprobs",
+			body: `{"choices":[{"message":{"role":"assistant","content":"text","function_call":null},` +
+				`"logprobs":{"content":[` + strings.Repeat(logprob+",", 199) + logprob + `]}}]}`,
+		},
+		{
+			name: "escaped_marker_after_metadata",
+			body: `{"metadata":{` + strings.Repeat(`"key":"value",`, 127) + `"last":"value"},` +
+				`"choices":[{"message":{"tool_c\u0061lls":[{"index":0}]}}]}`,
+			want: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			var got, incomplete bool
+			allocations := testing.AllocsPerRun(100, func() {
+				detector := &ResponseDetector{surface: reqcommon.APITypeChatCompletions}
+				got = detector.Observe(body, true)
+				incomplete = detector.DetectionIncomplete()
+			})
+			require.Equal(t, tt.want, got)
+			require.False(t, incomplete)
+			t.Logf("%d bytes, %.0f allocations", len(body), allocations)
+			require.LessOrEqual(t, allocations, 30.0)
+		})
 	}
 }
 
