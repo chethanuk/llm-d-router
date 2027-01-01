@@ -3247,126 +3247,168 @@ func TestVLLMGRPC_DropsClientKVHintsAcrossLegsAndHMACGateway(t *testing.T) {
 	})
 }
 
+const (
+	maskUnaryBody   = `{"model":"m","token_ids":[1,2]}`
+	maskStreamBody  = `{"model":"m","token_ids":[1,2],"stream":true}`
+	maskUsageBody   = `{"model":"m","token_ids":[1,2],"stream":true,"stream_options":{"include_usage":true}}`
+	maskBoundedBody = `{"model":"m","token_ids":[1,2],"sampling_params":{"max_tokens":2}}` // max_tokens bounds the merge reservation of force_stream.
+	wantMaskJSON    = `[[7,8],[]]`
+	wantSpansJSON   = `[{"version":"a","start":0,"end":1},{"version":"b","start":1,"end":2}]`
+)
+
+func replyMask() []*vllmpb.TokenIds {
+	return []*vllmpb.TokenIds{{Ids: []uint32{7, 8}}, {}}
+}
+
+func replySpans() *vllmpb.WeightVersionSpans {
+	return &vllmpb.WeightVersionSpans{Spans: []*vllmpb.WeightVersionSpan{{Version: "a", End: 1}, {Version: "b", Start: 1, End: 2}}}
+}
+
+func lastGenerateResponse(mask []*vllmpb.TokenIds, spans *vllmpb.WeightVersionSpans, tokens ...uint32) *vllmpb.GenerateResponse {
+	return &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{
+		NumTokens:    uint32(len(tokens)),
+		TokenIds:     tokens,
+		SamplingMask: mask,
+		FinishInfo: &vllmpb.FinishInfo{
+			FinishReason:    vllmpb.FinishInfo_STOP,
+			NumOutputTokens: 2,
+			WeightVersions:  spans,
+		},
+	}}
+}
+
+func firstGenerateResponse() *vllmpb.GenerateResponse {
+	return &vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 2},
+		Outputs:    &vllmpb.SequenceOutput{NumTokens: 1, TokenIds: []uint32{9}},
+	}
+}
+
+// postGenerate sends body to a coordinator whose stub vLLM worker answers with
+// msgs, and returns the reply and the gRPC method the worker received.
+func postGenerate(t *testing.T, body string, forceStream bool, msgs ...*vllmpb.GenerateResponse) (string, string) {
+	t.Helper()
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) { return msgs, nil },
+	})
+	gw := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	decode, err := steps.NewDecodeStep(gw, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+	require.NoError(t, err)
+	if forceStream {
+		require.NoError(t, steps.EnableForceStream([]pipeline.Step{decode}, "1GiB", "256KiB", "buffered"))
+	}
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decode}), gw,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+	resp, err := http.Post("http://"+addr+reqcommon.PathVLLMGenerate, reqcommon.ContentTypeJSON, strings.NewReader(body))
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%s", data)
+	call, ok := upstream.LastCall()
+	require.True(t, ok)
+	return string(data), call.Path
+}
+
+// requireReplyChoice compares the raw JSON values of the reply's only choice.
+// An empty want means the key is absent.
+func requireReplyChoice(t *testing.T, reply, wantMask, wantSpans, wantTokens string) {
+	t.Helper()
+	var got struct {
+		Choices []map[string]json.RawMessage `json:"choices"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(reply), &got))
+	require.Len(t, got.Choices, 1)
+	require.Equal(t, wantMask, string(got.Choices[0]["sampling_mask"]), "sampling_mask in %s", reply)
+	require.Equal(t, wantSpans, string(got.Choices[0]["weight_versions"]), "weight_versions in %s", reply)
+	require.Equal(t, wantTokens, string(got.Choices[0]["token_ids"]), "token_ids in %s", reply)
+}
+
 func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T) {
 	t.Parallel()
 
-	mask := []*vllmpb.TokenIds{{Ids: []uint32{7, 8}}, {}}
-	spans := &vllmpb.WeightVersionSpans{Spans: []*vllmpb.WeightVersionSpan{
-		{Version: "a", End: 1},
-		{Version: "b", Start: 1, End: 2},
-	}}
-	const (
-		wantMask  = `[[7,8],[]]`
-		wantSpans = `[{"version":"a","start":0,"end":1},{"version":"b","start":1,"end":2}]`
-		unary     = `{"model":"m","token_ids":[1,2]}`
-		stream    = `{"model":"m","token_ids":[1,2],"stream":true}`
-		usage     = `{"model":"m","token_ids":[1,2],"stream":true,"stream_options":{"include_usage":true}}`
-		// max_tokens bounds the merge reservation of force_stream.
-		bounded = `{"model":"m","token_ids":[1,2],"sampling_params":{"max_tokens":2}}`
-	)
 	cases := []struct {
-		name        string
-		body        string
-		forceStream bool
-		mask        []*vllmpb.TokenIds
-		spans       *vllmpb.WeightVersionSpans
-		// Raw JSON value on the last choice. Empty means the key is absent.
+		name      string
+		mask      []*vllmpb.TokenIds
+		spans     *vllmpb.WeightVersionSpans
 		wantMask  string
 		wantSpans string
 	}{
-		{name: "unary", body: unary, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
-		{name: "stream_last_message_only", body: stream, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
-		{name: "stream_usage_chunk_follows", body: usage, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
-		{name: "force_stream_last_message_only", body: bounded, forceStream: true, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
-		{name: "unary_absent", body: unary, wantMask: `null`, wantSpans: `null`},
-		{name: "stream_absent", body: stream},
-		{name: "force_stream_absent", body: bounded, forceStream: true, wantMask: `null`, wantSpans: `null`},
+		{name: "unary", mask: replyMask(), spans: replySpans(), wantMask: wantMaskJSON, wantSpans: wantSpansJSON},
+		{name: "unary_absent", wantMask: `null`, wantSpans: `null`},
 		// A repeated field has no presence, so an empty mask reads as absent.
-		{name: "unary_empty", body: unary, mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantMask: `null`, wantSpans: `[]`},
-		{name: "stream_empty", body: stream, mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantSpans: `[]`},
+		{name: "unary_empty", mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantMask: `null`, wantSpans: `[]`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			sse := tc.body == stream || tc.body == usage
-			streamed := tc.forceStream || sse
-			upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
-				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
-					last := &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{
-						NumTokens:    1,
-						TokenIds:     []uint32{10},
-						SamplingMask: tc.mask,
-						FinishInfo: &vllmpb.FinishInfo{
-							FinishReason:    vllmpb.FinishInfo_STOP,
-							NumOutputTokens: 2,
-							WeightVersions:  tc.spans,
-						},
-					}}
-					if !streamed {
-						last.Outputs.NumTokens, last.Outputs.TokenIds = 2, []uint32{9, 10}
-						return []*vllmpb.GenerateResponse{last}, nil
-					}
-					first := &vllmpb.GenerateResponse{
-						PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 2},
-						Outputs:    &vllmpb.SequenceOutput{NumTokens: 1, TokenIds: []uint32{9}},
-					}
-					return []*vllmpb.GenerateResponse{first, last}, nil
-				},
-			})
-			gw := gateway.New(config.GatewayConfig{Address: upstream.URL()})
-			decode, err := steps.NewDecodeStep(gw, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
-			require.NoError(t, err)
-			if tc.forceStream {
-				require.NoError(t, steps.EnableForceStream([]pipeline.Step{decode}, "1GiB", "256KiB", "buffered"))
-			}
-			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decode}), gw,
-				server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+			reply, method := postGenerate(t, maskUnaryBody, false, lastGenerateResponse(tc.mask, tc.spans, 9, 10))
+			require.Equal(t, vllmpb.Inference_Generate_FullMethodName, method)
+			requireReplyChoice(t, reply, tc.wantMask, tc.wantSpans, `[9,10]`)
+		})
+	}
+}
 
-			resp, err := http.Post("http://"+addr+reqcommon.PathVLLMGenerate, reqcommon.ContentTypeJSON, strings.NewReader(tc.body))
-			require.NoError(t, err)
-			defer func() { _ = resp.Body.Close() }()
-			data, err := io.ReadAll(resp.Body)
-			require.NoError(t, err)
-			require.Equal(t, http.StatusOK, resp.StatusCode, "%s", data)
-			call, ok := upstream.LastCall()
-			require.True(t, ok)
-			wantCall := vllmpb.Inference_Generate_FullMethodName
-			if streamed {
-				wantCall = vllmpb.Inference_GenerateStream_FullMethodName
-			}
-			require.Equal(t, wantCall, call.Path)
+func TestVLLMHTTPGenerate_ForceStreamedReplyChoiceSamplingMaskAndWeightVersions(t *testing.T) {
+	t.Parallel()
 
-			replies := []string{string(data)}
-			if sse {
-				replies = nil
-				for _, line := range strings.Split(string(data), "\n") {
-					if payload, ok := strings.CutPrefix(line, reqcommon.SSEDataPrefix); ok && payload != "[DONE]" {
-						replies = append(replies, payload)
-					}
+	cases := []struct {
+		name      string
+		mask      []*vllmpb.TokenIds
+		spans     *vllmpb.WeightVersionSpans
+		wantMask  string
+		wantSpans string
+	}{
+		{name: "force_stream_last_message_only", mask: replyMask(), spans: replySpans(), wantMask: wantMaskJSON, wantSpans: wantSpansJSON},
+		{name: "force_stream_absent", wantMask: `null`, wantSpans: `null`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reply, method := postGenerate(t, maskBoundedBody, true, firstGenerateResponse(), lastGenerateResponse(tc.mask, tc.spans, 10))
+			require.Equal(t, vllmpb.Inference_GenerateStream_FullMethodName, method)
+			requireReplyChoice(t, reply, tc.wantMask, tc.wantSpans, `[9,10]`)
+		})
+	}
+}
+
+func TestVLLMHTTPGenerate_StreamChunkSamplingMaskAndWeightVersions(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		body  string
+		mask  []*vllmpb.TokenIds
+		spans *vllmpb.WeightVersionSpans
+		// Wanted on the last chunk that has a choice. Empty means the key is absent.
+		wantMask  string
+		wantSpans string
+		// Chunks after it, each with empty choices.
+		wantUsageChunks int
+	}{
+		{name: "stream_last_message_only", body: maskStreamBody, mask: replyMask(), spans: replySpans(), wantMask: wantMaskJSON, wantSpans: wantSpansJSON},
+		{name: "stream_usage_chunk_follows", body: maskUsageBody, mask: replyMask(), spans: replySpans(), wantMask: wantMaskJSON, wantSpans: wantSpansJSON, wantUsageChunks: 1},
+		{name: "stream_absent", body: maskStreamBody},
+		{name: "stream_empty", body: maskStreamBody, mask: []*vllmpb.TokenIds{}, spans: &vllmpb.WeightVersionSpans{}, wantSpans: `[]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reply, method := postGenerate(t, tc.body, false, firstGenerateResponse(), lastGenerateResponse(tc.mask, tc.spans, 10))
+			require.Equal(t, vllmpb.Inference_GenerateStream_FullMethodName, method)
+
+			var chunks []string
+			for _, line := range strings.Split(reply, "\n") {
+				if payload, ok := strings.CutPrefix(line, reqcommon.SSEDataPrefix); ok && payload != "[DONE]" {
+					chunks = append(chunks, payload)
 				}
-				if tc.body == usage {
-					require.Len(t, replies, 3)
-					require.Contains(t, replies[2], `"choices":[]`)
-					replies = replies[:2]
-				}
-				require.Len(t, replies, 2)
 			}
-			for i, reply := range replies {
-				var got struct {
-					Choices []map[string]json.RawMessage `json:"choices"`
-				}
-				require.NoError(t, json.Unmarshal([]byte(reply), &got))
-				require.Len(t, got.Choices, 1)
-				want := [3]string{tc.wantMask, tc.wantSpans, `[9,10]`}
-				if sse {
-					want[2] = [2]string{`[9]`, `[10]`}[i]
-				}
-				if i < len(replies)-1 {
-					want[0], want[1] = "", ""
-				}
-				require.Equal(t, want[0], string(got.Choices[0]["sampling_mask"]), "sampling_mask in %s", reply)
-				require.Equal(t, want[1], string(got.Choices[0]["weight_versions"]), "weight_versions in %s", reply)
-				require.Equal(t, want[2], string(got.Choices[0]["token_ids"]), "token_ids in %s", reply)
+			require.Len(t, chunks, 2+tc.wantUsageChunks)
+			requireReplyChoice(t, chunks[0], "", "", `[9]`)
+			requireReplyChoice(t, chunks[1], tc.wantMask, tc.wantSpans, `[10]`)
+			for _, chunk := range chunks[2:] {
+				require.Contains(t, chunk, `"choices":[]`)
 			}
 		})
 	}
