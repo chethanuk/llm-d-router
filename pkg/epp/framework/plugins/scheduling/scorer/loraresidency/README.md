@@ -39,7 +39,7 @@ Scores are min-max normalized over the candidates: the cheapest pod scores `1.0`
 
 ## Choosing a LoRA scorer
 
-`lora-affinity-scorer` reads only the scraped `running_lora_adapters` and `waiting_lora_adapters` labels and keeps no state. Use it when adapters fit in the pods' GPU slots, or when traffic reaches the pods through more than this EPP.
+`lora-affinity-scorer` reads only the scraped `max_lora`, `running_lora_adapters` and `waiting_lora_adapters` labels and keeps no state. Use it when adapters fit in the pods' GPU slots, or when traffic reaches the pods through more than this EPP.
 
 `lora-residency-scorer` keeps an estimate of each pod's GPU and CPU-cache adapters from the requests it routes, and prices the evictions a placement causes by demand. Use it when there are more adapters than GPU slots, so that misses and evictions decide latency, and the EPP routes all traffic to the pods.
 
@@ -93,6 +93,6 @@ The plugin is alpha and needs `--allow-experimental-plugins`.
 ## Operational notes
 
 - The estimate is never reconciled with what the pods hold. It covers only traffic this EPP routes: requests sent to the pods another way, adapters loaded through the vLLM API without a request, and evictions vLLM makes on its own are not seen, and the error they cause does not decay. An EPP restart, or a newly elected leader when there is more than one replica, starts empty.
-- Until a pod reports `max_lora`, it is treated as having one GPU slot. vLLM publishes the gauge only after a step, so an idle pod reports no value (see llm-d/llm-d-router#3361).
+- Until a pod reports `max_lora`, it is treated as having one GPU slot. vLLM publishes the gauge only after a step, so a pod that has not served a request yet reports no value (see llm-d/llm-d-router#3361).
 - The scorer does not consider pod load. A hot adapter stays on its pod even when that pod is overloaded, and queue-depth scorers may not see it either, because vLLM grows its batches rather than queueing requests. Pair it with an `endpoint-attribute-scorer` on `RunningRequestsSize` if that matters.
 - The default costs were not tuned. On H100 with vLLM v0.31.0, a CPU-to-GPU copy measured 0.03 to 0.24 of a load from storage, falling with rank.

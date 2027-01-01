@@ -164,8 +164,8 @@ func TestStaleTouchDoesNotRewindRecency(t *testing.T) {
 	}
 }
 
-// An adapter in the pod's last reported running label must
-// not be chosen as a victim, and must count toward Blocked.
+// An adapter estimated on GPU and in the pod's last reported running label
+// must not be chosen as the GPU victim, and must count toward Blocked.
 func TestObserveActiveProtectsResidentAdapter(t *testing.T) {
 	p := NewPod(2, 4)
 	served(p, "a", 1)
