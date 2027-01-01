@@ -308,6 +308,9 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				prefills := countLines(logs, reqField(reqID), `"body":"step complete"`, `"step":"prefill"`)
 				gomega.Expect(prefills).To(gomega.Equal(2),
 					"coordinator logged %d completed prefill steps for %s, want 2", prefills, reqID)
+				decodes := countLines(logs, reqField(reqID), `"logger":"handler.decode"`, `"body":"sending gRPC request"`)
+				gomega.Expect(decodes).To(gomega.Equal(2),
+					"coordinator sent %d decode requests for %s, want 2", decodes, reqID)
 
 				verifyRoleCalls(nsName, logs, reqID, rolePods, 2)
 			}
