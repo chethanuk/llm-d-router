@@ -159,9 +159,11 @@ The model server MUST expose the following LoRA adapter metrics via the same Pro
     adapters as in `running_lora_adapters`.
     Example: `"waiting_lora_adapters": "adapter1, adapter2"`
 
-In vLLM v0.36.0, the default Python frontend lists an adapter in both labels once one of its requests
-has produced output. An adapter whose requests have not started is in neither label. The opt-in Rust
-frontend lists that adapter in `waiting_lora_adapters`.
+In vLLM v0.36.0, the default Python frontend lists an adapter in both labels while it has an unfinished
+request that has produced output. A request that finishes on its first output may never appear in a
+Python sample. An adapter whose unfinished requests have produced no output is in neither Python label.
+The opt-in Rust frontend lists that adapter in `waiting_lora_adapters`. After a preemption, either
+frontend can still list the adapter as running.
 
 An idle model server should publish a newer sample with both labels empty, so that the EPP drops stale
 adapters; the default Python frontend does, while the Rust frontend removes the series and the EPP keeps
