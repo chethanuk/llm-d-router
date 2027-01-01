@@ -54,14 +54,10 @@ data:
           matches:
           - path:
               pathPrefix: /
-          # Mirrors the Envoy coordinator route (retry_on connect-failure, 3
-          # retries, 5s connect timeout) to ride out a transient connect failure
-          # to the coordinator ClusterIP. Measured on agentgateway v1.5.0:
-          # attempts counts retries (attempts: 3 = 1 try + 3 retries), and a
-          # failed upstream connect is retried whatever codes says. codes is
-          # required, so it is set to 599, which no upstream returns: a 503 the
-          # coordinator actually returns is not retried, so a request that
-          # reached it is not re-sent.
+          # Retry transient connection failures to the coordinator ClusterIP
+          # up to three times after the first try. A failed connection is
+          # retried whatever codes lists. codes is required and matches HTTP
+          # responses. Use 599 so a coordinator 503 does not trigger a replay.
           policies:
             retry:
               attempts: 3
@@ -99,7 +95,7 @@ spec:
     spec:
       containers:
         - name: agentgateway
-          image: cr.agentgateway.dev/agentgateway:v1.5.0
+          image: cr.agentgateway.dev/agentgateway:v1.8.1
           args:
             - "-f"
             - "/config/config.yaml"
