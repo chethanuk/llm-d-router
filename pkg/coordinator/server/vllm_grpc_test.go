@@ -3260,6 +3260,7 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 		wantSpans = `[{"version":"a","start":0,"end":1},{"version":"b","start":1,"end":2}]`
 		unary     = `{"model":"m","token_ids":[1,2]}`
 		stream    = `{"model":"m","token_ids":[1,2],"stream":true}`
+		usage     = `{"model":"m","token_ids":[1,2],"stream":true,"stream_options":{"include_usage":true}}`
 		// max_tokens bounds the merge reservation of force_stream.
 		bounded = `{"model":"m","token_ids":[1,2],"sampling_params":{"max_tokens":2}}`
 	)
@@ -3274,6 +3275,7 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 	}{
 		{name: "unary", body: unary, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "stream_last_message_only", body: stream, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
+		{name: "stream_usage_chunk_follows", body: usage, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "force_stream_last_message_only", body: bounded, forceStream: true, mask: mask, spans: spans, wantMask: wantMask, wantSpans: wantSpans},
 		{name: "unary_absent", body: unary, wantMask: `null`, wantSpans: `null`},
 		{name: "stream_absent", body: stream, wantMask: `null`, wantSpans: `null`},
@@ -3284,7 +3286,8 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			streamed := tc.forceStream || tc.body == stream
+			sse := tc.body == stream || tc.body == usage
+			streamed := tc.forceStream || sse
 			upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
 				Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
 					last := &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{
@@ -3298,6 +3301,7 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 						},
 					}}
 					if !streamed {
+						last.Outputs.NumTokens, last.Outputs.TokenIds = 2, []uint32{9, 10}
 						return []*vllmpb.GenerateResponse{last}, nil
 					}
 					first := &vllmpb.GenerateResponse{
@@ -3334,12 +3338,17 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 			require.Equal(t, wantCall, call.Path)
 
 			replies := []string{string(data)}
-			if tc.body == stream {
+			if sse {
 				replies = nil
 				for _, line := range strings.Split(string(data), "\n") {
 					if payload, ok := strings.CutPrefix(line, reqcommon.SSEDataPrefix); ok && payload != "[DONE]" {
 						replies = append(replies, payload)
 					}
+				}
+				if tc.body == usage {
+					require.Len(t, replies, 3)
+					require.Contains(t, replies[2], `"choices":[]`)
+					replies = replies[:2]
 				}
 				require.Len(t, replies, 2)
 			}
@@ -3349,12 +3358,16 @@ func TestVLLMHTTPGenerate_ReplyChoiceSamplingMaskAndWeightVersions(t *testing.T)
 				}
 				require.NoError(t, json.Unmarshal([]byte(reply), &got))
 				require.Len(t, got.Choices, 1)
-				want := [2]string{tc.wantMask, tc.wantSpans}
+				want := [3]string{tc.wantMask, tc.wantSpans, `[9,10]`}
+				if sse {
+					want[2] = [2]string{`[9]`, `[10]`}[i]
+				}
 				if i < len(replies)-1 {
-					want = [2]string{`null`, `null`}
+					want[0], want[1] = `null`, `null`
 				}
 				require.Equal(t, want[0], string(got.Choices[0]["sampling_mask"]), "sampling_mask in %s", reply)
 				require.Equal(t, want[1], string(got.Choices[0]["weight_versions"]), "weight_versions in %s", reply)
+				require.Equal(t, want[2], string(got.Choices[0]["token_ids"]), "token_ids in %s", reply)
 			}
 		})
 	}
