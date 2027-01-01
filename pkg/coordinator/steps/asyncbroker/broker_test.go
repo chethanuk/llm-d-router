@@ -942,18 +942,18 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 	rec = do(http.MethodDelete, "/v1/requests/ready-id", "team:a")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
-	// A rejected fetch or delete leaves a stored result and its TTL alone.
+	// A result stored under a tenant above the submit limit stays reachable.
 	longTenant := strings.Repeat("a", 129)
 	longKey := resultKey(longTenant, "ready-id")
 	require.NoError(t, rdb.LPush(t.Context(), longKey, string(res)).Err())
 	require.NoError(t, rdb.Expire(t.Context(), longKey, time.Hour).Err())
 	rec = do(http.MethodGet, "/v1/requests/ready-id", longTenant)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusOK, rec.Code)
 	rec = do(http.MethodDelete, "/v1/requests/ready-id", longTenant)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	ttl, err = rdb.TTL(t.Context(), longKey).Result()
+	assert.Equal(t, http.StatusNoContent, rec.Code)
+	exists, err = rdb.Exists(t.Context(), longKey).Result()
 	require.NoError(t, err)
-	assert.Greater(t, ttl, resultFetchGraceTTL)
+	assert.Equal(t, int64(0), exists)
 
 	// A stored result with a status outside the valid HTTP range answers 502
 	// instead of panicking in WriteHeader.

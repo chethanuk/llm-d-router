@@ -59,28 +59,32 @@ func (s *Step) tenantOf(r *http.Request) string {
 // maxTenantLen matches the request ID byte limit because both values appear in Redis keys.
 const maxTenantLen = 128
 
+// checkTenant validates the tenant of a new request.
 func (s *Step) checkTenant(w http.ResponseWriter, tenant string) bool {
-	var message string
-	switch {
-	case len(tenant) > maxTenantLen:
-		message = fmt.Sprintf("%s must be at most %d bytes", s.cfg.TenantHeader, maxTenantLen)
-	// A colon separates the tenant from the request ID in Redis keys.
-	case strings.Contains(tenant, ":"):
-		message = fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":")
-	default:
+	if len(tenant) > maxTenantLen {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
+			fmt.Sprintf("%s must be at most %d bytes", s.cfg.TenantHeader, maxTenantLen))
+		return false
+	}
+	return s.checkTenantSeparator(w, tenant)
+}
+
+// A colon separates the tenant from the request ID in Redis keys.
+func (s *Step) checkTenantSeparator(w http.ResponseWriter, tenant string) bool {
+	if !strings.Contains(tenant, ":") {
 		return true
 	}
-
-	writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest, message)
+	writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
+		fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
 	return false
 }
 
-// checkFetchParams applies the enqueue path's tenant and id validation to
-// the fetch/delete routes, so the read side never composes a Redis key the
-// write side could not have produced. Writes the 400 itself and reports
-// whether the request may proceed.
+// checkFetchParams validates the fetch/delete routes, so they never compose an
+// ambiguous Redis key. The tenant length limit applies only to new requests:
+// a result stored under a longer tenant stays reachable. Writes the 400 itself
+// and reports whether the request may proceed.
 func (s *Step) checkFetchParams(w http.ResponseWriter, tenant, id string) bool {
-	if !s.checkTenant(w, tenant) {
+	if !s.checkTenantSeparator(w, tenant) {
 		return false
 	}
 	if !reqcommon.ValidRequestID(id) {
