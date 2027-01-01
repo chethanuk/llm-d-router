@@ -831,6 +831,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 	var prefillResp *bufferedResponseWriter
 	var prefillFailed bool
 	var prefillErr error
+	var prefillClientGone bool
 	prefillDone := make(chan struct{})
 	prefillStartedAt := time.Now()
 	go func() {
@@ -838,6 +839,9 @@ func (s *Server) executeNIXLV2WriteParallel(
 		defer prefillSpan.End()
 		pw := &bufferedResponseWriter{}
 		prefillErr = servePrefill(prefillHandler, pw, preq)
+		// Read as prefill ends: a client that leaves later does not excuse a
+		// failure. dispatchCtx is also cancelled by the sidecar itself.
+		prefillClientGone = parentCtx.Err() != nil
 		aborted := errors.Is(prefillErr, errPrefillAborted)
 		prefillFailed = prefillErr != nil
 		if !prefillFailed {
@@ -954,11 +958,13 @@ func (s *Server) executeNIXLV2WriteParallel(
 			dcw.abort()
 			clientResponded = true
 			// A client that disconnects fails prefill without a prefill failure.
+			if !prefillClientGone {
+				observeStageError(r.Context(), routing.StagePrefill)
+			}
 			if r.Context().Err() != nil {
-				logger.Info("client disconnected during prefill", "request_id", uuidStr)
+				logger.Info("client disconnected before the prefill error was sent", "request_id", uuidStr)
 				break
 			}
-			observeStageError(r.Context(), routing.StagePrefill)
 			leg.relayPrefillFailure(w, r, uuidStr, prefillResp, prefillErr)
 		case <-timer.C:
 			// Prefill did not resolve within the backstop window: cancel both requests
