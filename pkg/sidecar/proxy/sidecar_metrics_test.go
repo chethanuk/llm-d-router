@@ -3706,6 +3706,129 @@ func TestHandleNIXLV2ParallelWritePrefillBodyCopyAbort(t *testing.T) {
 	}
 }
 
+func TestHandleNIXLV2ParallelWritePrefillOutcomes(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// status and body are what prefill sends before it stops.
+		status     int
+		body       string
+		disconnect bool
+		// leaveOnLog cancels the client once the sidecar logs this, which
+		// is after prefill failed and before the failure is handled.
+		leaveOnLog string
+		wantCode   int
+		wantBody   string
+		wantErrors float64
+	}{
+		{name: "client_disconnects_before_response", disconnect: true},
+		{name: "client_disconnects_during_body", status: http.StatusOK, body: "{", disconnect: true},
+		{name: "upstream_error_status", status: http.StatusInternalServerError, body: `{"error":"boom"}`,
+			wantCode: http.StatusInternalServerError, wantBody: "boom", wantErrors: 1},
+		{name: "upstream_drops_body", status: http.StatusOK, body: "{",
+			wantCode: http.StatusBadGateway, wantBody: "internal error", wantErrors: 1},
+		{name: "client_leaves_after_upstream_error", status: http.StatusTooManyRequests, body: `{"error":"busy"}`,
+			leaveOnLog: "concurrent-dispatch prefill returned error status", wantErrors: 1},
+		{name: "client_leaves_after_upstream_drops_body", status: http.StatusOK, body: "{",
+			leaveOnLog: "concurrent-dispatch prefill handler aborted", wantErrors: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// Closed once prefill has sent what it will send.
+			sent := make(chan struct{})
+			decodeStarted := make(chan context.Context, 1)
+			var decodeCtx context.Context
+			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				// Fail only once decode is in flight.
+				select {
+				case decodeCtx = <-decodeStarted:
+				case <-r.Context().Done():
+					return
+				}
+				if tt.status != 0 {
+					if tt.status == http.StatusOK {
+						w.Header().Set("Content-Length", "100")
+					}
+					w.WriteHeader(tt.status)
+					_, _ = io.WriteString(w, tt.body)
+					w.(http.Flusher).Flush()
+				}
+				if tt.disconnect {
+					if tt.status == 0 {
+						close(sent)
+					}
+					<-r.Context().Done()
+				}
+			}))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{
+				Port:                            "0",
+				DecoderURL:                      prefillURL,
+				KVConnector:                     constants.KVConnectorNIXLV2,
+				MoRIIOWriteMode:                 true,
+				MoRIIOParallelDispatch:          true,
+				MoRIIOParallelDecodeWaitTimeout: 5 * time.Second,
+				MoRIIODecodePodIP:               "127.0.0.1",
+			})
+			prefillProxy, err := s.prefillerProxyHandler(prefillURL.Host)
+			require.NoError(t, err)
+			if tt.status != 0 {
+				s.prefillerProxies.Add(prefillURL.Host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					prefillProxy.ServeHTTP(&writeHeaderSignal{ResponseWriter: w, written: sent}, r)
+				}))
+			}
+			var left atomic.Bool
+			s.logger = funcr.New(func(_, args string) {
+				if strings.Contains(args, "concurrent-dispatch prefill handler aborted") {
+					// A decode left running could fail first and replace
+					// the prefill error.
+					assert.Error(t, decodeCtx.Err(), "decode must be cancelled before prefill is reported done")
+				}
+				if tt.leaveOnLog != "" && strings.Contains(args, tt.leaveOnLog) {
+					left.Store(true)
+					cancel()
+				}
+			}, funcr.Options{})
+			s.decoderProxy = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				decodeStarted <- r.Context()
+				<-r.Context().Done()
+			})
+			if tt.disconnect {
+				go func() {
+					select {
+					case <-sent:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+
+			// The server key makes the reverse proxy abort on a broken body.
+			req := withContextLogger(s, chatRequest(t, textChatBody()).
+				WithContext(context.WithValue(ctx, http.ServerContextKey, &http.Server{})))
+			before := snapshotStageMetrics(t)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, tt.leaveOnLog != "", left.Load())
+			if tt.disconnect || tt.leaveOnLog != "" {
+				// The recorder keeps 200 and no body when nothing is written.
+				assert.Equal(t, http.StatusOK, rw.Code)
+				assert.Empty(t, rw.Body.String())
+			} else {
+				assert.Equal(t, tt.wantCode, rw.Code)
+				assert.Contains(t, rw.Body.String(), tt.wantBody)
+			}
+			assert.Equal(t, stageMetrics{prefillCount: 1, prefillErrors: tt.wantErrors},
+				snapshotStageMetrics(t).delta(before))
+		})
+	}
+}
+
 func TestHandleNIXLV2ParallelWritePrefillFailureCancelsDecode(t *testing.T) {
 	decodeStarted := make(chan struct{})
 	decode := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
