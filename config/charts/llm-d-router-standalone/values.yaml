@@ -105,7 +105,8 @@ router:
     # unreachable, for active/passive resiliency.
     failOpen: true
 
-    # Envoy ext_proc message_timeout: how long Envoy waits for each EPP response.
+    # Envoy ext_proc per-message timeout. See the Proxy Sidecar Parameters
+    # section of config/charts/README.md for when it applies.
     extProcMessageTimeout: "1000s"
 
     # How long Envoy keeps an idle connection to a model server. Keep it below the
@@ -727,7 +728,7 @@ router:
                             initial_stream_window_size: 65536
                             initial_connection_window_size: 1048576
                             # PING keepalive detects an EPP that died without closing its connection;
-                            # otherwise in-flight streamed responses hang until message_timeout.
+                            # otherwise duplex streams on it can stall.
                             # The interval must stay above the EPP's 10s keepalive MinTime, or EPP
                             # answers with GOAWAY too_many_pings and fails the requests on that connection.
                             connection_keepalive:
