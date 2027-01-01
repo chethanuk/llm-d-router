@@ -458,7 +458,7 @@ func deletePDFlags[V any](params map[string]V) bool {
 // that cannot name a flag, such as one holding only prompt_token_ids, are not decoded.
 func stripPDFlags(params json.RawMessage) (json.RawMessage, bool) {
 	if !bytes.Contains(params, []byte(reqcommon.FieldDoRemotePrefill)) &&
-		!bytes.Contains(params, []byte(reqcommon.FieldDoRemoteDecode)) && !escapesKeyChar(params) {
+		!bytes.Contains(params, []byte(reqcommon.FieldDoRemoteDecode)) && !reqcommon.EscapesKeyChar(params) {
 		return params, false
 	}
 	var fields map[string]json.RawMessage
@@ -509,7 +509,7 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 			// always holds a NUL byte, has no literal key to find.
 			if !bytes.Contains(raw, []byte(reqcommon.FieldKVTransferParams)) &&
 				!slices.ContainsFunc(sglangBootstrapFields, func(field string) bool { return bytes.Contains(raw, []byte(field)) }) &&
-				!escapesKeyChar(raw) && !bytes.Contains(raw, []byte{0}) {
+				!reqcommon.EscapesKeyChar(raw) && !bytes.Contains(raw, []byte{0}) {
 				return r, true
 			}
 			// No inspected fields, so a number Go cannot hold does not hide the flags.
@@ -532,22 +532,6 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 		return r, false
 	}
 	return cloneRequestWithBody(r.Context(), r, raw), true
-}
-
-// escapesKeyChar reports whether raw holds a \u escape of '_' or a lower-case
-// letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params, both
-// P/D flags, and the bootstrap fields.
-func escapesKeyChar(raw []byte) bool {
-	for {
-		i := bytes.Index(raw, []byte(`\u00`))
-		if i < 0 || i+4 >= len(raw) {
-			return false
-		}
-		if c := raw[i+4]; c == '5' || c == '6' || c == '7' {
-			return true
-		}
-		raw = raw[i+4:]
-	}
 }
 
 // readBody reads r.Body into one buffer sized from r.ContentLength. The cap

@@ -145,6 +145,22 @@ var nestedTransferParams = []struct {
 	{parents: []string{FieldSamplingParams, FieldVLLMXArgs}, key: FieldKVCacheReportMode, name: "sampling_params.vllm_xargs.kv_cache_report_mode"},
 }
 
+// EscapesKeyChar reports whether raw holds a \u escape of '_' or a lower-case
+// letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params, the other
+// transfer keys, both P/D flags, and the bootstrap fields.
+func EscapesKeyChar(raw []byte) bool {
+	for {
+		i := bytes.Index(raw, []byte(`\u00`))
+		if i < 0 || i+4 >= len(raw) {
+			return false
+		}
+		if c := raw[i+4]; c == '5' || c == '6' || c == '7' {
+			return true
+		}
+		raw = raw[i+4:]
+	}
+}
+
 // nestedKey reports whether the object at path parents inside value holds key.
 // With strip it also returns value without key. An object is a decoded
 // map[string]any, which is edited in place, or a json.RawMessage, which is
@@ -167,10 +183,10 @@ func nestedKey(value any, parents []string, key string, strip bool) (any, bool) 
 		}
 		return value, found
 	case json.RawMessage:
-		// The transfer keys hold only letters and underscores, and \u is the
-		// only JSON escape that can spell those. An object without the literal
-		// key or a \u cannot hold key, so most requests skip the decoding.
-		if !bytes.Contains(obj, []byte(key)) && !bytes.Contains(obj, []byte(`\u`)) {
+		// The transfer keys hold only lower-case letters and underscores. An
+		// object without the literal key or an escape of those cannot hold key,
+		// so most requests skip the decoding.
+		if !bytes.Contains(obj, []byte(key)) && !EscapesKeyChar(obj) {
 			return value, false
 		}
 		var fields map[string]json.RawMessage

@@ -311,6 +311,21 @@ func TestTransferParams(t *testing.T) {
 			wantBody:  `{"sampling_params":{"stop":["\n"],"extra_args":{"k":"v"}}}`,
 		},
 		{
+			name: "raw_key_with_an_escaped_underscore",
+			body: func() map[string]any {
+				return map[string]any{"vllm_xargs": json.RawMessage(`{"kv\u005ftransfer\u005Fparams":` + kv + `,"k":"it\u2019s"}`)}
+			},
+			wantNames: []string{"vllm_xargs.kv_transfer_params"},
+			wantBody:  `{"vllm_xargs":{"k":"it\u2019s"}}`,
+		},
+		{
+			name: "raw_object_with_non_key_unicode_escapes_and_without_the_field",
+			body: func() map[string]any {
+				return map[string]any{"vllm_xargs": json.RawMessage(`{"k":"it\u2019s \u4e2d"}`)}
+			},
+			wantBody: `{"vllm_xargs":{"k":"it\u2019s \u4e2d"}}`,
+		},
+		{
 			name: "raw_parent_with_an_escape_and_without_the_field",
 			body: func() map[string]any {
 				return map[string]any{"sampling_params": json.RawMessage(`{"stop":["\n\n"],"extra_args":{"k":"v"}}`)}
@@ -380,12 +395,13 @@ func TestExternalTextFieldsIncludeNestedTransferParams(t *testing.T) {
 
 // The EPP keeps nested objects raw, and most requests carry sampling_params or
 // vllm_xargs without kv_transfer_params. The check of such a request must not
-// decode those objects, including ones whose strings hold escapes other than \u.
+// decode those objects, including ones whose strings hold escapes that cannot
+// spell a key.
 func TestFindTransferParamsDoesNotDecodeCleanRawObjects(t *testing.T) {
 	clean := map[string]any{
 		"token_ids":       json.RawMessage(`[1,2,3]`),
-		"vllm_xargs":      json.RawMessage(`{"guided_json":"{\"type\":\"object\"}","guided_regex":"\\d+\\.\\d+"}`),
-		"sampling_params": json.RawMessage(`{"max_tokens":4,"stop":["\n\n","\t","<\/s>"],"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
+		"vllm_xargs":      json.RawMessage(`{"guided_json":"{\"type\":\"object\"}","guided_regex":"\\d+\\.\\d+","note":"it\u2019s \u4e2d"}`),
+		"sampling_params": json.RawMessage(`{"max_tokens":4,"stop":["\n\n","\t","<\/s>","\u2019"],"extra_args":{"k":"v"},"vllm_xargs":{"k":"v"}}`),
 	}
 
 	require.Nil(t, FindTransferParams(clean))
@@ -402,6 +418,7 @@ func BenchmarkFindTransferParams(b *testing.B) {
 	}{
 		{"no_escape", `{"max_tokens":24,"stop":["###"],"extra_args":{"session_id":"abc"}}`},
 		{"escapes", `{"max_tokens":24,"stop":["\n\n"],"guided_regex":"\\d+","extra_args":{"session_id":"abc"}}`},
+		{"unicode_escape", `{"max_tokens":24,"stop":["\u2019"],"extra_args":{"session_id":"abc"}}`},
 	}
 	for _, tc := range tests {
 		b.Run(tc.name, func(b *testing.B) {
