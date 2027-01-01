@@ -53,8 +53,8 @@ func parseStringToLoRASpec(spec string) (*LoRASpec, error) {
 // vLLM creates vllm:lora_requests_info only when LoRA is enabled, so a scrape
 // of a server without LoRA legitimately has no family present. With LoRA
 // enabled, the family has no series until the engine first reports scheduler
-// stats. When no adapter has requests, the default Python frontend reports
-// empty adapter labels and the Rust frontend removes the series. Both "family
+// stats. In vLLM v0.36.0, when no adapter has requests, the default Python
+// frontend reports empty adapter labels and the Rust frontend removes the series. Both "family
 // missing" and "family present but no matching labels" are reported as a nil
 // metric so the extractor can skip the LoRA section silently rather than
 // incrementing LlmdDataLayerExtractErrorsTotal on every poll (#926).
